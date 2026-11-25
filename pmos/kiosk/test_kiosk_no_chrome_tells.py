@@ -30,6 +30,11 @@ def _chromium_launches(text):
     """
     joined = re.sub(r"\\\n", " ", text)
     joined = re.sub(r'"\s*\n\s*"', " ", joined)  # python string concatenation
+    # The kiosk launcher keeps its flags in BROWSER_ARGS and adds --app= (the
+    # start URL, which carries a console ticket) on the launch line itself.
+    block = re.search(r'^BROWSER_ARGS="([^"$][^"]*)"', joined, re.M)
+    if block:
+        joined = joined.replace("$BROWSER_ARGS", block.group(1))
     return [line for line in joined.splitlines() if "--app=" in line]
 
 

@@ -106,7 +106,10 @@ def run(tmp_path, bright_for_s, cap_ms=None, grim_ok=True, lit=True, grim_hangs=
     (bindir / "sleep").write_text('#!/bin/sh\necho "sleep $*" >> "%s"\nexec %s "$@"\n' % (log, real_sleep))
     for n in ("grim", "swaymsg", "curl", "sleep"):
         os.chmod(bindir / n, 0o755)
-    env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]), XDG_RUNTIME_DIR=str(tmp_path))
+    # The page is told over the console channel, which needs the console secret.
+    (tmp_path / "console-secret").write_text("test-console-secret\n")
+    env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]), XDG_RUNTIME_DIR=str(tmp_path),
+               TAOS_CONSOLE_SECRET_FILE=str(tmp_path / "console-secret"))
     # No frame logger unless a test asks for one: the grim path stays what the
     # older tests measure, whatever is installed on the machine running them.
     env["TAOS_FRAMELOG"] = str(tmp_path / "no-framelog")

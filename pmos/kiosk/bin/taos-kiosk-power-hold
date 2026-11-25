@@ -19,6 +19,33 @@
 # and unlink is atomic, so a tap can never both toggle and open the menu.
 set -eu
 
+# --- the console secret ---------------------------------------------------
+# The controller accepts this call as the device's own screen only when it
+# carries the per-boot secret in /run/taos/console-secret. console_curl sends it
+# as an X-taOS-Console header written to curl's STDIN config (-K -), so it is
+# never on argv (every local user can read the process list) and never in an
+# environment. The file is read on every call: it changes every boot.
+#
+# No readable, well-formed secret: NO call is made (fail closed) and one line
+# goes to the journal until the secret is readable again. Usage is curl's own,
+# minus the header: console_curl -sS --max-time 2 -X POST URL (returns 77 when
+# it declined to call)
+console_curl() {
+    _cf="${TAOS_CONSOLE_SECRET_FILE:-/run/taos/console-secret}"
+    _cs="$(head -n 1 "$_cf" 2>/dev/null | tr -d '\r\n')"
+    _cm="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/taos-console-secret-missing}"
+    case "$_cs" in
+        ""|*[!A-Za-z0-9_-]*)
+            if [ -z "$_cm" ] || [ ! -e "$_cm" ]; then
+                logger -t taos-console "console secret unreadable at $_cf; not calling the controller" 2>/dev/null || true
+                if [ -n "$_cm" ]; then ( : > "$_cm" ) 2>/dev/null || true; fi
+            fi
+            return 77 ;;   # no secret: nothing was sent
+    esac
+    if [ -n "$_cm" ]; then rm -f "$_cm" 2>/dev/null || true; fi
+    printf 'header = "X-taOS-Console: %s"\n' "$_cs" | curl -K - "$@"
+}
+
 MARK="${XDG_RUNTIME_DIR:?taos-kiosk-power-hold: XDG_RUNTIME_DIR unset}/taos-power-hold"
 HOLD_SECS="${TAOS_KIOSK_POWER_HOLD_SECS:-1.5}"
 URL="http://127.0.0.1:${TAOS_PORT:-6969}/auth/lock-power-menu"
@@ -33,8 +60,10 @@ press)
         rm "$MARK" 2>/dev/null || exit 0
         # --max-time so a wedged controller cannot leave this subshell around
         # for the rest of the session.
-        curl -sS --max-time 3 -X POST -H "X-taOS-Console: 1" "$URL" >/dev/null 2>&1 \
-            || logger -t taos-power "menu request failed (controller down?)"
+        # 77 is console_curl's "no secret, nothing sent", already logged once.
+        console_curl -sS --max-time 3 -X POST "$URL" >/dev/null 2>&1 || {
+            [ "$?" -eq 77 ] || logger -t taos-power "menu request failed (controller down?)"
+        }
     ) &
     ;;
 release)

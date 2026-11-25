@@ -9,6 +9,33 @@
 # (it needs SWAYSOCK) as taos.
 set -eu
 
+# --- the console secret ---------------------------------------------------
+# The controller accepts this call as the device's own screen only when it
+# carries the per-boot secret in /run/taos/console-secret. console_curl sends it
+# as an X-taOS-Console header written to curl's STDIN config (-K -), so it is
+# never on argv (every local user can read the process list) and never in an
+# environment. The file is read on every call: it changes every boot.
+#
+# No readable, well-formed secret: NO call is made (fail closed) and one line
+# goes to the journal until the secret is readable again. Usage is curl's own,
+# minus the header: console_curl -sS --max-time 2 -X POST URL (returns 77 when
+# it declined to call)
+console_curl() {
+    _cf="${TAOS_CONSOLE_SECRET_FILE:-/run/taos/console-secret}"
+    _cs="$(head -n 1 "$_cf" 2>/dev/null | tr -d '\r\n')"
+    _cm="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/taos-console-secret-missing}"
+    case "$_cs" in
+        ""|*[!A-Za-z0-9_-]*)
+            if [ -z "$_cm" ] || [ ! -e "$_cm" ]; then
+                logger -t taos-console "console secret unreadable at $_cf; not calling the controller" 2>/dev/null || true
+                if [ -n "$_cm" ]; then ( : > "$_cm" ) 2>/dev/null || true; fi
+            fi
+            return 77 ;;   # no secret: nothing was sent
+    esac
+    if [ -n "$_cm" ]; then rm -f "$_cm" 2>/dev/null || true; fi
+    printf 'header = "X-taOS-Console: %s"\n' "$_cs" | curl -K - "$@"
+}
+
 # Touches, counted by the kernel. fts_ts is the digitiser (IRQ 169 on the
 # handset, measured); it only counts while touch is enabled, i.e. while the
 # panel is lit. Read by NAME so a renumbered IRQ still matches.
@@ -27,7 +54,7 @@ panel_off() {
 SCREEN=on
 panel_off && SCREEN=off
 # --max-time so a wedged controller cannot stall the watcher.
-curl -sS --max-time 2 -X POST -H "X-taOS-Console: 1" \
+console_curl -sS --max-time 2 -X POST \
     -H 'Content-Type: application/json' \
     -d "{\"screen\":\"$SCREEN\"}" \
     "http://127.0.0.1:${TAOS_PORT:-6969}/auth/lock-charge" \

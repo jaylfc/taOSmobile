@@ -22,10 +22,19 @@ SWAY_CONF="${TAOS_KIOSK_SWAY_CONF:-/etc/taos/sway-kiosk.conf}"
 # only be dimmed, leaving the output powered and touch live. See sway-kiosk.conf.
 COMPOSITOR=""
 COMPOSITOR_KIND=""
-for c in /usr/bin/sway /usr/sbin/sway /usr/local/bin/sway; do
-    [ -x "$c" ] && COMPOSITOR="$c" && COMPOSITOR_KIND="sway" && break
-done
-if [ -z "$COMPOSITOR" ]; then
+# TAOS_KIOSK_COMPOSITOR / TAOS_KIOSK_BROWSER name the binary to use instead of
+# searching. They exist so the tests can run this launcher against stand-ins;
+# the unit file does not set them. The kind (sway or cage) is the file name.
+if [ -n "${TAOS_KIOSK_COMPOSITOR:-}" ]; then
+    COMPOSITOR="$TAOS_KIOSK_COMPOSITOR"
+    COMPOSITOR_KIND="${COMPOSITOR##*/}"
+    [ -x "$COMPOSITOR" ] || COMPOSITOR=""
+else
+    for c in /usr/bin/sway /usr/sbin/sway /usr/local/bin/sway; do
+        [ -x "$c" ] && COMPOSITOR="$c" && COMPOSITOR_KIND="sway" && break
+    done
+fi
+if [ -z "$COMPOSITOR" ] && [ -z "${TAOS_KIOSK_COMPOSITOR:-}" ]; then
     for c in /usr/bin/cage /usr/sbin/cage /usr/local/bin/cage; do
         [ -x "$c" ] && COMPOSITOR="$c" && COMPOSITOR_KIND="cage" && break
     done
@@ -33,9 +42,13 @@ fi
 [ -n "$COMPOSITOR" ] || { echo "taos-kiosk: no wayland compositor found (sway, cage)" >&2; exit 1; }
 
 BROWSER=""
-for b in /usr/bin/chromium /usr/bin/chromium-browser /usr/lib/chromium/chrome; do
-    [ -x "$b" ] && BROWSER="$b" && break
-done
+if [ -n "${TAOS_KIOSK_BROWSER:-}" ]; then
+    [ -x "$TAOS_KIOSK_BROWSER" ] && BROWSER="$TAOS_KIOSK_BROWSER"
+else
+    for b in /usr/bin/chromium /usr/bin/chromium-browser /usr/lib/chromium/chrome; do
+        [ -x "$b" ] && BROWSER="$b" && break
+    done
+fi
 [ -n "$BROWSER" ] || { echo "taos-kiosk: no chromium binary found" >&2; exit 1; }
 
 # NOTE: the wait for the taOS server used to live HERE, before the compositor
@@ -46,6 +59,35 @@ done
 # The wait now happens INSIDE the session, in the runtime script below, so the
 # compositor comes up immediately and shows the boot wordmark as its background
 # while the server finishes starting. See sway-kiosk.conf.
+
+# THE START URL CARRIES THE CONSOLE TICKET. The controller treats a page as this
+# device's own screen only when the browser arrives with a one-time ticket that
+# `taos-console-url` mints from the per-boot secret file (the browser itself can
+# never read that file). So the browser is started at the URL the helper prints,
+# and ONLY at that: no helper, no secret, or no ticket means keep waiting and
+# retry, never a fall back to the plain controller URL (the helper's own
+# console_missing sign-in URL is not a ticket either). While it waits, the
+# session shows what it already shows before the browser is up: the boot
+# wordmark under sway, black under cage. Looked up as TAOS_CONSOLE_URL_TOOL,
+# else next to this script, else /usr/local/bin.
+CONSOLE_URL_TOOL="${TAOS_CONSOLE_URL_TOOL:-}"
+[ -n "$CONSOLE_URL_TOOL" ] || CONSOLE_URL_TOOL="$(dirname "$0")/taos-console-url"
+[ -x "$CONSOLE_URL_TOOL" ] || CONSOLE_URL_TOOL="/usr/local/bin/taos-console-url"
+RESOLVE_FN='resolve_start_url() {
+    _tool="$1"; _base="$2"; _n=0
+    while :; do
+        _u=""
+        if [ -x "$_tool" ]; then _u="$("$_tool" "$_base" 2>/dev/null)" || _u=""; fi
+        case "$_u" in
+            "$_base"/*console_ticket=?*) printf "%s\n" "$_u"; return 0 ;;
+        esac
+        if [ $((_n % 30)) -eq 0 ]; then
+            echo "taos-kiosk: no console ticket yet (helper or console secret missing); waiting, not starting an unauthenticated page" >&2
+        fi
+        _n=$((_n + 1))
+        sleep "${TAOS_KIOSK_CONSOLE_RETRY_S:-2}"
+    done
+}'
 
 # The two IME flags let a compositor keyboard (squeekboard, opt-in) auto-show on
 # text focus; they do nothing when none runs.
@@ -58,8 +100,7 @@ BROWSER_ARGS="--ozone-platform=wayland \
 --disable-features=TranslateUI \
 --disable-pinch \
 --overscroll-history-navigation=0 \
---user-data-dir=/var/lib/taos-kiosk/chrome \
---app=$TAOS_URL"
+--user-data-dir=/var/lib/taos-kiosk/chrome"
 
 # Remote debugging, OFF unless TAOS_KIOSK_DEBUG_PORT is set.
 #
@@ -105,7 +146,9 @@ while [ "\$i" -lt 60 ]; do
     i=\$((i + 1))
     sleep 1
 done
-exec "$BROWSER" $BROWSER_ARGS
+$RESOLVE_FN
+START_URL="\$(resolve_start_url "$CONSOLE_URL_TOOL" "$TAOS_URL")" || exit 1
+exec "$BROWSER" $BROWSER_ARGS --app="\$START_URL"
 SH
     chmod +x "$APP_SH"
     printf 'exec "%s"\n' "$APP_SH" > "$APP_CONF"
@@ -124,5 +167,7 @@ while [ "$i" -lt 60 ]; do
     i=$((i + 1))
     sleep 1
 done
+eval "$RESOLVE_FN"
+START_URL="$(resolve_start_url "$CONSOLE_URL_TOOL" "$TAOS_URL")" || exit 1
 # shellcheck disable=SC2086
-exec "$COMPOSITOR" -- "$BROWSER" $BROWSER_ARGS
+exec "$COMPOSITOR" -- "$BROWSER" $BROWSER_ARGS --app="$START_URL"

@@ -27,6 +27,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -201,16 +202,48 @@ def _fake_stop() -> dict:
 # shows before sign-in: the controller holds the call's state behind its own
 # TAOS_LOCK_DEMO_CALL flag, and there is no phone line anywhere behind it.
 #
-# Over LOOPBACK, deliberately: /auth/lock-call/* is console-only, and a
-# request from 127.0.0.1 with no forwarding headers is what console means.
-# demod runs on the handset, so it needs no token and no exemption.
+# Over LOOPBACK, deliberately: /auth/lock-call/* is console-only. Loopback alone
+# is not enough any more: demod runs on the handset as the controller's user, so
+# it reads the per-boot console secret from its file and sends it.
 CONTROLLER = os.environ.get("TAOS_DEMOD_CONTROLLER", "http://127.0.0.1:6969")
+
+# --- the console secret ------------------------------------------------------
+# The controller answers this only to a caller holding the per-boot secret in
+# /run/taos/console-secret (it is regenerated every boot, so it is read on EVERY
+# request, never cached). No usable file: no request is made, and that is
+# logged once until the file is readable again.
+_CONSOLE_SECRET_WARNED = False
+
+
+def _console_secret():
+    """The current console secret, or None. Never raises."""
+    global _CONSOLE_SECRET_WARNED
+    path = os.environ.get("TAOS_CONSOLE_SECRET_FILE") or "/run/taos/console-secret"
+    secret = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            first = f.readline().strip()
+        if first and all(c.isascii() and (c.isalnum() or c in "-_") for c in first):
+            secret = first
+    except (OSError, UnicodeDecodeError):
+        pass
+    if secret is None:
+        if not _CONSOLE_SECRET_WARNED:
+            _CONSOLE_SECRET_WARNED = True
+            print("%s: console secret unreadable at %s; not calling the controller"
+                  % ("taos-demod", path), file=sys.stderr, flush=True)
+    else:
+        _CONSOLE_SECRET_WARNED = False
+    return secret
 
 
 def _controller_post(path: str) -> dict:
+    secret = _console_secret()
+    if secret is None:
+        return {"ok": False, "error": "no console secret (file missing or unreadable)"}
     req = urllib.request.Request(CONTROLLER + path, data=b"{}", method="POST",
                                  headers={"Content-Type": "application/json",
-                                          "X-taOS-Console": "1"})
+                                          "X-taOS-Console": secret})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             resp.read()

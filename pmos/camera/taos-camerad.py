@@ -38,6 +38,7 @@ import struct
 import os
 import selectors
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -92,10 +93,47 @@ _LOCKED_SHOTS: dict[str, int] = {}
 _LOCKED_SHOTS_LOCK = threading.Lock()
 
 
+# --- the console secret ------------------------------------------------------
+# The controller answers this only to a caller holding the per-boot secret in
+# /run/taos/console-secret (it is regenerated every boot, so it is read on EVERY
+# request, never cached). No usable file: no request is made, and that is
+# logged once until the file is readable again.
+_CONSOLE_SECRET_WARNED = False
+
+
+def _console_secret():
+    """The current console secret, or None. Never raises."""
+    global _CONSOLE_SECRET_WARNED
+    path = os.environ.get("TAOS_CONSOLE_SECRET_FILE") or "/run/taos/console-secret"
+    secret = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            first = f.readline().strip()
+        if first and all(c.isascii() and (c.isalnum() or c in "-_") for c in first):
+            secret = first
+    except (OSError, UnicodeDecodeError):
+        pass
+    if secret is None:
+        if not _CONSOLE_SECRET_WARNED:
+            _CONSOLE_SECRET_WARNED = True
+            print("%s: console secret unreadable at %s; not calling the controller"
+                  % ("taos-camerad", path), file=sys.stderr, flush=True)
+    else:
+        _CONSOLE_SECRET_WARNED = False
+    return secret
+
+
 def _ask_lock_state():
-    """The controller's raw answer, parsed, or None. Split out to be stubbed."""
+    """The controller's raw answer, parsed, or None. Split out to be stubbed.
+
+    Without a console secret the question is not asked: the caller reads any
+    exception as "locked", which is the safe answer.
+    """
     import urllib.request
-    req = urllib.request.Request(LOCK_STATE_URL, headers={"X-taOS-Console": "1"})
+    secret = _console_secret()
+    if secret is None:
+        raise PermissionError("no console secret")
+    req = urllib.request.Request(LOCK_STATE_URL, headers={"X-taOS-Console": secret})
     with urllib.request.urlopen(req, timeout=LOCK_STATE_TIMEOUT) as r:
         if r.status != 200:
             return None
