@@ -255,3 +255,44 @@ rear 8192 for 8152 — so convert with `ffmpeg -f rawvideo -pix_fmt rgba -s <str
 
 ⚠ `/tmp` on the phone is tmpfs in RAM. A 20-frame front burst is 318 MB and one rear frame is
 201 MB; delete them after converting.
+
+
+## r9 — crash trace (netconsole + pstore/ramoops)
+
+`config-r9-crash-trace.diff` is config-only and enables:
+
+- `CONFIG_NETCONSOLE=y` and `CONFIG_NETCONSOLE_DYNAMIC=y`: stream kernel
+  messages over UDP, so a freeze that still answers ping leaves a trace. Dynamic
+  mode allows adding/removing targets at runtime via configfs.
+- `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`: persistent store backed by a
+  reserved RAM region (ramoops), so a trace survives the reset.
+- `CONFIG_PSTORE_CONSOLE=y`: captures kernel console output into pstore.
+- `CONFIG_PSTORE_PMSG=y`: captures userspace pmsg into pstore.
+
+The ramoops reserved-memory node is added by
+`0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch`, reserving
+`0x9c000000`-`0x9c200000` (2 MiB). That address sits in the gap between
+`modem_region@8b800000` (ends `0x9b800000`) and
+`qheebsp_dbg_vm_hyp_region@d0000000` (starts `0xd0000000`), so it does not
+overlap any reserved-memory region already declared in the board DTS.
+
+### Reading /sys/fs/pstore after a crash
+
+After a hard reset, mount pstore (if not auto-mounted) and list the records:
+
+```
+mount -t pstore pstore /sys/fs/pstore
+ls -la /sys/fs/pstore
+```
+
+Files are named by type and counter, e.g. `dmesg-ramoops-0`, `console-ramoops-0`,
+`pmsg-ramoops-0`. Read them with `cat` or copy them off the device before the
+next reboot, since ramoops contents are consumed/cleared on read depending on
+backend. `dmesg-ramoops-*` holds the kernel log tail, `console-ramoops-*` the
+console output, and `pmsg-ramoops-*` userspace messages.
+
+### Shipping
+
+This change ships only with the next kernel the owner chooses to flash. No
+on-device flashing is performed by this repository; flashing a new kernel is the
+owner's decision when a kernel update is due.
