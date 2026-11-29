@@ -73,6 +73,10 @@ def up(fd):
 NEED = {"tap": 2, "hold": 2, "swipe": 4}  # required integer arguments per verb
 
 
+def in_bounds(x, y):
+    return 0 <= x < W and 0 <= y < H
+
+
 def check(a):
     """Return why command a is unusable, or None. Never inject a half-parsed command."""
     if not a or a[0] not in NEED:
@@ -80,9 +84,17 @@ def check(a):
     if len(a) - 1 < NEED[a[0]]:
         return "needs %d numbers" % NEED[a[0]]
     try:
-        [int(v) for v in a[1:]]
+        nums = [int(v) for v in a[1:]]
     except ValueError:
         return "not a number"
+    if a[0] in ("tap", "hold"):
+        x, y = nums[0], nums[1]
+        if not in_bounds(x, y):
+            return "coordinate out of bounds"
+    else:  # swipe
+        x1, y1, x2, y2 = nums[0], nums[1], nums[2], nums[3]
+        if not (in_bounds(x1, y1) and in_bounds(x2, y2)):
+            return "coordinate out of bounds"
     return None
 
 

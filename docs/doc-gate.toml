@@ -70,6 +70,12 @@ unscanned_paths = [
   # domain), sherpa-onnx and espeak-ng names on-device paths, upstream URLs and
   # upstream repos' files (sherpa-onnx's cmake/), none of which are in this repo.
   "pmos/voice/NOTICE-TTS.md",
+  # Changelog fragments are per-PR and not referenced from other docs.
+  "changelog.d/*.md",
+  # pytest cache is a build artifact, not a doc.
+  "pmos/kiosk/.pytest_cache/README.md",
+  # RED-PROOF.md is a temporary file for the harness, removed before commit.
+  "RED-PROOF.md",
 ]
 
 # Build outputs that are gitignored, so they are absent from a fresh clone and
