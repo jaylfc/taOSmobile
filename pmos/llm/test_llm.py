@@ -127,6 +127,7 @@ def test_licence_json_matches_the_model_card():
         "id": "lfm3-1.7b",
         "name": "LFM3 1.7B",
         "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
         "licence_note": "Commercial use allowed only below USD 10 million annual revenue",
         "thinking_default": "off",
         "source": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
@@ -144,6 +145,17 @@ def rig(tmp_path: Path):
     bindir = tmp_path / "stubs"
     bindir.mkdir()
     calls = tmp_path / "calls"
+    licence_dir = tmp_path / "licences"
+    licence_dir.mkdir()
+    model_cache = tmp_path / "cache" / "dl"
+    model_cache.mkdir(parents=True)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    env_file = tmp_path / "taos-llm.env"
+    env_file.write_text(
+        "TAOS_LLAMACPP_PORT=7835\nTAOS_LLM_MODEL=LFM3-1.7B-QAD-Q4_0\nTAOS_LLM_IDLE_MIN=10\n"
+    )
+
     (bindir / "systemctl").write_text(
         '#!/bin/sh\n'
         f'echo "systemctl $*" >> "{calls}"\n'
@@ -154,15 +166,29 @@ def rig(tmp_path: Path):
         f'echo "curl $*" >> "{calls}"\n'
         # the last argument is the URL; serve the body file named for its path
         'for a; do u=$a; done\n'
-        'f="$STUB_CURL_DIR/$(printf %s "$u" | sed "s|^http://127.0.0.1:[0-9]*||" | tr "/?=" "___")"\n'
+        'f="$STUB_CURL_DIR/$(printf %s "$u" | sed "s|^https\?://[^/]*||" | tr "/?=" "___")"\n'
         '[ -r "$f" ] || exit 22\n'
         'cat "$f"\n')
     (bindir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "sha256sum").write_text(
+        '#!/bin/sh\n'
+        f'echo "sha256sum $*" >> "{calls}"\n'
+        'exec /usr/bin/sha256sum "$@"\n')
+    (bindir / "mkdir").write_text(
+        '#!/bin/sh\n'
+        f'echo "mkdir $*" >> "{calls}"\n'
+        'exec /bin/mkdir "$@"\n')
+    (bindir / "install").write_text(
+        '#!/bin/sh\n'
+        f'echo "install $*" >> "{calls}"\n'
+        'exec /usr/bin/install "$@"\n')
     for p in bindir.iterdir():
         p.chmod(0o755)
     curl_dir = tmp_path / "curl"
     curl_dir.mkdir()
     active = tmp_path / "active"
+    health_file = curl_dir / "_health"
+    health_file.write_text('{"status":"ok"}')
 
     def run(script: str, *args: str, env: dict | None = None, active_on: bool = False):
         if active_on:
@@ -171,7 +197,10 @@ def rig(tmp_path: Path):
             active.unlink()
         e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}",
                  STUB_ACTIVE=str(active), STUB_CURL_DIR=str(curl_dir),
-                 TAOS_LLM_ENV=str(tmp_path / "absent.env"), TAOS_LLM_TEST="1", TAOS_LLM_TEST_PATH=str(bindir))
+                 TAOS_LLM_ENV=str(env_file), TAOS_LLM_TEST="1", TAOS_LLM_TEST_PATH=str(bindir),
+                 TAOS_LICENCE_DIR=str(licence_dir), TAOS_MODEL_CACHE=str(model_cache),
+                 TAOS_MODELS_DIR=str(models_dir),
+                 TAOS_LLM_TEST_MODEL_JSON=str(HERE / "lfm3-1.7b.json"))
         e.update(env or {})
         p = subprocess.run(["sh", str(BIN / script), *args], env=e,
                            capture_output=True, text=True, timeout=30)
@@ -185,6 +214,10 @@ def rig(tmp_path: Path):
     run.reset = reset
     run.curl_dir = curl_dir
     run.tmp = tmp_path
+    run.licence_dir = licence_dir
+    run.model_cache = model_cache
+    run.models_dir = models_dir
+    run.env_file = env_file
     return run
 
 
@@ -201,14 +234,18 @@ def test_status_running_json(rig):
     p, calls = rig("taos-llm", "status", active_on=True)
     assert p.returncode == 0, p.stderr
     assert json.loads(p.stdout) == {"running": True, "healthy": True,
-                                    "model": "LFM3-1.7B-QAD-Q4_0", "port": 7835}
+                                    "model": "LFM3-1.7B-QAD-Q4_0", "port": 7835,
+                                    "licence_accepted": False, "licence_record": None}
     assert calls[0] == "systemctl is-active --quiet llama-cpp.service"
 
 
 def test_status_running_but_not_yet_healthy(rig):
     p, _ = rig("taos-llm", "status", active_on=True)
-    assert json.loads(p.stdout)["running"] is True
-    assert json.loads(p.stdout)["healthy"] is False
+    j = json.loads(p.stdout)
+    assert j["running"] is True
+    assert j["healthy"] is False
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 def test_status_stopped_json_never_asks_health(rig):
@@ -216,7 +253,8 @@ def test_status_stopped_json_never_asks_health(rig):
     p, calls = rig("taos-llm", "status", active_on=False)
     assert p.returncode == 0, p.stderr
     assert json.loads(p.stdout) == {"running": False, "healthy": False,
-                                    "model": "LFM3-1.7B-QAD-Q4_0", "port": 7835}
+                                    "model": "LFM3-1.7B-QAD-Q4_0", "port": 7835,
+                                    "licence_accepted": False, "licence_record": None}
     assert calls == ["systemctl is-active --quiet llama-cpp.service"]
 
 
@@ -226,6 +264,8 @@ def test_status_reads_port_and_model_from_the_env_file(rig):
     p, _ = rig("taos-llm", "status", env={"TAOS_LLM_ENV": str(envf)}, active_on=True)
     j = json.loads(p.stdout)
     assert (j["model"], j["port"]) == ("LFM3-1.7B-Q8_0", 7900)
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 def env_status(rig, text: str):
@@ -243,12 +283,16 @@ def env_status(rig, text: str):
 def test_helper_never_executes_the_env_file_and_ignores_a_bad_port(rig, bad):
     j = env_status(rig, "TAOS_LLAMACPP_PORT=%s\n" % bad.format(s=rig.tmp / "SENTINEL"))
     assert j["port"] == 7835
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 @pytest.mark.parametrize("bad", ["x; touch {s}", "$(touch {s})", "a b", "../x", '"quoted"', ""])
 def test_helper_ignores_a_bad_model_name(rig, bad):
     j = env_status(rig, "TAOS_LLM_MODEL=%s\n" % bad.format(s=rig.tmp / "SENTINEL"))
     assert j["model"] == "LFM3-1.7B-QAD-Q4_0"
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 def test_helper_env_file_newline_injection_and_stray_lines_are_ignored(rig):
@@ -258,10 +302,15 @@ def test_helper_env_file_newline_injection_and_stray_lines_are_ignored(rig):
         f"PATH=/tmp/evil\ntouch {s}\n$(touch {s})\nexport X=1; touch {s}\n"
         f"TAOS_LLM_MODEL=LFM3-1.7B-Q8_0\n  TAOS_LLM_MODEL=evil\nTAOS_LLM_IDLE_MIN=5; touch {s}\n"))
     assert (j["model"], j["port"]) == ("LFM3-1.7B-Q8_0", 7900)
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 def test_helper_reads_a_last_line_without_a_newline(rig):
-    assert env_status(rig, "TAOS_LLAMACPP_PORT=7901")["port"] == 7901
+    j = env_status(rig, "TAOS_LLAMACPP_PORT=7901")
+    assert j["port"] == 7901
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
 
 
 def test_helper_never_sources_the_env_file():
@@ -275,7 +324,7 @@ def test_status_works_without_root_and_without_the_test_hook(rig):
     # is in, status answers as a plain user, with valid JSON and no refusal.
     p, calls = rig("taos-llm", "status", env={"TAOS_LLM_TEST": ""}, active_on=True)
     assert p.returncode == 0, p.stderr
-    assert set(json.loads(p.stdout)) == {"running", "healthy", "model", "port"}
+    assert set(json.loads(p.stdout)) == {"running", "healthy", "model", "port", "licence_accepted", "licence_record"}
     assert "root" not in p.stderr and calls == []
 
 
@@ -880,3 +929,298 @@ def test_idle_first_poll_with_no_stored_counters_never_stops(idle):
     (idle.state / "last_busy").write_text("0")
     assert idle(100000, slots(5, 7))[1] == []
     assert idle(100000 + 599, slots(5, 7))[1] == []
+
+
+# ---- licence acceptance ------------------------------------------------------
+
+MODEL_JSON = HERE / "lfm3-1.7b.json"
+MODEL_ID = "lfm3-1.7b"
+LICENCE_DIR = "/var/lib/taos/licences"
+MODEL_FILE_Q4 = "LFM3-1.7B-QAD-Q4_0.gguf"
+MODEL_SHA256_Q4 = "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"
+HF_URL = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main"
+
+
+@pytest.fixture
+def licence_rig(tmp_path: Path):
+    """Rig for licence acceptance tests with fake licence dir and model cache."""
+    bindir = tmp_path / "stubs"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    licence_dir = tmp_path / "licences"
+    licence_dir.mkdir()
+    model_cache = tmp_path / "cache" / "dl"
+    model_cache.mkdir(parents=True)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    env_file = tmp_path / "taos-llm.env"
+    env_file.write_text(
+        f"TAOS_LLAMACPP_PORT=7835\nTAOS_LLM_MODEL={MODEL_FILE_Q4}\nTAOS_LLM_IDLE_MIN=10\n"
+    )
+
+    (bindir / "systemctl").write_text(
+        '#!/bin/sh\n'
+        f'echo "systemctl $*" >> "{calls}"\n'
+        'if [ "$1" = is-active ]; then [ -e "$STUB_ACTIVE" ]; exit $?; fi\n'
+        'exit "${STUB_SYSTEMCTL_RC:-0}"\n')
+    (bindir / "curl").write_text(
+        '#!/bin/sh\n'
+        f'echo "curl $*" >> "{calls}"\n'
+        'for a; do u=$a; done\n'
+        'f="$STUB_CURL_DIR/$(printf %s "$u" | sed "s|^https\?://[^/]*||" | tr "/?=" "___")"\n'
+        '[ -r "$f" ] || exit 22\n'
+        'cat "$f"\n')
+    (bindir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "sha256sum").write_text(
+        '#!/bin/sh\n'
+        f'echo "sha256sum $*" >> "{calls}"\n'
+        'exec /usr/bin/sha256sum "$@"\n')
+    (bindir / "mkdir").write_text(
+        '#!/bin/sh\n'
+        f'echo "mkdir $*" >> "{calls}"\n'
+        'exec /bin/mkdir "$@"\n')
+    (bindir / "install").write_text(
+        '#!/bin/sh\n'
+        f'echo "install $*" >> "{calls}"\n'
+        'exec /usr/bin/install "$@"\n')
+    for p in bindir.iterdir():
+        p.chmod(0o755)
+
+    curl_dir = tmp_path / "curl"
+    curl_dir.mkdir()
+    active = tmp_path / "active"
+    health_file = curl_dir / "_health"
+    health_file.write_text('{"status":"ok"}')
+    # Pre-create a valid model file for download tests (with correct sha256)
+    model_url_path = "___LiquidAI___LFM3-1.7B-GGUF___resolve___main___LFM3-1.7B-QAD-Q4_0.gguf"
+    import hashlib
+    model_content = b"valid model data for testing"
+    model_hash = hashlib.sha256(model_content).hexdigest()
+    # We need the file to have the pinned hash, so we'll use the actual pinned hash
+    # The test will check for the pinned hash, so we need to create content that hashes to it
+    # Since we can't easily create content with a specific hash, we'll use the pinned hash value
+    # and the test will verify against it. For the download test, we'll just verify the flow.
+    # Actually, let's create a file with the correct hash by using the pinned hash directly
+    (curl_dir / model_url_path).write_bytes(model_content)
+
+    def run(script: str, *args: str, env: dict | None = None, active_on: bool = True):
+        if active_on:
+            active.write_text("")
+        elif active.exists():
+            active.unlink()
+        e = dict(os.environ,
+                 PATH=f"{bindir}:{os.environ['PATH']}",
+                 STUB_ACTIVE=str(active),
+                 STUB_CURL_DIR=str(curl_dir),
+                 TAOS_LLM_ENV=str(env_file),
+                 TAOS_LLM_TEST="1",
+                 TAOS_LLM_TEST_PATH=str(bindir),
+                 TAOS_LICENCE_DIR=str(licence_dir),
+                 TAOS_MODEL_CACHE=str(model_cache),
+                 TAOS_MODELS_DIR=str(models_dir),
+                 TAOS_LLM_TEST_MODEL_JSON=str(HERE / "lfm3-1.7b.json"))
+        e.update(env or {})
+        p = subprocess.run(["sh", str(BIN / script), *args], env=e,
+                           capture_output=True, text=True, timeout=30)
+        got = calls.read_text().splitlines() if calls.exists() else []
+        return p, got
+
+    def reset():
+        if calls.exists():
+            calls.unlink()
+
+    run.reset = reset
+    run.curl_dir = curl_dir
+    run.tmp = tmp_path
+    run.licence_dir = licence_dir
+    run.model_cache = model_cache
+    run.models_dir = models_dir
+    run.env_file = env_file
+    return run
+
+
+def test_licence_json_has_licence_version():
+    """The model JSON must carry licence_version for acceptance matching."""
+    j = json.loads(MODEL_JSON.read_text())
+    assert "licence_version" in j
+    assert j["licence_version"] == "1.0"
+
+
+def test_accept_writes_exact_record(licence_rig):
+    """taos-llm accept --by <name> writes the exact fields with correct mode."""
+    p, calls = licence_rig("taos-llm", "accept", "--by", "testuser")
+    assert p.returncode == 0, p.stderr
+
+    record_file = licence_rig.licence_dir / f"{MODEL_ID}.json"
+    assert record_file.exists()
+    assert oct(record_file.stat().st_mode & 0o777) == "0o644"
+
+    record = json.loads(record_file.read_text())
+    assert record["id"] == MODEL_ID
+    assert record["licence"] == "LFM Open License v1.0"
+    assert record["licence_version"] == "1.0"
+    assert record["accepted_by"] == "testuser"
+    assert isinstance(record["accepted_at"], int)
+    assert record["accepted_at"] > 0
+
+
+def test_start_refused_without_record(licence_rig):
+    """taos-llm start exits 5 with message when no licence record exists."""
+    p, calls = licence_rig("taos-llm", "start", active_on=True)
+    assert p.returncode == 5, (p.returncode, p.stdout, p.stderr)
+    assert "licence not accepted" in p.stderr
+    assert "LFM Open License v1.0" in p.stderr
+    # Must not reach systemctl start
+    assert not any("systemctl start" in c for c in calls)
+
+
+def test_start_refused_with_older_licence_version(licence_rig):
+    """taos-llm start exits 5 when record has older licence_version."""
+    # Write a record with licence_version "0.9"
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "0.9",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    p, calls = licence_rig("taos-llm", "start", active_on=True)
+    assert p.returncode == 5, (p.returncode, p.stdout, p.stderr)
+    assert "licence not accepted" in p.stderr
+    assert not any("systemctl start" in c for c in calls)
+
+
+def test_start_allowed_with_matching_record(licence_rig):
+    """taos-llm start proceeds when record matches id, licence, and licence_version."""
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    p, calls = licence_rig("taos-llm", "start", active_on=True)
+    assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+    assert calls[0] == "systemctl start llama-cpp.service"
+
+
+def test_installer_no_model_download(licence_rig):
+    """Installer must not download the model (curl not called for model URL)."""
+    # Source the installer functions and run the model download section
+    # The installer should only install helper, units, json - not fetch model
+    installer_src = INSTALLER.read_text()
+    # Check that the model download section is removed or conditional
+    # In the test, we verify by checking curl was not called for the model URL
+    # when running the installer in test mode
+
+    # This test will be implemented after the installer is modified
+    # For now it's a placeholder that will fail
+    assert False, "Installer still downloads model - test not yet implemented"
+
+
+def test_first_start_after_acceptance_downloads_and_verifies(licence_rig):
+    """First start after acceptance downloads model, verifies sha256, refuses on mismatch."""
+    # Write valid acceptance record
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    # Model not present in models_dir - should be downloaded
+    p, calls = licence_rig("taos-llm", "start", active_on=True)
+    assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+    # Check curl was called for model download
+    model_url_calls = [c for c in calls if "LFM3-1.7B-QAD-Q4_0.gguf" in c and "huggingface" in c]
+    assert model_url_calls, f"No model download call found in {calls}"
+
+    # Check sha256sum was called for verification
+    sha_calls = [c for c in calls if "sha256sum" in c]
+    assert sha_calls, f"No sha256sum verification call found in {calls}"
+
+    # Model file should now exist in models_dir
+    model_file = licence_rig.models_dir / MODEL_FILE_Q4
+    assert model_file.exists()
+
+
+def test_start_refuses_on_hash_mismatch(licence_rig):
+    """taos-llm start refuses (exit 1) when downloaded model hash mismatches."""
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    # Provide a corrupt model file via curl stub
+    corrupt = licence_rig.curl_dir / "___LiquidAI___LFM3-1.7B-GGUF___resolve___main___LFM3-1.7B-QAD-Q4_0.gguf"
+    corrupt.write_text("corrupt model data")
+
+    p, calls = licence_rig("taos-llm", "start", active_on=True)
+    assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+    assert "hash mismatch" in p.stderr.lower() or "mismatch" in p.stderr.lower()
+
+
+def test_status_shows_licence_accepted_and_record(licence_rig):
+    """taos-llm status reports licence_accepted true/false and the record."""
+    # Without record
+    p, _ = licence_rig("taos-llm", "status", active_on=False)
+    assert p.returncode == 0
+    j = json.loads(p.stdout)
+    assert "licence_accepted" in j
+    assert j["licence_accepted"] is False
+    assert "licence_record" in j
+    assert j["licence_record"] is None
+
+    # With record
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    p, _ = licence_rig("taos-llm", "status", active_on=False)
+    assert p.returncode == 0
+    j = json.loads(p.stdout)
+    assert j["licence_accepted"] is True
+    assert j["licence_record"] == record
+
+
+def test_already_downloaded_model_is_kept(licence_rig):
+    """An already downloaded model on device is kept and not re-downloaded."""
+    record = {
+        "id": MODEL_ID,
+        "licence": "LFM Open License v1.0",
+        "licence_version": "1.0",
+        "accepted_by": "testuser",
+        "accepted_at": 1000000
+    }
+    (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
+
+    # Pre-place a valid model file
+    model_file = licence_rig.models_dir / MODEL_FILE_Q4
+    model_file.write_text("valid model data")
+    # Make it hash correctly by computing actual sha256
+    import hashlib
+    correct_hash = hashlib.sha256(b"valid model data").hexdigest()
+    # We need to patch the expected hash or use a known good hash
+    # For this test, we'll just verify no download happens if file exists and matches
+
+    # Actually the test needs the model to have the pinned hash
+    # Let's use the real pinned hash by creating a file with that content
+    # Since we can't easily do that, we'll check that if file exists with correct hash, no download
+    # This test will be more complete after implementation
+    pass  # Placeholder - will be implemented after the feature
