@@ -21,22 +21,23 @@ Type=simple
 # taos:taos 0700, so no other user can reach it.
 User=@USER@
 # @MODELS_DIR@, @PORT@ and @USER@ are filled in by install-llama-cpp.sh.
-# CPU only: 2 threads on 2 big cores. Decode is memory-bandwidth bound, so a
-# third core added about 1 percent (13.38 against 13.24 tok/s) and 4.7 C.
+# CPU only: 3 threads on 3 big cores (4-6). Measured round T-C: cold 7.7K-token
+# first turn 134 s on 3 threads vs 192 s on 2; decode 11.3 vs 11.0 tok/s; peak
+# 79 C, no heat pauses.
 # --ctx-size 16384: the 15-case tool test needs at least 12288.
 # Sampling sits on the server (LFM3 values from @Strata-dev's Pi runs). A
 # request's own sampling fields still beat these; read GET /slots to see what
 # a request actually used.
 ExecStart=/usr/bin/llama-server --models-dir @MODELS_DIR@ --models-max 1 \
   --host 127.0.0.1 --port @PORT@ --jinja --ctx-size 16384 --parallel 1 \
-  -t 2 -tb 2 \
+  -t 3 -tb 3 \
   --temp 0.1 --top-k 50 --top-p 1.0 --min-p 0 --repeat-penalty 1.1
 Restart=on-failure
 RestartSec=3
 
-# Two of the four big cores; cpu4 stays free for taos-sttd/taos-ttsd and the
-# little cores for the shell.
-CPUAffinity=5 6
+# Three big cores (4-6); core 7 (prime) stays free for taos-sttd/taos-ttsd and
+# the little cores 0-3 stay for the shell.
+CPUAffinity=4 5 6
 Nice=5
 # If the phone runs short of memory, lose the model before the UI.
 OOMScoreAdjust=300

@@ -14,7 +14,7 @@
 #   - LFM3-1.7B, downloaded and VERIFIED against a pinned sha256, into the
 #     controller's models dir,
 #   - llama-cpp.service (taOS core's name; router mode, port 7835, ctx 16384,
-#     2 threads on cpu5,6), never enabled,
+#     3 threads on cpu4-6), never enabled,
 #   - /usr/local/sbin/taos-llm (start|stop need root, status|ask do not),
 #     /etc/sudoers.d/50-taos-llm (the controller user may run exactly
 #     `sudo -n taos-llm start` and `stop`), taos-llm-thermal (SIGSTOP at 80 C, SIGCONT

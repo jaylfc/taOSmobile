@@ -6,5 +6,5 @@
   "source": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
   "offline": true,
   "thinking_default": "off",
-  "performance_note": "On this phone it runs on 2 cores to stay cool: about 9 tokens per second, and a long first prompt takes about 3 minutes. Agents with long system prompts should use host models (the default)."
+  "performance_note": "On this phone it runs on 3 cores (4-6) to stay cool: decode about 11 tokens per second, and a 7.7K-token first prompt takes 134 s on 3 threads (192 s on 2). Peak 79 C, no heat pauses. Agents with long system prompts should use host models (the default)."
 }
