@@ -1,0 +1,15 @@
+[Unit]
+Description=taOS Lock Screen Data Feed
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/taos-lock-feed
+Restart=on-failure
+RestartSec=10
+Environment=TAOS_LOCK_FEED_BASE=http://127.0.0.1:6969
+Environment=TAOS_LOCK_FEED_SYSFS=/sys
+
+[Install]
+WantedBy=default.target

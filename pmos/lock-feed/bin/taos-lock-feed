@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+import os
+import sys
+import json
+import time
+import signal
+import logging
+import urllib.request
+import urllib.error
+import tempfile
+import stat
+import pwd
+from pathlib import Path
+from typing import Optional, Dict, Any, List
+from urllib.parse import urlparse
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger(__name__)
+
+DEFAULT_BASE = "http://127.0.0.1:6969"
+DEFAULT_SYSFS = "/sys"
+TIMEOUT = 5
+MAX_BODY = 256 * 1024
+MAX_AVATAR = 1024 * 1024
+SLUG_PATTERN = r'^[a-z0-9-]{1,64}$'
+
+SOURCES = [
+    ("/auth/lock-weather", 15 * 60, "weather.json"),
+    ("/auth/lock-widgets", 15, "agents.json"),
+    ("/auth/lock-notifications", 15 * 60, "alerts.json"),
+    ("/auth/lock-stats", 10, "stats.json"),
+]
+
+class LockFeed:
+    def __init__(self, base_url: str, sysfs_root: str, once: bool):
+        self.base_url = base_url
+        self.sysfs_root = sysfs_root
+        self.once = once
+        self.running = True
+        self.last_run: Dict[str, float] = {}
+        signal.signal(signal.SIGTERM, self._stop)
+        signal.signal(signal.SIGINT, self._stop)
+
+    def _stop(self, signum, frame):
+        self.running = False
+
+    def validate_base_url(self) -> bool:
+        parsed = urlparse(self.base_url)
+        host = parsed.hostname or ""
+        if host not in ("127.0.0.1", "localhost"):
+            log.error("refused base url host %s", host)
+            return False
+        return True
+
+    def validate_out_dir(self, out_dir: Path) -> bool:
+        try:
+            st = out_dir.stat()
+        except FileNotFoundError:
+            return True
+        if out_dir.is_symlink():
+            log.error("OUT is a symlink")
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            log.error("OUT is not a directory")
+            return False
+        if st.st_uid != os.getuid():
+            log.error("OUT not owned by current uid")
+            return False
+        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            log.error("OUT has group/other permissions")
+            return False
+        return True
+
+    def ensure_dir(self, path: Path, mode: int = 0o700) -> bool:
+        try:
+            path.mkdir(mode=mode, parents=True, exist_ok=True)
+            st = path.stat()
+            if st.st_uid != os.getuid() or (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+                log.error("directory %s has bad ownership or permissions", path)
+                return False
+            return True
+        except OSError as e:
+            log.error("failed to create directory %s: %s", path, e)
+            return False
+
+    def atomic_write(self, dest: Path, data: bytes) -> bool:
+        try:
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(dest.with_suffix(dest.suffix + ".tmp"), os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+            os.replace(tmp_path, dest)
+            dir_fd = os.open(dest.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return True
+        except OSError as e:
+            log.error("atomic write failed for %s: %s", dest, e)
+            try:
+                tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+
+    def fetch_json(self, url: str, max_size: int = MAX_BODY) -> Optional[Any]:
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                if resp.status != 200:
+                    log.warning("non-200 status %d for %s", resp.status, url)
+                    return None
+                body = resp.read(max_size + 1)
+                if len(body) > max_size:
+                    log.warning("response too large for %s", url)
+                    return None
+                data = json.loads(body.decode())
+                if not isinstance(data, (dict, list)):
+                    log.warning("response not object or list for %s", url)
+                    return None
+                return data
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError) as e:
+            log.warning("fetch failed for %s: %s", url, e)
+            return None
+
+    def fetch_avatar(self, url: str) -> Optional[bytes]:
+        try:
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                if resp.status != 200:
+                    log.warning("non-200 status %d for avatar %s", resp.status, url)
+                    return None
+                body = resp.read(MAX_AVATAR + 1)
+                if len(body) > MAX_AVATAR:
+                    log.warning("avatar too large for %s", url)
+                    return None
+                return body
+        except (urllib.error.URLError, TimeoutError) as e:
+            log.warning("avatar fetch failed for %s: %s", url, e)
+            return None
+
+    def write_file(self, out_dir: Path, filename: str, data: Any) -> bool:
+        payload = json.dumps({"written_at": int(time.time()), "data": data}, separators=(",", ":")).encode()
+        return self.atomic_write(out_dir / filename, payload)
+
+    def write_avatar(self, avatars_dir: Path, slug: str, data: bytes) -> bool:
+        if not __import__("re").match(SLUG_PATTERN, slug):
+            log.warning("invalid avatar slug %s", slug)
+            return False
+        return self.atomic_write(avatars_dir / f"{slug}.jpg", data)
+
+    def read_battery(self) -> Optional[Dict[str, Any]]:
+        power_supply = Path(self.sysfs_root) / "class" / "power_supply"
+        if not power_supply.exists():
+            return None
+        for supply in power_supply.iterdir():
+            type_file = supply / "type"
+            if not type_file.exists():
+                continue
+            try:
+                if type_file.read_text().strip() != "Battery":
+                    continue
+            except OSError:
+                continue
+            capacity_file = supply / "capacity"
+            status_file = supply / "status"
+            try:
+                percent = int(capacity_file.read_text().strip())
+                charging = status_file.read_text().strip().lower() in ("charging", "full")
+                return {"percent": max(0, min(100, percent)), "charging": charging}
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def read_torch(self) -> Optional[Dict[str, bool]]:
+        leds_dir = Path(self.sysfs_root) / "class" / "leds"
+        if not leds_dir.exists():
+            return None
+        for led in leds_dir.iterdir():
+            name = led.name.lower()
+            if "flash" in name or "torch" in name:
+                brightness_file = led / "brightness"
+                max_brightness_file = led / "max_brightness"
+                try:
+                    brightness = int(brightness_file.read_text().strip())
+                    max_brightness = int(max_brightness_file.read_text().strip())
+                    return {"on": brightness > 0 and max_brightness > 0}
+                except (OSError, ValueError):
+                    continue
+        return None
+
+    def process_agents(self, out_dir: Path, avatars_dir: Path, agents_data: Any) -> None:
+        if not isinstance(agents_data, list):
+            return
+        for agent in agents_data:
+            if not isinstance(agent, dict):
+                continue
+            avatar = agent.get("avatar")
+            if not isinstance(avatar, str):
+                continue
+            if not avatar.startswith("/auth/lock-avatar/"):
+                continue
+            slug = avatar[len("/auth/lock-avatar/"):]
+            if not __import__("re").match(SLUG_PATTERN, slug):
+                continue
+            avatar_url = f"{self.base_url}{avatar}"
+            img_data = self.fetch_avatar(avatar_url)
+            if img_data is not None:
+                self.write_avatar(avatars_dir, slug, img_data)
+
+    def run_once(self, out_dir: Path, avatars_dir: Path) -> None:
+        for path, interval, filename in SOURCES:
+            url = f"{self.base_url}{path}"
+            data = self.fetch_json(url)
+            if data is not None:
+                self.write_file(out_dir, filename, data)
+            else:
+                log.debug("keeping old file for %s", filename)
+
+        battery = self.read_battery()
+        if battery is not None:
+            self.write_file(out_dir, "battery.json", battery)
+
+        torch = self.read_torch()
+        if torch is not None:
+            self.write_file(out_dir, "torch.json", torch)
+
+        agents_file = out_dir / "agents.json"
+        if agents_file.exists():
+            try:
+                with agents_file.open() as f:
+                    agents_data = json.load(f).get("data")
+                self.process_agents(out_dir, avatars_dir, agents_data)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def run(self) -> int:
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not xdg_runtime or not os.path.isabs(xdg_runtime):
+            log.error("XDG_RUNTIME_DIR unset or not absolute")
+            return 2
+
+        out_dir = Path(xdg_runtime) / "taos-lock"
+        avatars_dir = out_dir / "avatars"
+
+        if not self.validate_out_dir(out_dir):
+            return 3
+        if not self.validate_out_dir(avatars_dir):
+            return 3
+        if not self.ensure_dir(out_dir):
+            return 3
+        if not self.ensure_dir(avatars_dir):
+            return 3
+
+        if self.once:
+            self.run_once(out_dir, avatars_dir)
+            return 0
+
+        while self.running:
+            now = time.time()
+            for path, interval, filename in SOURCES:
+                last = self.last_run.get(path, 0)
+                if now - last >= interval:
+                    url = f"{self.base_url}{path}"
+                    data = self.fetch_json(url)
+                    if data is not None:
+                        self.write_file(out_dir, filename, data)
+                    self.last_run[path] = now
+
+            if now - self.last_run.get("battery", 0) >= 60:
+                battery = self.read_battery()
+                if battery is not None:
+                    self.write_file(out_dir, "battery.json", battery)
+                self.last_run["battery"] = now
+
+            if now - self.last_run.get("torch", 0) >= 5:
+                torch = self.read_torch()
+                if torch is not None:
+                    self.write_file(out_dir, "torch.json", torch)
+                self.last_run["torch"] = now
+
+            if now - self.last_run.get("avatars", 0) >= 15:
+                agents_file = out_dir / "agents.json"
+                if agents_file.exists():
+                    try:
+                        with agents_file.open() as f:
+                            agents_data = json.load(f).get("data")
+                        self.process_agents(out_dir, avatars_dir, agents_data)
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                self.last_run["avatars"] = now
+
+            time.sleep(1)
+
+        return 0
+
+
+def main() -> int:
+    once = "--once" in sys.argv
+    base_url = os.environ.get("TAOS_LOCK_FEED_BASE", DEFAULT_BASE)
+    sysfs_root = os.environ.get("TAOS_LOCK_FEED_SYSFS", DEFAULT_SYSFS)
+
+    feed = LockFeed(base_url, sysfs_root, once)
+
+    if not feed.validate_base_url():
+        return 2
+
+    return feed.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
