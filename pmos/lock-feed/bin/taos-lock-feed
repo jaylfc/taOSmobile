@@ -10,6 +10,7 @@ import urllib.error
 import tempfile
 import stat
 import pwd
+import re
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from urllib.parse import urlparse
@@ -86,13 +87,13 @@ class LockFeed:
     def atomic_write(self, dest: Path, data: bytes) -> bool:
         try:
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(dest.with_suffix(dest.suffix + ".tmp"), os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+            tmp_path = dest.with_name(dest.name + ".tmp")
+            fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
             try:
                 os.write(fd, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            tmp_path = dest.with_suffix(dest.suffix + ".tmp")
             os.replace(tmp_path, dest)
             dir_fd = os.open(dest.parent, os.O_DIRECTORY | os.O_RDONLY)
             try:
@@ -103,7 +104,7 @@ class LockFeed:
         except OSError as e:
             log.error("atomic write failed for %s: %s", dest, e)
             try:
-                tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+                tmp_path = dest.with_name(dest.name + ".tmp")
                 if tmp_path.exists():
                     tmp_path.unlink()
             except OSError:
@@ -151,7 +152,7 @@ class LockFeed:
         return self.atomic_write(out_dir / filename, payload)
 
     def write_avatar(self, avatars_dir: Path, slug: str, data: bytes) -> bool:
-        if not __import__("re").match(SLUG_PATTERN, slug):
+        if not re.match(SLUG_PATTERN, slug):
             log.warning("invalid avatar slug %s", slug)
             return False
         return self.atomic_write(avatars_dir / f"{slug}.jpg", data)
@@ -208,21 +209,23 @@ class LockFeed:
             if not avatar.startswith("/auth/lock-avatar/"):
                 continue
             slug = avatar[len("/auth/lock-avatar/"):]
-            if not __import__("re").match(SLUG_PATTERN, slug):
+            if not re.match(SLUG_PATTERN, slug):
                 continue
             avatar_url = f"{self.base_url}{avatar}"
             img_data = self.fetch_avatar(avatar_url)
             if img_data is not None:
                 self.write_avatar(avatars_dir, slug, img_data)
 
-    def run_once(self, out_dir: Path, avatars_dir: Path) -> None:
+    def run_once(self, out_dir: Path, avatars_dir: Path) -> bool:
+        all_ok = True
         for path, interval, filename in SOURCES:
             url = f"{self.base_url}{path}"
             data = self.fetch_json(url)
             if data is not None:
                 self.write_file(out_dir, filename, data)
             else:
-                log.debug("keeping old file for %s", filename)
+                log.warning("failed to fetch %s, keeping old file", filename)
+                all_ok = False
 
         battery = self.read_battery()
         if battery is not None:
@@ -240,6 +243,8 @@ class LockFeed:
                 self.process_agents(out_dir, avatars_dir, agents_data)
             except (OSError, json.JSONDecodeError):
                 pass
+
+        return all_ok
 
     def run(self) -> int:
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -260,8 +265,8 @@ class LockFeed:
             return 3
 
         if self.once:
-            self.run_once(out_dir, avatars_dir)
-            return 0
+            ok = self.run_once(out_dir, avatars_dir)
+            return 0 if ok else 1
 
         while self.running:
             now = time.time()

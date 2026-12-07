@@ -116,6 +116,14 @@ class TestLockFeed:
         mode = path.stat().st_mode & 0o777
         assert mode == expected_mode, f"{dirname} mode {oct(mode)} != {oct(expected_mode)}"
 
+    def default_responses(self):
+        return {
+            "/auth/lock-weather": (200, {"Content-Type": "application/json"}, b'{"temp": 20}'),
+            "/auth/lock-widgets": (200, {"Content-Type": "application/json"}, b'[]'),
+            "/auth/lock-notifications": (200, {"Content-Type": "application/json"}, b'[]'),
+            "/auth/lock-stats": (200, {"Content-Type": "application/json"}, b'{}'),
+        }
+
     def test_refused_base_url_host(self):
         result = self.run_feed(env={"TAOS_LOCK_FEED_BASE": "http://10.0.0.1:6969"})
         assert result.returncode == 2
@@ -187,10 +195,10 @@ class TestLockFeed:
         assert result.returncode == 0
 
     def test_avatar_slug_traversal(self):
-        self.start_server({
-            "/auth/lock-widgets": (200, {"Content-Type": "application/json"}, b'[{"avatar": "/auth/lock-avatar/../../x"}]'),
-            "/auth/lock-avatar/../../x": (200, {"Content-Type": "image/jpeg"}, b'fake'),
-        })
+        responses = self.default_responses()
+        responses["/auth/lock-widgets"] = (200, {"Content-Type": "application/json"}, b'[{"avatar": "/auth/lock-avatar/../../x"}]')
+        responses["/auth/lock-avatar/../../x"] = (200, {"Content-Type": "image/jpeg"}, b'fake')
+        self.start_server(responses)
         result = self.run_feed(args=["--once"])
         assert result.returncode == 0
         avatars_dir = self.xdg_runtime / "taos-lock" / "avatars"
@@ -198,10 +206,10 @@ class TestLockFeed:
         assert not (self.tmpdir / "x.jpg").exists()
 
     def test_avatar_slug_traversal_control(self):
-        self.start_server({
-            "/auth/lock-widgets": (200, {"Content-Type": "application/json"}, b'[{"avatar": "/auth/lock-avatar/valid-slug"}]'),
-            "/auth/lock-avatar/valid-slug": (200, {"Content-Type": "image/jpeg"}, b'fake'),
-        })
+        responses = self.default_responses()
+        responses["/auth/lock-widgets"] = (200, {"Content-Type": "application/json"}, b'[{"avatar": "/auth/lock-avatar/valid-slug"}]')
+        responses["/auth/lock-avatar/valid-slug"] = (200, {"Content-Type": "image/jpeg"}, b'fake')
+        self.start_server(responses)
         result = self.run_feed(args=["--once"])
         assert result.returncode == 0
         avatar_path = self.xdg_runtime / "taos-lock" / "avatars" / "valid-slug.jpg"
@@ -219,7 +227,7 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = (500, {}, b'error')
         result = self.run_feed(args=["--once"])
-        assert result.returncode == 0
+        assert result.returncode != 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
@@ -233,13 +241,13 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = (200, {"Content-Type": "application/json"}, b'not json')
         result = self.run_feed(args=["--once"])
-        assert result.returncode == 0
+        assert result.returncode != 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
     def test_failure_keeps_old_file_timeout(self):
         def slow_response():
-            time.sleep(6)
+            time.sleep(5.5)
             return (200, {"Content-Type": "application/json"}, b'[{"id": "1"}]')
 
         self.start_server({
@@ -251,7 +259,7 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = slow_response
         result = self.run_feed(args=["--once"])
-        assert result.returncode == 0
+        assert result.returncode != 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
