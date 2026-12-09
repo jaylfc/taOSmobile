@@ -47,13 +47,26 @@ def exec_start(path: Path) -> str:
 
 # ---- the service unit -------------------------------------------------------
 
-def test_service_pins_two_big_cores_and_two_threads():
+def test_service_pins_three_big_cores_and_three_threads():
     lines = active_lines(SERVICE)
-    assert "CPUAffinity=5 6" in lines
+    assert "CPUAffinity=4 5 6" in lines
     cmd = exec_start(SERVICE)
-    assert re.search(r"(^| )-t 2( |$)", cmd), cmd
-    assert re.search(r"(^| )-tb 2( |$)", cmd), cmd
+    assert re.search(r"(^| )-t 3( |$)", cmd), cmd
+    assert re.search(r"(^| )-tb 3( |$)", cmd), cmd
     assert "@THREADS@" not in SERVICE.read_text()
+
+
+def test_no_file_still_says_two_threads_or_cpu5_6():
+    bad = ("cpu5,6", "2 threads")
+    self_path = Path(__file__).resolve()
+    for root in (HERE, UNITS):
+        for path in sorted(root.rglob("*")):
+            if (not path.is_file() or path == self_path or path.suffix == ".pyc"
+                    or "__pycache__" in path.parts):
+                continue
+            text = path.read_text(errors="replace")
+            for b in bad:
+                assert b not in text, (path, b)
 
 
 def test_service_context_is_16384():
@@ -134,7 +147,7 @@ def test_licence_json_matches_the_model_card():
         "performance_note": j["performance_note"],
     }
     # Settings shows this to the owner: it must carry the measured numbers.
-    assert "2 cores" in j["performance_note"] and "3 minutes" in j["performance_note"]
+    assert "3 cores" in j["performance_note"] and "134 s" in j["performance_note"]
 
 
 # ---- stubs ------------------------------------------------------------------
