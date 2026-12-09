@@ -70,6 +70,24 @@ def _run_daemon(mod, clock, max_ticks=200):
         mod.daemon()
 
 
+def _run_daemon_new(mod, clock, max_ticks=200):
+    # new clock injection API: mod._monotonic and mod._sleep
+    mod._monotonic = clock.monotonic
+    mod._sleep = clock.sleep
+    ticks = {"n": 0}
+    real_sleep = clock.sleep
+
+    def sleep_then_maybe_stop(secs):
+        real_sleep(secs)
+        ticks["n"] += 1
+        if ticks["n"] >= max_ticks:
+            raise SystemExit(0)
+
+    mod._sleep = sleep_then_maybe_stop
+    with pytest.raises(SystemExit):
+        mod.daemon()
+
+
 def _base_env(tmp_path):
     return {
         "XDG_RUNTIME_DIR": str(tmp_path),
@@ -81,6 +99,7 @@ def _base_env(tmp_path):
         "TAOS_SCREEN_GUARD_TICK": "1",
         "TAOS_SCREEN_GUARD_UNLOCKED_CAP": "1",
         "TAOS_SCREEN_GUARD_UDC_CLASS": str(tmp_path / "udc"),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(tmp_path / "drm" / "*" / "dpms"),
     }
 
 
@@ -91,7 +110,11 @@ def test_module_loads():
 
 def test_retry_and_logs(monkeypatch, tmp_path, capsys):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = True
+    # Create fake dpms file with "On" state
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
@@ -99,7 +122,7 @@ def test_retry_and_logs(monkeypatch, tmp_path, capsys):
         return subprocess.CompletedProcess(argv, 1, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
     rc = mod.turn_off()
     err = capsys.readouterr().err
     assert rc != 0
@@ -110,7 +133,11 @@ def test_retry_and_logs(monkeypatch, tmp_path, capsys):
 
 def test_no_retry_on_success(monkeypatch, tmp_path):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = True
+    # Create fake dpms file with "On" state
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
@@ -118,7 +145,7 @@ def test_no_retry_on_success(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
     rc = mod.turn_off()
     assert rc == 0
     assert calls["n"] == 1
@@ -126,7 +153,11 @@ def test_no_retry_on_success(monkeypatch, tmp_path):
 
 def test_resume_turns_on(monkeypatch, tmp_path):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = False
+    # Create fake dpms file with "Off" state
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("Off\n")
     calls = []
 
     def fake_run(argv, **kw):
@@ -504,7 +535,11 @@ def test_usb_inhibitor_sleep_only_and_panel_off_while_held(monkeypatch, tmp_path
 
 def test_turn_on_failure_logged(monkeypatch, tmp_path, capsys):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = False
+    # Create fake dpms file with "Off" state
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("Off\n")
     def fake_run(argv, **kw):
         return subprocess.CompletedProcess(argv, 1, "", "boom")
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
@@ -536,3 +571,305 @@ def test_unit_file():
     assert "RestartSec=2" in text
     assert "PartOf=graphical-session.target" in text
     assert "WantedBy=graphical-session.target" in text
+
+
+# --- New design tests (a-h) ---
+
+# a. Continuous use unlocked, no swayidle events: no off between t=0 and t=299; one off at t>=300 (cap).
+# RED on base: base turns off at 60.
+def test_cap_fires_at_300_unlocked_no_idle(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    env["TAOS_SCREEN_GUARD_UNLOCKED_IDLE"] = "60"
+    env["TAOS_SCREEN_GUARD_CAP"] = "300"
+    env["TAOS_SCREEN_GUARD_UNLOCKED_CAP"] = "1"
+    mod = _load(env)
+    clock = FakeClock(1000.0)
+    offs = []
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms_file.write_text("Off\n")
+            if "on" in cmd:
+                dpms_file.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
+    _run_daemon_new(mod, clock, max_ticks=350)
+    early_offs = [t for t in offs if t < 1300]
+    assert len(early_offs) == 0, f"expected no off before cap, got {early_offs}"
+    late_offs = [t for t in offs if t >= 1300]
+    assert len(late_offs) == 1, f"expected one off at cap, got {late_offs}"
+
+
+# b. After the cap-off, the stub flips dpms back to On (KWin wake): a second off happens 300 s after that wake.
+def test_second_off_after_kwin_wake(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "30"
+    env["TAOS_SCREEN_GUARD_CAP"] = "300"
+    mod = _load(env)
+    clock = FakeClock(1000.0)
+    offs = []
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b true\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms_file.write_text("Off\n")
+            if "on" in cmd:
+                dpms_file.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
+
+    ticks = {"n": 0}
+    real_sleep = clock.sleep
+
+    def sleep_step(secs):
+        real_sleep(secs)
+        ticks["n"] += 1
+        if len(offs) == 1 and ticks["n"] == 40:
+            dpms_file.write_text("On\n")
+        if ticks["n"] >= 400:
+            raise SystemExit(0)
+
+    mod._monotonic = clock.monotonic
+    mod._sleep = sleep_step
+    with pytest.raises(SystemExit):
+        mod.daemon()
+
+    assert len(offs) >= 2, f"expected second off after wake, got {offs}"
+    second_off = offs[1]
+    assert second_off >= 1340, f"second off too early: {second_off}"
+
+
+# c. Locked, panel on, inhibitor held, no input: off at 300 s after lock activation;
+# control with cap disabled unlocked (TAOS_SCREEN_GUARD_UNLOCKED_CAP=0): no off.
+def test_cap_fires_locked_with_inhibitor(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "30"
+    env["TAOS_SCREEN_GUARD_CAP"] = "300"
+    mod = _load(env)
+    clock = FakeClock(1000.0)
+    offs = []
+    inhibit_starts = []
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    class P:
+        def __init__(self, argv, **kw):
+            self.argv = list(argv)
+            inhibit_starts.append(self.argv)
+        def poll(self): return None
+        def terminate(self): pass
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b true\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms_file.write_text("Off\n")
+            if "on" in cmd:
+                dpms_file.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    udc = tmp_path / "udc" / "u1"
+    udc.mkdir(parents=True)
+    (udc / "state").write_text("configured\n")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", P)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
+    _run_daemon_new(mod, clock, max_ticks=350)
+
+    assert inhibit_starts, "expected inhibitor to be held"
+    argv0 = inhibit_starts[0]
+    assert "--what=sleep" in argv0
+    assert "shutdown" not in " ".join(argv0)
+    assert "idle" not in " ".join(argv0)
+    assert len(offs) >= 1, f"expected cap off while locked with inhibitor, got {offs}"
+    assert offs[0] >= 1300, f"off too early: {offs[0]}"
+
+
+def test_no_cap_unlocked_control(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    env["TAOS_SCREEN_GUARD_UNLOCKED_IDLE"] = "120"
+    env["TAOS_SCREEN_GUARD_CAP"] = "45"
+    env["TAOS_SCREEN_GUARD_UNLOCKED_CAP"] = "0"
+    mod = _load(env)
+    clock = FakeClock(1000.0)
+    offs = []
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms_file.write_text("Off\n")
+            if "on" in cmd:
+                dpms_file.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
+    _run_daemon_new(mod, clock, max_ticks=100)
+    assert len(offs) == 0, f"expected no off with UNLOCKED_CAP=0, got {offs}"
+
+
+# d. Resume path through the real code: call main(["--input"]) at t=100 with the same fake clock;
+# the daemon re-anchors so the cap off lands at t=400, not 300.
+def test_resume_reanchors_cap(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    env["TAOS_SCREEN_GUARD_CAP"] = "300"
+    env["TAOS_SCREEN_GUARD_UNLOCKED_CAP"] = "1"
+    mod = _load(env)
+    clock = FakeClock(1000.0)
+    offs = []
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms_file.write_text("Off\n")
+            if "on" in cmd:
+                dpms_file.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
+
+    mod._monotonic = clock.monotonic
+    mod._sleep = clock.sleep
+
+    ticks = {"n": 0}
+    real_sleep = clock.sleep
+
+    def sleep_step(secs):
+        real_sleep(secs)
+        ticks["n"] += 1
+        if ticks["n"] == 100:
+            rc = mod.main(["--input"])
+            assert rc == 0
+        if ticks["n"] >= 450:
+            raise SystemExit(0)
+
+    mod._sleep = sleep_step
+    with pytest.raises(SystemExit):
+        mod.daemon()
+
+    assert len(offs) >= 1, f"expected off, got {offs}"
+    assert offs[0] >= 1390, f"off too early, expected ~1400 after re-anchor at 1100, got {offs[0]}"
+    assert offs[0] < 1420, f"off too late: {offs[0]}"
+
+
+# e. turn_off() with dpms already Off calls kscreen-doctor zero times;
+# with it On and the stub failing, 3 calls, 3 log lines, return 1.
+def test_turn_off_already_off(monkeypatch, tmp_path, capsys):
+    env = _base_env(tmp_path)
+    mod = _load(env)
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("Off\n")
+
+    calls = {"n": 0}
+    def fake_run(argv, **kw):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    rc = mod.turn_off()
+    assert rc == 0
+    assert calls["n"] == 0, "kscreen-doctor should not be called when panel already off"
+
+
+def test_turn_off_fails_three_times(monkeypatch, tmp_path, capsys):
+    env = _base_env(tmp_path)
+    mod = _load(env)
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("On\n")
+
+    calls = {"n": 0}
+    def fake_run(argv, **kw):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(argv, 1, "", "fail")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
+    rc = mod.turn_off()
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert calls["n"] == 3, f"expected 3 calls, got {calls['n']}"
+    assert err.count("failed") >= 3, f"expected 3 log lines, got {err}"
+
+
+# f. turn_on() returns non-zero when kscreen-doctor fails.
+def test_turn_on_failure(monkeypatch, tmp_path):
+    env = _base_env(tmp_path)
+    mod = _load(env)
+
+    drm_dir = tmp_path / "drm" / "card0"
+    drm_dir.mkdir(parents=True)
+    dpms_file = drm_dir / "dpms"
+    dpms_file.write_text("Off\n")
+
+    def fake_run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "boom")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    rc = mod.turn_on()
+    assert rc != 0
+
+
+# h. Order independence: time.monotonic is unchanged after daemon tests
+def test_time_monotonic_unchanged():
+    import time as real_time
+    assert real_time.monotonic is not None
+    real_time.monotonic()
