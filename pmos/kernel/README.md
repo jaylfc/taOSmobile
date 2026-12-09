@@ -257,9 +257,10 @@ rear 8192 for 8152 — so convert with `ffmpeg -f rawvideo -pix_fmt rgba -s <str
 201 MB; delete them after converting.
 
 
-## r9 — crash trace (netconsole + pstore/ramoops)
+## r9 -- crash trace (netconsole + pstore/ramoops)
 
-`config-r9-crash-trace.diff` is config-only and enables:
+`config-r9-crash-trace.fragment` is a plain kconfig fragment (not a diff) that
+enables:
 
 - `CONFIG_NETCONSOLE=y` and `CONFIG_NETCONSOLE_DYNAMIC=y`: stream kernel
   messages over UDP, so a freeze that still answers ping leaves a trace. Dynamic
@@ -275,6 +276,27 @@ The ramoops reserved-memory node is added by
 `modem_region@8b800000` (ends `0x9b800000`) and
 `qheebsp_dbg_vm_hyp_region@d0000000` (starts `0xd0000000`), so it does not
 overlap any reserved-memory region already declared in the board DTS.
+
+**Address check scope (read before any flash):** the `0x9c000000` choice is
+checked against the board DTS reserved-memory regions only (static source/DTB
+review). It MUST be checked against the handset's live `/proc/iomem` in a
+sitting before any flash, confirming the range falls inside `System RAM` and is
+not inside any reserved range. A DTS-only check is not enough to prove the
+region is safe on the running handset.
+
+### Applying the fragment
+
+Target pmaports package: `device/community/linux-postmarketos-qcom-sc7280/`
+(config file `config-postmarketos-qcom-sc7280.aarch64`).
+
+Apply by either:
+- running `pmbootstrap kconfig edit linux-postmarketos-qcom-sc7280` and merging
+  the options from `config-r9-crash-trace.fragment`, or
+- appending the lines from `config-r9-crash-trace.fragment` to the package
+  config and then running `pmbootstrap checksum linux-postmarketos-qcom-sc7280`.
+
+Copy `0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch` into the same
+package directory, add it to `source=`, then checksum and build as usual.
 
 ### Reading /sys/fs/pstore after a crash
 
