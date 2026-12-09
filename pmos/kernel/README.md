@@ -284,6 +284,11 @@ sitting before any flash, confirming the range falls inside `System RAM` and is
 not inside any reserved range. A DTS-only check is not enough to prove the
 region is safe on the running handset.
 
+The overlap test covers fixed-address regions only. The `linux,cma` pool has
+`alloc-ranges` up to `0xdfffffff`, a range that contains this address; a fixed
+reservation is taken before CMA is placed, so the two should not collide, but
+that is exactly what the `/proc/iomem` check confirms.
+
 ### Applying the fragment
 
 Target pmaports package: `device/community/linux-postmarketos-qcom-sc7280/`

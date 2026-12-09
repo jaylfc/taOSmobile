@@ -84,9 +84,6 @@ unscanned_paths = [
   # domain), sherpa-onnx and espeak-ng names on-device paths, upstream URLs and
   # upstream repos' files (sherpa-onnx's cmake/), none of which are in this repo.
   "pmos/voice/NOTICE-TTS.md",
-  # Changelog fragment (new file per card); documentation only, not a scanned path.
-  "changelog.d/tsk-ogrywp-crash-trace.md",
-  "RED-PROOF.md",
 ]
 
 # Build outputs that are gitignored, so they are absent from a fresh clone and
