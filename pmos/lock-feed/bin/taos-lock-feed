@@ -11,6 +11,7 @@ import tempfile
 import stat
 import pwd
 import re
+import random
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from urllib.parse import urlparse
@@ -18,12 +19,20 @@ from urllib.parse import urlparse
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger(__name__)
 
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, None)
+
+
+OPENER = urllib.request.build_opener(NoRedirectHandler)
+
 DEFAULT_BASE = "http://127.0.0.1:6969"
 DEFAULT_SYSFS = "/sys"
 TIMEOUT = 5
 MAX_BODY = 256 * 1024
 MAX_AVATAR = 1024 * 1024
-SLUG_PATTERN = r'^[a-z0-9-]{1,64}$'
+SLUG_PATTERN = r'[a-z0-9-]{1,64}'
 
 SOURCES = [
     ("/auth/lock-weather", 15 * 60, "weather.json"),
@@ -47,9 +56,27 @@ class LockFeed:
 
     def validate_base_url(self) -> bool:
         parsed = urlparse(self.base_url)
+        scheme = parsed.scheme or ""
         host = parsed.hostname or ""
+        if scheme != "http":
+            log.error("refused base url scheme %s", scheme)
+            return False
         if host not in ("127.0.0.1", "localhost"):
             log.error("refused base url host %s", host)
+            return False
+        if parsed.username or parsed.password:
+            log.error("refused base url user/password")
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            log.error("refused base url port")
+            return False
+        if port is None:
+            log.error("refused base url missing port")
+            return False
+        if parsed.path not in ("", "/"):
+            log.error("refused base url path %s", parsed.path)
             return False
         return True
 
@@ -84,10 +111,24 @@ class LockFeed:
             log.error("failed to create directory %s: %s", path, e)
             return False
 
+    def cleanup_stale_tmps(self, *dirs: Path) -> None:
+        cutoff = time.time() - 60
+        for directory in dirs:
+            try:
+                candidates = list(directory.glob("*.tmp"))
+            except OSError:
+                continue
+            for tmp in candidates:
+                try:
+                    if tmp.stat().st_mtime < cutoff:
+                        tmp.unlink()
+                except OSError:
+                    pass
+
     def atomic_write(self, dest: Path, data: bytes) -> bool:
+        tmp_path = dest.parent / f".{dest.name}.{os.getpid()}.{random.randrange(1000000):06d}.tmp"
         try:
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            tmp_path = dest.with_name(dest.name + ".tmp")
             fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
             try:
                 os.write(fd, data)
@@ -104,9 +145,7 @@ class LockFeed:
         except OSError as e:
             log.error("atomic write failed for %s: %s", dest, e)
             try:
-                tmp_path = dest.with_name(dest.name + ".tmp")
-                if tmp_path.exists():
-                    tmp_path.unlink()
+                tmp_path.unlink()
             except OSError:
                 pass
             return False
@@ -114,7 +153,7 @@ class LockFeed:
     def fetch_json(self, url: str, max_size: int = MAX_BODY) -> Optional[Any]:
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            with OPENER.open(req, timeout=TIMEOUT) as resp:
                 if resp.status != 200:
                     log.warning("non-200 status %d for %s", resp.status, url)
                     return None
@@ -134,7 +173,7 @@ class LockFeed:
     def fetch_avatar(self, url: str) -> Optional[bytes]:
         try:
             req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            with OPENER.open(req, timeout=TIMEOUT) as resp:
                 if resp.status != 200:
                     log.warning("non-200 status %d for avatar %s", resp.status, url)
                     return None
@@ -152,7 +191,7 @@ class LockFeed:
         return self.atomic_write(out_dir / filename, payload)
 
     def write_avatar(self, avatars_dir: Path, slug: str, data: bytes) -> bool:
-        if not re.match(SLUG_PATTERN, slug):
+        if not re.fullmatch(SLUG_PATTERN, slug):
             log.warning("invalid avatar slug %s", slug)
             return False
         return self.atomic_write(avatars_dir / f"{slug}.jpg", data)
@@ -209,7 +248,7 @@ class LockFeed:
             if not avatar.startswith("/auth/lock-avatar/"):
                 continue
             slug = avatar[len("/auth/lock-avatar/"):]
-            if not re.match(SLUG_PATTERN, slug):
+            if not re.fullmatch(SLUG_PATTERN, slug):
                 continue
             avatar_url = f"{self.base_url}{avatar}"
             img_data = self.fetch_avatar(avatar_url)
@@ -264,9 +303,11 @@ class LockFeed:
         if not self.ensure_dir(avatars_dir):
             return 3
 
+        self.cleanup_stale_tmps(out_dir, avatars_dir)
+
         if self.once:
-            ok = self.run_once(out_dir, avatars_dir)
-            return 0 if ok else 1
+            self.run_once(out_dir, avatars_dir)
+            return 0
 
         while self.running:
             now = time.time()

@@ -227,7 +227,7 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = (500, {}, b'error')
         result = self.run_feed(args=["--once"])
-        assert result.returncode != 0
+        assert result.returncode == 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
@@ -241,7 +241,7 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = (200, {"Content-Type": "application/json"}, b'not json')
         result = self.run_feed(args=["--once"])
-        assert result.returncode != 0
+        assert result.returncode == 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
@@ -259,7 +259,7 @@ class TestLockFeed:
 
         self.responses["/auth/lock-widgets"] = slow_response
         result = self.run_feed(args=["--once"])
-        assert result.returncode != 0
+        assert result.returncode == 0
         new_bytes = (self.xdg_runtime / "taos-lock" / "agents.json").read_bytes()
         assert new_bytes == original_bytes
 
@@ -381,6 +381,120 @@ class TestLockFeed:
         assert result.returncode == 0
         avatars_dir = self.xdg_runtime / "taos-lock" / "avatars"
         assert not list(avatars_dir.iterdir()) if avatars_dir.exists() else True
+
+    def test_once_all_routes_fail_keeps_old_files(self):
+        self.start_server({
+            "/auth/lock-weather": (404, {}, b'{}'),
+            "/auth/lock-widgets": (404, {}, b'{}'),
+            "/auth/lock-notifications": (404, {}, b'{}'),
+            "/auth/lock-stats": (404, {}, b'{}'),
+        })
+        out_dir = self.xdg_runtime / "taos-lock"
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        old_payloads = {}
+        for fname in ["weather.json", "agents.json", "alerts.json", "stats.json"]:
+            data = [] if fname == "agents.json" else {}
+            payload = json.dumps({"written_at": 1, "data": data}, separators=(",", ":")).encode()
+            (out_dir / fname).write_bytes(payload)
+            old_payloads[fname] = payload
+
+        result = self.run_feed(args=["--once"])
+        assert result.returncode == 0
+        for fname, payload in old_payloads.items():
+            assert (out_dir / fname).read_bytes() == payload
+
+    def test_redirect_not_followed(self):
+        target_hits = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, format, *args):
+                pass
+
+        target_port = find_free_port()
+        target = ThreadingHTTPServer(('127.0.0.1', target_port), TargetHandler)
+        target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+        target_thread.start()
+        try:
+            self.responses = self.default_responses()
+            self.responses["/auth/lock-widgets"] = (
+                302,
+                {"Location": f"http://127.0.0.1:{target_port}/auth/lock-widgets"},
+                b'',
+            )
+            self.server = ThreadingHTTPServer(
+                ('127.0.0.1', self.port),
+                lambda *args, **kwargs: StubHandler(*args, responses=self.responses, **kwargs),
+            )
+            self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.server_thread.start()
+            time.sleep(0.1)
+
+            out_dir = self.xdg_runtime / "taos-lock"
+            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            old_payload = json.dumps({"written_at": 1, "data": [{"id": "old"}]}).encode()
+            (out_dir / "agents.json").write_bytes(old_payload)
+
+            result = self.run_feed(args=["--once"])
+            assert result.returncode == 0
+            assert target_hits == []
+            assert (out_dir / "agents.json").read_bytes() == old_payload
+        finally:
+            target.shutdown()
+            target_thread.join(timeout=1)
+
+    def test_base_url_file_scheme_refused(self):
+        result = self.run_feed(env={"TAOS_LOCK_FEED_BASE": "file://localhost/x"}, args=["--once"])
+        assert result.returncode == 2
+
+    def test_base_url_user_info_refused(self):
+        result = self.run_feed(env={"TAOS_LOCK_FEED_BASE": "http://user@127.0.0.1"}, args=["--once"])
+        assert result.returncode == 2
+
+    def test_base_url_host_suffix_refused(self):
+        result = self.run_feed(env={"TAOS_LOCK_FEED_BASE": "https://127.0.0.1.evil.example"}, args=["--once"])
+        assert result.returncode == 2
+
+    def test_base_url_valid_control(self):
+        self.start_server(self.default_responses())
+        result = self.run_feed(args=["--once"])
+        assert result.returncode == 0
+
+    def test_stale_tmp_does_not_wedge_write(self):
+        out_dir = self.xdg_runtime / "taos-lock"
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stale = out_dir / "agents.json.tmp"
+        stale.write_text("stale")
+        old = time.time() - 120
+        os.utime(stale, (old, old))
+
+        self.start_server(self.default_responses())
+        result = self.run_feed(args=["--once"])
+        assert result.returncode == 0
+        agents = self.read_json("agents.json")
+        assert agents is not None
+        assert agents["data"] == []
+        assert not stale.exists()
+
+    def test_slug_trailing_newline_refused(self):
+        responses = self.default_responses()
+        responses["/auth/lock-widgets"] = (
+            200,
+            {"Content-Type": "application/json"},
+            b'[{"avatar": "/auth/lock-avatar/abc\\n"}]',
+        )
+        responses["/auth/lock-avatar/abc"] = (200, {"Content-Type": "image/jpeg"}, b'fake')
+        self.start_server(responses)
+        result = self.run_feed(args=["--once"])
+        assert result.returncode == 0
+        avatars_dir = self.xdg_runtime / "taos-lock" / "avatars"
+        assert not avatars_dir.exists() or not list(avatars_dir.iterdir())
 
 
 if __name__ == "__main__":

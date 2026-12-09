@@ -6,3 +6,4 @@ droidian/artifacts/linux-image-*.deb
 target/
 __pycache__/
 *.pyc
+RED-PROOF.md
