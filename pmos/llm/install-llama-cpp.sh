@@ -11,16 +11,19 @@
 # It installs:
 #   - Alpine's llama-server + libggml-cpu packages (llama.cpp 1.0.0 on edge,
 #     which has LFM3 support; CPU only, no GPU backend),
-#   - LFM3-1.7B, downloaded and VERIFIED against a pinned sha256, into the
-#     controller's models dir,
 #   - llama-cpp.service (taOS core's name; router mode, port 7835, ctx 16384,
 #     2 threads on cpu5,6), never enabled,
-#   - /usr/local/sbin/taos-llm (start|stop need root, status|ask do not),
+#   - /usr/local/sbin/taos-llm (start|stop need root, status|ask|accept do not),
 #     /etc/sudoers.d/50-taos-llm (the controller user may run exactly
 #     `sudo -n taos-llm start` and `stop`), taos-llm-thermal (SIGSTOP at 80 C, SIGCONT
 #     at 75 C, stop at 88 C) and taos-llm-idle (idle auto-stop) with their units,
 #   - /usr/share/taos/models/lfm3-1.7b.json, the licence the controller shows
 #     in Settings.
+#
+# The model file is NOT downloaded by this installer. It is fetched by
+# `taos-llm start` on first use AFTER the user accepts the licence
+# (same URL and sha256 check the installer used; resumable; refuses on
+# hash mismatch). An already downloaded model on a device is kept.
 #
 # A FILE in this repo, not a hand-edit: a reflash wipes anything typed in.
 #
@@ -167,23 +170,7 @@ if [ ! -d "$MODELS_PARENT" ]; then
 fi
 install -d -o "$CTL_USER" -g "$(id -gn "$CTL_USER")" -m 0755 "$MODELS_DIR"
 
-# ---- 2. the model: verify, fetch only if needed, verify again -----------------
-MODEL="$MODELS_DIR/$MODEL_FILE"
-if verify_sha256 "$MODEL" "$MODEL_SHA256" 2>/dev/null; then
-  say "$MODEL_FILE present with the pinned hash, skipping the download"
-else
-  say "downloading $HF/$MODEL_FILE"
-  curl -fsSL --retry 3 --retry-delay 5 -o "$CACHE/dl/$MODEL_FILE" "$HF/$MODEL_FILE"
-  verify_sha256 "$CACHE/dl/$MODEL_FILE" "$MODEL_SHA256" || die "model hash mismatch"
-  install -m 0644 -o "$CTL_USER" -g "$(id -gn "$CTL_USER")" "$CACHE/dl/$MODEL_FILE" "$MODEL.new"
-  mv -f "$MODEL.new" "$MODEL"
-  rm -f "$CACHE/dl/$MODEL_FILE"
-  CHANGED=1
-fi
-verify_sha256 "$MODEL" "$MODEL_SHA256" || die "$MODEL failed verification"
-say "model hash verified: $MODEL_NAME"
-
-# ---- 3. helper, guards, settings file, licence ---------------------------------
+# ---- 2. helper, guards, settings file, licence ---------------------------------
 # /usr/local/sbin does not exist on a fresh postmarketOS install.
 install -d -m 0755 /usr/local/sbin /usr/local/bin /usr/share/taos/models
 install -m 0755 "$HERE/bin/taos-llm" /usr/local/sbin/taos-llm
@@ -197,7 +184,7 @@ printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_IDLE_MIN=%s\n' \
   "$PORT" "$MODEL_NAME" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"
 install -m 0644 "$CACHE/taos-llm.env.rendered" /etc/taos-llm.env
 
-# ---- 3b. sudoers: the controller may start and stop the model, nothing else ----
+# ---- 2b. sudoers: the controller may start and stop the model, nothing else ----
 # CTL_USER came from tinyagentos.service above (the installer already refused
 # without one). Validated with visudo before it is put in place: a broken file
 # in /etc/sudoers.d breaks sudo for everyone.
@@ -216,7 +203,7 @@ visudo -c -f "$T" >/dev/null || die "the sudoers file for $CTL_USER does not val
 install -m 0440 -o root -g root "$T" /etc/sudoers.d/50-taos-llm
 rm -f "$T"
 
-# ---- 4. the units (a template, filled in here) -------------------------------
+# ---- 3. the units (a template, filled in here) -------------------------------
 sed -e "s|@MODELS_DIR@|$MODELS_DIR|g" -e "s|@PORT@|$PORT|g" -e "s|@USER@|$CTL_USER|g" \
   "$HERE/../systemd/llama-cpp.service" > "$CACHE/llama-cpp.service.rendered"
 ! grep -q '@[A-Z_]*@' "$CACHE/llama-cpp.service.rendered" || die "unit has an unfilled placeholder"
@@ -233,8 +220,8 @@ if systemctl is-active --quiet "$SVC.service" && [ "$CHANGED" -eq 1 ]; then
   say "$SVC is running and something it runs from changed; restart it with: sudo taos-llm stop && sudo taos-llm start"
 fi
 
-# ---- 5. optional smoke: one tool-call turn, then stopped again ------------------
-# A tool call must come back STRUCTURED (message.tool_calls), not as <tool_call>
+# ---- 4. optional smoke: one tool-call turn, then stopped again ------------------
+# A tool call must come back STRUCTURED (message.tool_calls), not as
 # text: that is the template + --jinja path the agent harnesses depend on.
 if [ "${TAOS_LLM_SMOKE:-0}" = 1 ]; then
   was_active=0; systemctl is-active --quiet "$SVC.service" && was_active=1

@@ -4,9 +4,13 @@
 #
 #   taos-llm start    ROOT. Start llama-cpp.service (and, through it, the
 #                     thermal guard and the idle auto-stop), wait for /health,
-#                     print status.
+#                     print status. Refuses (exit 5) unless the model's licence
+#                     has been accepted (record in /var/lib/taos/licences/).
+#                     On first start after acceptance, downloads and verifies
+#                     the model file if not already present.
 #   taos-llm stop     ROOT. Stop it, print status.
-#   taos-llm status   Any user. Print {"running":bool,"healthy":bool,"model":"...","port":N}.
+#   taos-llm status   Any user. Print {"running":bool,"healthy":bool,"model":"...","port":N,
+#                     "licence_accepted":bool,"licence_record":object|null}.
 #                     running is `systemctl is-active` (needs no root); healthy
 #                     is /health over loopback.
 #   taos-llm ask [--thinking on|off] [--max-tokens N] [--prompt TEXT]
@@ -19,7 +23,12 @@
 #                       {"ok":false,"error":"..."}                        exit 1
 #                     Bad usage exits 2. Thinking is OFF by default for ask:
 #                     LFM3 is a reasoning model and spends a small token budget
-#                     entirely on its <think> block, returning an empty answer.
+#                     entirely on its </think> block, returning an empty answer.
+#   taos-llm accept --by NAME
+#                     ROOT. Record licence acceptance for the on-device model.
+#                     Writes /var/lib/taos/licences/lfm3-1.7b.json with
+#                     id, licence, licence_version, accepted_by, accepted_at.
+#                     Mode 0644.
 #
 # The service is never enabled: phone agents use the taOS host's models by
 # default, and this model is for offline use and quick replies. It stops itself
@@ -34,11 +43,17 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 ENV_FILE=/etc/taos-llm.env
 WAIT=60
 TESTING=
+MODEL_JSON=/usr/share/taos/models/lfm3-1.7b.json
+LICENCE_DIR=/var/lib/taos/licences
 # Test hooks, honoured ONLY when not root: a root caller (sudo) can never be steered by them.
 if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   ENV_FILE="${TAOS_LLM_ENV:-$ENV_FILE}"
   WAIT="${TAOS_LLM_START_WAIT:-$WAIT}"
   [ -z "${TAOS_LLM_TEST_PATH:-}" ] || PATH="$TAOS_LLM_TEST_PATH:$PATH"
+  MODEL_JSON="${TAOS_LLM_TEST_MODEL_JSON:-$MODEL_JSON}"
+  LICENCE_DIR="${TAOS_LICENCE_DIR:-$LICENCE_DIR}"
+  MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
+  MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
   TESTING=1
 fi
 if [ "$(id -u)" = 0 ]; then
@@ -62,7 +77,7 @@ if [ -r "$ENV_FILE" ]; then
 fi
 case $PORT in ''|*[!0-9]*|0*) PORT=7835 ;; esac
 [ "${#PORT}" -le 5 ] && [ "$PORT" -le 65535 ] || PORT=7835
-USAGE="usage: taos-llm start|stop|status|ask"
+USAGE="usage: taos-llm start|stop|status|ask|accept"
 
 need_root() {
   [ -n "$TESTING" ] || [ "$(id -u)" = 0 ] || { echo "taos-llm: $1 needs root" >&2; exit 1; }
@@ -70,10 +85,103 @@ need_root() {
 
 healthy() { curl -fsS --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; }
 
+read_model_json() {
+  if [ -r "$MODEL_JSON" ]; then
+    MODEL_ID=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MODEL_JSON" | head -n1)
+    MODEL_LICENCE=$(sed -n 's/.*"licence"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MODEL_JSON" | head -n1)
+    MODEL_LICENCE_VERSION=$(sed -n 's/.*"licence_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MODEL_JSON" | head -n1)
+  fi
+  MODEL_ID=${MODEL_ID:-lfm3-1.7b}
+  MODEL_LICENCE=${MODEL_LICENCE:-"LFM Open License v1.0"}
+  MODEL_LICENCE_VERSION=${MODEL_LICENCE_VERSION:-1.0}
+}
+
+licence_record_path() {
+  echo "$LICENCE_DIR/$MODEL_ID.json"
+}
+
+check_licence_accepted() {
+  read_model_json
+  _record=$(licence_record_path)
+  [ -r "$_record" ] || return 5
+  _rec_id=$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_record" | head -n1)
+  _rec_licence=$(sed -n 's/.*"licence"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_record" | head -n1)
+  _rec_version=$(sed -n 's/.*"licence_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_record" | head -n1)
+  [ "$_rec_id" = "$MODEL_ID" ] && [ "$_rec_licence" = "$MODEL_LICENCE" ] && [ "$_rec_version" = "$MODEL_LICENCE_VERSION" ]
+}
+
+get_licence_record() {
+  read_model_json
+  _record=$(licence_record_path)
+  [ -r "$_record" ] || { echo "null"; return; }
+  cat "$_record"
+}
+
+licence_refused_message() {
+  read_model_json
+  echo "taos-llm: licence not accepted: $MODEL_LICENCE (run taos-llm accept or accept it in Settings)" >&2
+}
+
+download_and_verify_model() {
+  read_model_json
+  _model_file="${MODELS_DIR}/${MODEL}"
+  # Pinned hashes from the installer
+  case "$MODEL" in
+    LFM3-1.7B-QAD-Q4_0.gguf) _want_sha256="43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452" ;;
+    LFM3-1.7B-Q8_0.gguf) _want_sha256="8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6" ;;
+    *) echo "taos-llm: unknown model $MODEL" >&2; return 1 ;;
+  esac
+  # Test hook: allow overriding the expected hash
+  [ -n "${TAOS_LLM_TEST_MODEL_SHA256:-}" ] && _want_sha256="$TAOS_LLM_TEST_MODEL_SHA256"
+  _url="https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/$MODEL"
+
+  # If model already exists with correct hash, keep it
+  if [ -f "$_model_file" ] && sha256sum "$_model_file" 2>/dev/null | grep -q "^$_want_sha256[[:space:]]"; then
+    echo "taos-llm: model $_model_file present with pinned hash, skipping download" >&2
+    return 0
+  fi
+
+  echo "taos-llm: downloading $_url" >&2
+  mkdir -p "$MODEL_CACHE"
+  _dl="$MODEL_CACHE/$MODEL"
+  curl -fsSL --retry 3 --retry-delay 5 -o "$_dl" "$_url" || { echo "taos-llm: download failed" >&2; return 1; }
+  sha256sum "$_dl" 2>/dev/null | grep -q "^$_want_sha256[[:space:]]" || { echo "taos-llm: model hash mismatch" >&2; rm -f "$_dl"; return 1; }
+  mkdir -p "$MODELS_DIR"
+  install -m 0644 "$_dl" "$_model_file" || { echo "taos-llm: failed to install model" >&2; rm -f "$_dl"; return 1; }
+  rm -f "$_dl"
+  echo "taos-llm: model hash verified: $MODEL" >&2
+  return 0
+}
+
+accept() {
+  shift
+  _by=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --by) [ "$#" -ge 2 ] || { echo "taos-llm accept: --by needs a name" >&2; exit 2; }
+            _by=$2; shift 2 ;;
+      *) echo "taos-llm accept: unknown option '$1'" >&2; exit 2 ;;
+    esac
+  done
+  [ -n "$_by" ] || { echo "taos-llm accept: --by is required" >&2; exit 2; }
+  need_root accept
+  read_model_json
+  mkdir -p "$LICENCE_DIR"
+  _record=$(licence_record_path)
+  _now=$(date +%s)
+  printf '{"id":"%s","licence":"%s","licence_version":"%s","accepted_by":"%s","accepted_at":%s}\n' \
+    "$MODEL_ID" "$MODEL_LICENCE" "$MODEL_LICENCE_VERSION" "$_by" "$_now" > "$_record"
+  chmod 0644 "$_record"
+  echo "taos-llm: licence acceptance recorded for $MODEL_ID by $_by" >&2
+}
+
 status() {
   if systemctl is-active --quiet "$SVC"; then running=true; else running=false; fi
   if [ "$running" = true ] && healthy; then h=true; else h=false; fi
-  printf '{"running":%s,"healthy":%s,"model":"%s","port":%s}\n' "$running" "$h" "$MODEL" "$PORT"
+  _record_json=$(get_licence_record)
+  if [ "$_record_json" = "null" ]; then _accepted=false; _record_out=null; else _accepted=true; _record_out=$_record_json; fi
+  printf '{"running":%s,"healthy":%s,"model":"%s","port":%s,"licence_accepted":%s,"licence_record":%s}\n' \
+    "$running" "$h" "$MODEL" "$PORT" "$_accepted" "$_record_out"
 }
 
 ask() {
@@ -85,8 +193,8 @@ ask() {
                   case $2 in on|off) thinking=$2 ;; *) echo "taos-llm ask: --thinking must be on or off" >&2; exit 2 ;; esac
                   shift 2 ;;
       --max-tokens) [ "$#" -ge 2 ] || { echo "taos-llm ask: --max-tokens needs a number" >&2; exit 2; }
-                  case $2 in ''|*[!0-9]*|0) echo "taos-llm ask: --max-tokens must be a positive number" >&2; exit 2 ;; esac
-                  max=$2; shift 2 ;;
+                    case $2 in ''|*[!0-9]*|0) echo "taos-llm ask: --max-tokens must be a positive number" >&2; exit 2 ;; esac
+                    max=$2; shift 2 ;;
       --prompt)   [ "$#" -ge 2 ] || { echo "taos-llm ask: --prompt needs text" >&2; exit 2; }
                   prompt=$2; have_prompt=1; shift 2 ;;
       *) echo "taos-llm ask: unknown option '$1'" >&2; exit 2 ;;
@@ -107,7 +215,6 @@ body = {
     "model": os.environ["TAOS_ASK_MODEL"],
     "messages": [{"role": "user", "content": os.environ["TAOS_ASK_PROMPT"]}],
     "max_tokens": int(os.environ["TAOS_ASK_MAX"]),
-    # LFM3 chat template: enable_thinking (default true) picks "<think>" or "<think></think>"
     "chat_template_kwargs": {"enable_thinking": os.environ["TAOS_ASK_THINKING"] == "on"},
 }
 try:
@@ -144,6 +251,8 @@ case "${1:-}" in
   start)
     [ "$#" -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
     need_root start
+    check_licence_accepted || { licence_refused_message; exit 5; }
+    download_and_verify_model || exit 1
     systemctl start "$SVC" || { echo "taos-llm: $SVC failed to start" >&2; exit 1; }
     i=0
     until healthy; do
@@ -151,11 +260,6 @@ case "${1:-}" in
       [ "$i" -le "$WAIT" ] || { echo "taos-llm: /health did not answer in $WAIT s" >&2; exit 1; }
       sleep 1
     done
-    # Load the model now. In router mode llama-server loads it on the first
-    # request, and until then /slots cannot be read, so the idle stop treated a
-    # started-but-unused model as busy and never stopped it (measured on the
-    # handset). A failed warm-up is reported, not fatal: the first real request
-    # loads it instead.
     curl -fsS --max-time 180 -H 'Content-Type: application/json' \
       -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
       "http://127.0.0.1:$PORT/v1/chat/completions" >/dev/null 2>&1 ||
@@ -169,6 +273,7 @@ case "${1:-}" in
   status)
     [ "$#" -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
     status ;;
+  accept) accept "$@" ;;
   ask) ask "$@" ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
