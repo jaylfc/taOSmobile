@@ -207,6 +207,9 @@ def update_inhibitor():
             except Exception as exc:
                 log("systemd-inhibit start failed: %s" % exc)
                 _INHIBITOR_PROC = None
+                # Not active: leave _INHIBITOR_ACTIVE False so the next tick
+                # retries the spawn (PR #66 blocker 2).
+                return
             _INHIBITOR_ACTIVE = True
             log("usb data link up: holding sleep inhibitor")
     else:
@@ -308,10 +311,13 @@ def daemon():
         if cap_enabled and panel_now and cap_for >= CAP_SECONDS:
             rc = turn_off()
             if rc == 0:
-                # Re-read after the off: a wake can land between ticks. If the
-                # panel reads On again, record it as the new state so the next
-                # tick sees the Off->On transition and re-anchors; if it reads
-                # Off, remember that so a later wake is detected as a change.
+                # Re-read after the off. If the panel reads Off, remember it so
+                # a later wake is detected as an Off->On change and re-anchors.
+                # If it still reads On (kscreen-doctor said 0 but the panel
+                # stayed lit), do NOT force it Off again here: the cap condition
+                # stays true, so the next tick re-offs, which is the safer path
+                # (PR #66 blocker 1: forcing Off would also re-anchor and leave
+                # the panel lit a further full cap).
                 last_panel_on = panel_on()
 
         _sleep(TICK)

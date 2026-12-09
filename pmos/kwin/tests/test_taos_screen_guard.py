@@ -209,6 +209,55 @@ def test_udc_inhibitor(monkeypatch, tmp_path):
     assert mod._INHIBITOR_ACTIVE is False
 
 
+# Blocker 2 (PR #66 local review): _INHIBITOR_ACTIVE must be set only after
+# Popen succeeds. If the first Popen raises, the inhibitor is not active and
+# the next tick retries; once a Popen succeeds, ACTIVE is set and no further
+# Popen happens. RED on the old daemon: it set ACTIVE unconditionally, so the
+# first raise left ACTIVE True and the retry never happened.
+def test_inhibitor_active_only_after_popen_succeeds(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    udc = tmp_path / "udc" / "u1"
+    udc.mkdir(parents=True)
+    (udc / "state").write_text("configured\n")
+    mod.UDC_CLASS = str(tmp_path / "udc")
+    mod._INHIBITOR_ACTIVE = False
+    mod._INHIBITOR_PROC = None
+
+    class P:
+        def __init__(self, argv, **kw):
+            self.argv = list(argv)
+        def poll(self): return None
+        def terminate(self): pass
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+
+    attempts = {"n": 0}
+
+    def fake_popen(argv, **kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OSError("spawn failed")
+        return P(argv, **kw)
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    # First call: Popen raises, so the inhibitor must NOT be marked active.
+    mod.update_inhibitor()
+    assert mod._INHIBITOR_ACTIVE is False, (
+        "ACTIVE must stay False when Popen raises, so the next tick retries")
+    assert mod._INHIBITOR_PROC is None
+
+    # Second call: Popen succeeds, so ACTIVE is set and no further Popen.
+    mod.update_inhibitor()
+    assert mod._INHIBITOR_ACTIVE is True
+    assert mod._INHIBITOR_PROC is not None
+    assert attempts["n"] == 2
+
+    # Third call: already active, so no further Popen.
+    mod.update_inhibitor()
+    assert attempts["n"] == 2, "no further Popen once the inhibitor is active"
+
+
 # --- Lane failures: base daemon bugs, RED on base, GREEN on the fix ---
 
 # e1. turn_off() with dpms already Off calls kscreen-doctor zero times.
