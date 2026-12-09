@@ -1,0 +1,29 @@
+From: jaylfc <jaylfc25@gmail.com>
+Date: Sun, 29 Nov 2026 00:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm7325-nothing-spacewar: reserve ramoops region for pstore
+
+Reserve a 2 MiB ramoops region so pstore survives a hard reset. The address
+0x9c000000 sits in the gap between modem_region@8b800000 (ends 0x9b800000)
+and qheebsp_dbg_vm_hyp_region@d0000000 (starts 0xd0000000), so it does not
+overlap any reserved-memory region already declared in the board DTS.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm7325-nothing-spacewar.dts
++++ b/arch/arm64/boot/dts/qcom/sm7325-nothing-spacewar.dts
+@@ -7,6 +7,16 @@
+ 		ranges;
+ 		phandle = <0x2cd>;
+ 
++		ramoops@9c000000 {
++			compatible = "ramoops";
++			reg = <0x00 0x9c000000 0x00 0x200000>;
++			record-size = <0x40000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x40000>;
++			ftrace-size = <0x00>;
++			ecc-size = <0x00>;
++		};
++
+ 		hyp_region@80000000 {
+ 			no-map;
+ 			reg = <0x00 0x80000000 0x00 0x600000>;

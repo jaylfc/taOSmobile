@@ -1,0 +1,304 @@
+/dts-v1/;
+
+/ {
+	reserved-memory {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		ranges;
+		phandle = <0x2cd>;
+
+		hyp_region@80000000 {
+			no-map;
+			reg = <0x00 0x80000000 0x00 0x600000>;
+			phandle = <0x2ce>;
+		};
+
+		xbl_aop_region@80700000 {
+			no-map;
+			reg = <0x00 0x80700000 0x00 0x160000>;
+			phandle = <0x2cf>;
+		};
+
+		reserved-memory@80860000 {
+			compatible = "qcom,cmd-db";
+			no-map;
+			reg = <0x00 0x80860000 0x00 0x20000>;
+			phandle = <0x2d0>;
+		};
+
+		res_xbl_uefi_log_region@80880000 {
+			no-map;
+			reg = <0x00 0x80880000 0x00 0x14000>;
+			phandle = <0x2d1>;
+		};
+
+		smem_region@80900000 {
+			no-map;
+			reg = <0x00 0x80900000 0x00 0x200000>;
+			phandle = <0x95>;
+		};
+
+		cpucp_fw_region@80b00000 {
+			no-map;
+			reg = <0x00 0x80b00000 0x00 0x100000>;
+			phandle = <0x2d2>;
+		};
+
+		cdsp_secure_heap@80c00000 {
+			no-map;
+			reg = <0x00 0x80c00000 0x00 0x4600000>;
+			phandle = <0xe4>;
+		};
+
+		pil_camera_region@85200000 {
+			no-map;
+			reg = <0x00 0x85200000 0x00 0x500000>;
+			phandle = <0x2b3>;
+		};
+
+		pil_video_region@85700000 {
+			no-map;
+			reg = <0x00 0x85700000 0x00 0x500000>;
+			phandle = <0xc8>;
+		};
+
+		pil_cvp_region@85c00000 {
+			no-map;
+			reg = <0x00 0x85c00000 0x00 0x500000>;
+			phandle = <0xcc>;
+		};
+
+		pil_adsp_region@86100000 {
+			no-map;
+			reg = <0x00 0x86100000 0x00 0x2100000>;
+			phandle = <0xbf>;
+		};
+
+		pil_slpi_region@88200000 {
+			no-map;
+			reg = <0x00 0x88200000 0x00 0x1500000>;
+			phandle = <0xce>;
+		};
+
+		pil_cdsp_region@89700000 {
+			no-map;
+			reg = <0x00 0x89700000 0x00 0x1e00000>;
+			phandle = <0xc2>;
+		};
+
+		pil_ipa_fw_region@8b500000 {
+			no-map;
+			reg = <0x00 0x8b500000 0x00 0x10000>;
+			phandle = <0x2d3>;
+		};
+
+		pil_ipa_gsi_region@8b510000 {
+			no-map;
+			reg = <0x00 0x8b510000 0x00 0xa000>;
+			phandle = <0xc9>;
+		};
+
+		pil_gpu_region@8b51a000 {
+			no-map;
+			reg = <0x00 0x8b51a000 0x00 0x2000>;
+			phandle = <0x29f>;
+		};
+
+		pil_spss_region@8b600000 {
+			no-map;
+			reg = <0x00 0x8b600000 0x00 0x100000>;
+			phandle = <0xd1>;
+		};
+
+		modem_region@8b800000 {
+			no-map;
+			reg = <0x00 0x8b800000 0x00 0x10000000>;
+			phandle = <0xba>;
+		};
+
+		qheebsp_dbg_vm_hyp_region@d0000000 {
+			no-map;
+			reg = <0x00 0xd0000000 0x00 0x800000>;
+			phandle = <0x2d4>;
+		};
+
+		pil_trustedvm_region@d0800000 {
+			no-map;
+			reg = <0x00 0xd0800000 0x00 0x76f7000>;
+			phandle = <0xd2>;
+		};
+
+		qrtr-shmem {
+			no-map;
+			reg = <0x00 0xd7ef7000 0x00 0x9000>;
+			phandle = <0x2e>;
+		};
+
+		neuron_block@0 {
+			no-map;
+			reg = <0x00 0xd7f00000 0x00 0x80000>;
+			phandle = <0x2b>;
+		};
+
+		neuron_block@1 {
+			no-map;
+			reg = <0x00 0xd7f80000 0x00 0x80000>;
+			phandle = <0x2c>;
+		};
+
+		removed_region@d8800000 {
+			no-map;
+			reg = <0x00 0xd8800000 0x00 0x6800000>;
+			phandle = <0x2d5>;
+		};
+
+		adsp_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0xc00000>;
+			phandle = <0x99>;
+		};
+
+		sdsp_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x800000>;
+			phandle = <0xe3>;
+		};
+
+		cdsp_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x400000>;
+			phandle = <0x28e>;
+		};
+
+		user_contig_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+			phandle = <0xe6>;
+		};
+
+		qseecom_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1400000>;
+			phandle = <0xd3>;
+		};
+
+		qseecom_ta_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+			phandle = <0xe7>;
+		};
+
+		secure_display_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0xa400000>;
+			phandle = <0xe8>;
+		};
+
+		cnss_wlan_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1400000>;
+			phandle = <0x297>;
+		};
+
+		linux,cma {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xdfffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x2000000>;
+			linux,cma-default;
+		};
+
+		mem_dump_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			size = <0x00 0x3000000>;
+			phandle = <0xcd>;
+		};
+
+		sp_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+			phandle = <0xe5>;
+		};
+
+		audio_cma_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1c00000>;
+			phandle = <0xe9>;
+		};
+
+		splash_region {
+			reg = <0x00 0xe1000000 0x00 0x2300000>;
+			label = "cont_splash_region";
+			phandle = <0x2d6>;
+		};
+
+		demura_region_0 {
+			reg = <0x00 0x00 0x00 0x00>;
+			label = "demura hfc region 0";
+			phandle = <0x2d7>;
+		};
+
+		demura_region_1 {
+			reg = <0x00 0x00 0x00 0x00>;
+			label = "demura hfc region 1";
+			phandle = <0x2d8>;
+		};
+
+		dfps_data_region {
+			reg = <0x00 0xe3300000 0x00 0x100000>;
+			label = "dfps_data_region";
+			phandle = <0x2a4>;
+		};
+
+		memshare_region {
+			compatible = "shared-dma-pool";
+			no-map;
+			alloc-ranges = <0x00 0x00 0x00 0xdfffffff>;
+			alignment = <0x00 0x100000>;
+			size = <0x00 0x800000>;
+			phandle = <0x30>;
+		};
+
+		non_secure_display_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x6400000>;
+			phandle = <0xea>;
+		};
+	}
+};

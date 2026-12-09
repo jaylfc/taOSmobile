@@ -1,0 +1,19 @@
+# r9 -- crash trace: netconsole + pstore/ramoops so a hard freeze leaves a trace.
+#
+# On 2026-11-25 the phone froze hard (kernel answered ping, userspace dead)
+# and left no trace: CONFIG_NETCONSOLE was not set and pstore was empty (no
+# ramoops), so nothing survived the reset. This fragment enables a netconsole
+# (so a freeze that still answers ping can stream dmesg over UDP) and pstore
+# backed by a reserved ramoops region (so a trace survives the reset).
+#
+# CONFIG_NETCONSOLE_DYNAMIC=y allows adding/removing netconsole targets at
+# runtime via configfs without rebuilding. CONFIG_PSTORE_CONSOLE=y captures
+# kernel console output; CONFIG_PSTORE_PMSG=y captures userspace pmsg.
+# The ramoops reserved-memory node is added by
+# 0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch.
+CONFIG_NETCONSOLE=y
+CONFIG_NETCONSOLE_DYNAMIC=y
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y

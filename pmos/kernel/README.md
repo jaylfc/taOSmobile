@@ -255,3 +255,71 @@ rear 8192 for 8152 — so convert with `ffmpeg -f rawvideo -pix_fmt rgba -s <str
 
 ⚠ `/tmp` on the phone is tmpfs in RAM. A 20-frame front burst is 318 MB and one rear frame is
 201 MB; delete them after converting.
+
+
+## r9 -- crash trace (netconsole + pstore/ramoops)
+
+`config-r9-crash-trace.fragment` is a plain kconfig fragment (not a diff) that
+enables:
+
+- `CONFIG_NETCONSOLE=y` and `CONFIG_NETCONSOLE_DYNAMIC=y`: stream kernel
+  messages over UDP, so a freeze that still answers ping leaves a trace. Dynamic
+  mode allows adding/removing targets at runtime via configfs.
+- `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`: persistent store backed by a
+  reserved RAM region (ramoops), so a trace survives the reset.
+- `CONFIG_PSTORE_CONSOLE=y`: captures kernel console output into pstore.
+- `CONFIG_PSTORE_PMSG=y`: captures userspace pmsg into pstore.
+
+The ramoops reserved-memory node is added by
+`0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch`, reserving
+`0x9c000000`-`0x9c200000` (2 MiB). That address sits in the gap between
+`modem_region@8b800000` (ends `0x9b800000`) and
+`qheebsp_dbg_vm_hyp_region@d0000000` (starts `0xd0000000`), so it does not
+overlap any reserved-memory region already declared in the board DTS.
+
+**Address check scope (read before any flash):** the `0x9c000000` choice is
+checked against the board DTS reserved-memory regions only (static source/DTB
+review). It MUST be checked against the handset's live `/proc/iomem` in a
+sitting before any flash, confirming the range falls inside `System RAM` and is
+not inside any reserved range. A DTS-only check is not enough to prove the
+region is safe on the running handset.
+
+The overlap test covers fixed-address regions only. The `linux,cma` pool has
+`alloc-ranges` up to `0xdfffffff`, a range that contains this address; a fixed
+reservation is taken before CMA is placed, so the two should not collide, but
+that is exactly what the `/proc/iomem` check confirms.
+
+### Applying the fragment
+
+Target pmaports package: `device/community/linux-postmarketos-qcom-sc7280/`
+(config file `config-postmarketos-qcom-sc7280.aarch64`).
+
+Apply by either:
+- running `pmbootstrap kconfig edit linux-postmarketos-qcom-sc7280` and merging
+  the options from `config-r9-crash-trace.fragment`, or
+- appending the lines from `config-r9-crash-trace.fragment` to the package
+  config and then running `pmbootstrap checksum linux-postmarketos-qcom-sc7280`.
+
+Copy `0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch` into the same
+package directory, add it to `source=`, then checksum and build as usual.
+
+### Reading /sys/fs/pstore after a crash
+
+After a hard reset, mount pstore (if not auto-mounted) and list the records:
+
+```
+mount -t pstore pstore /sys/fs/pstore
+ls -la /sys/fs/pstore
+```
+
+Files are named by type and counter, e.g. `dmesg-ramoops-0`, `console-ramoops-0`,
+`pmsg-ramoops-0`. Read them with `cat` or copy them off the device before the
+next reboot, since ramoops contents are consumed/cleared on read depending on
+backend. `dmesg-ramoops-*` holds the kernel log tail, `console-ramoops-*` the
+console output, and `pmsg-ramoops-*` userspace messages.
+
+### Shipping
+
+This change ships only with the next kernel the owner chooses to flash. No
+on-device flashing is performed by this repository; flashing a new kernel is the
+owner's decision when a kernel update is due.

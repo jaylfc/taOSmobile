@@ -1,0 +1,132 @@
+[
+  {
+    "name": "hyp_region@80000000",
+    "start": 2147483648,
+    "size": 6291456
+  },
+  {
+    "name": "xbl_aop_region@80700000",
+    "start": 2154823680,
+    "size": 1441792
+  },
+  {
+    "name": "reserved-memory@80860000",
+    "start": 2156265472,
+    "size": 131072
+  },
+  {
+    "name": "res_xbl_uefi_log_region@80880000",
+    "start": 2156396544,
+    "size": 81920
+  },
+  {
+    "name": "smem_region@80900000",
+    "start": 2156920832,
+    "size": 2097152
+  },
+  {
+    "name": "cpucp_fw_region@80b00000",
+    "start": 2159017984,
+    "size": 1048576
+  },
+  {
+    "name": "cdsp_secure_heap@80c00000",
+    "start": 2160066560,
+    "size": 73400320
+  },
+  {
+    "name": "pil_camera_region@85200000",
+    "start": 2233466880,
+    "size": 5242880
+  },
+  {
+    "name": "pil_video_region@85700000",
+    "start": 2238709760,
+    "size": 5242880
+  },
+  {
+    "name": "pil_cvp_region@85c00000",
+    "start": 2243952640,
+    "size": 5242880
+  },
+  {
+    "name": "pil_adsp_region@86100000",
+    "start": 2249195520,
+    "size": 34603008
+  },
+  {
+    "name": "pil_slpi_region@88200000",
+    "start": 2283798528,
+    "size": 22020096
+  },
+  {
+    "name": "pil_cdsp_region@89700000",
+    "start": 2305818624,
+    "size": 31457280
+  },
+  {
+    "name": "pil_ipa_fw_region@8b500000",
+    "start": 2337275904,
+    "size": 65536
+  },
+  {
+    "name": "pil_ipa_gsi_region@8b510000",
+    "start": 2337341440,
+    "size": 40960
+  },
+  {
+    "name": "pil_gpu_region@8b51a000",
+    "start": 2337382400,
+    "size": 8192
+  },
+  {
+    "name": "pil_spss_region@8b600000",
+    "start": 2338324480,
+    "size": 1048576
+  },
+  {
+    "name": "modem_region@8b800000",
+    "start": 2340421632,
+    "size": 268435456
+  },
+  {
+    "name": "qheebsp_dbg_vm_hyp_region@d0000000",
+    "start": 3489660928,
+    "size": 8388608
+  },
+  {
+    "name": "pil_trustedvm_region@d0800000",
+    "start": 3498049536,
+    "size": 124743680
+  },
+  {
+    "name": "qrtr-shmem",
+    "start": 3622793216,
+    "size": 36864
+  },
+  {
+    "name": "neuron_block@0",
+    "start": 3622830080,
+    "size": 524288
+  },
+  {
+    "name": "neuron_block@1",
+    "start": 3623354368,
+    "size": 524288
+  },
+  {
+    "name": "removed_region@d8800000",
+    "start": 3632267264,
+    "size": 109051904
+  },
+  {
+    "name": "splash_region",
+    "start": 3774873600,
+    "size": 36700160
+  },
+  {
+    "name": "dfps_data_region",
+    "start": 3811573760,
+    "size": 1048576
+  }
+]
