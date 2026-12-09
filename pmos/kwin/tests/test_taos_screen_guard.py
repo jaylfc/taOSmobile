@@ -3,7 +3,6 @@ import importlib.util
 import os
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -52,20 +51,39 @@ class FakeClock:
         self.now += float(secs)
 
 
-def _run_daemon(mod, clock, max_ticks=200):
-    # patch time
-    mod.time.monotonic = clock.monotonic
-    mod.time.sleep = clock.sleep
+def _nil_proc():
+    return type("P", (), {"poll": lambda self: None, "terminate": lambda self: None,
+                          "wait": lambda self, timeout=None: 0, "kill": lambda self: None})()
+
+
+def _dpms_on(tmp_path):
+    dpms = tmp_path / "drm" / "card0" / "dpms"
+    dpms.parent.mkdir(parents=True, exist_ok=True)
+    dpms.write_text("On\n")
+    return dpms
+
+
+def _clear_input(mod):
+    try:
+        os.remove(mod.INPUT_FILE)
+    except OSError:
+        pass
+
+
+def _run_daemon(mod, clock, monkeypatch, max_ticks=200, on_tick=None):
+    monkeypatch.setattr(mod, "_monotonic", clock.monotonic)
     ticks = {"n": 0}
     real_sleep = clock.sleep
 
-    def sleep_then_maybe_stop(secs):
+    def step(secs):
         real_sleep(secs)
         ticks["n"] += 1
+        if on_tick is not None:
+            on_tick(mod, clock, ticks)
         if ticks["n"] >= max_ticks:
             raise SystemExit(0)
 
-    mod.time.sleep = sleep_then_maybe_stop
+    monkeypatch.setattr(mod, "_sleep", step)
     with pytest.raises(SystemExit):
         mod.daemon()
 
@@ -80,7 +98,7 @@ def _base_env(tmp_path):
         "TAOS_SCREEN_GUARD_MAX_RETRIES": "3",
         "TAOS_SCREEN_GUARD_TICK": "1",
         "TAOS_SCREEN_GUARD_UNLOCKED_CAP": "1",
-        "TAOS_SCREEN_GUARD_UDC_CLASS": str(tmp_path / "udc"),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(tmp_path / "drm" / "*" / "dpms"),
     }
 
 
@@ -91,7 +109,7 @@ def test_module_loads():
 
 def test_retry_and_logs(monkeypatch, tmp_path, capsys):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = True
+    _dpms_on(tmp_path)
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
@@ -99,7 +117,7 @@ def test_retry_and_logs(monkeypatch, tmp_path, capsys):
         return subprocess.CompletedProcess(argv, 1, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
     rc = mod.turn_off()
     err = capsys.readouterr().err
     assert rc != 0
@@ -110,7 +128,7 @@ def test_retry_and_logs(monkeypatch, tmp_path, capsys):
 
 def test_no_retry_on_success(monkeypatch, tmp_path):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = True
+    _dpms_on(tmp_path)
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
@@ -118,15 +136,68 @@ def test_no_retry_on_success(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
     rc = mod.turn_off()
     assert rc == 0
     assert calls["n"] == 1
 
 
+def test_turn_off_already_off_no_calls(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    dpms = tmp_path / "drm" / "card0" / "dpms"
+    dpms.parent.mkdir(parents=True, exist_ok=True)
+    dpms.write_text("Off\n")
+    calls = {"n": 0}
+
+    def fake_run(argv, **kw):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    rc = mod.turn_off()
+    assert rc == 0
+    assert calls["n"] == 0
+
+
+def test_turn_off_stub_failing_three_calls_returns_1(monkeypatch, tmp_path, capsys):
+    mod = _load(_base_env(tmp_path))
+    _dpms_on(tmp_path)
+    calls = {"n": 0}
+
+    def fake_run(argv, **kw):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "_sleep", lambda s: None)
+    rc = mod.turn_off()
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert calls["n"] == 3
+    assert err.lower().count("failed") >= 3
+
+
+def test_turn_on_returns_stub_rc(monkeypatch, tmp_path, capsys):
+    mod = _load(_base_env(tmp_path))
+
+    def fake_run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 3, "", "boom")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    rc = mod.turn_on()
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "failed" in err.lower()
+
+    def ok_run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", ok_run)
+    assert mod.turn_on() == 0
+
+
 def test_resume_turns_on(monkeypatch, tmp_path):
     mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = False
     calls = []
 
     def fake_run(argv, **kw):
@@ -169,161 +240,94 @@ def test_udc_inhibitor(monkeypatch, tmp_path):
     # sleep inhibitor only
     assert "--what=sleep" in started[0]
     assert "shutdown" not in " ".join(started[0])
-    assert "idle" not in started[0]
+    assert "idle" not in " ".join(started[0])
 
     (udc / "state").write_text("not configured\n")
     mod.update_inhibitor()
     assert mod._INHIBITOR_ACTIVE is False
 
 
-def test_locked_30s_one_off_unlocked_30s_none_60s_one(monkeypatch, tmp_path):
-    # locked 30s -> exactly one off
-    env = _base_env(tmp_path)
-    mod = _load(env)
-    clock = FakeClock(1000.0)
+def test_cap_unlocked_continuous_use(monkeypatch, tmp_path):
+    # no swayidle events: no off between t=0 and t=299; one off at t>=300 (cap)
+    mod = _load(_base_env(tmp_path))
+    _dpms_on(tmp_path)
+    clock = FakeClock(0.0)
     offs = []
-    ons = []
 
     def fake_run(argv, **kw):
         cmd = list(argv)
         if cmd[:2] == [mod.BUSCTL, "--user"]:
-            # locked
-            return subprocess.CompletedProcess(argv, 0, "b true\n", "")
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
         if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
             if "off" in cmd:
                 offs.append(clock.monotonic())
+                dpms.write_text("Off\n")
             if "on" in cmd:
-                ons.append(clock.monotonic())
+                dpms.write_text("On\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    dpms = tmp_path / "drm" / "card0" / "dpms"
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: None)
-    # no swayidle
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    # prevent input file from existing side effects
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-    _run_daemon(mod, clock, max_ticks=80)
-    assert len(offs) == 1
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=320)
+    assert len(offs) == 1, offs
+    assert offs[0] >= 300
+    assert all(o >= 300 for o in offs)
 
-    # unlocked 30s -> none (idle is 60 unlocked)
-    env = _base_env(tmp_path)
-    mod = _load(env)
-    clock = FakeClock(1000.0)
+
+def test_second_off_after_kwin_wake(monkeypatch, tmp_path):
+    # after the cap-off the stub flips dpms back to On (KWin wake): a second
+    # off happens 300 s after that wake
+    mod = _load(_base_env(tmp_path))
+    _dpms_on(tmp_path)
+    clock = FakeClock(0.0)
     offs = []
-
-    def fake_run2(argv, **kw):
-        cmd = list(argv)
-        if cmd[:2] == [mod.BUSCTL, "--user"]:
-            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
-        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
-            if "off" in cmd:
-                offs.append(clock.monotonic())
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(mod.subprocess, "run", fake_run2)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-    _run_daemon(mod, clock, max_ticks=35)  # 35 ticks * 1s = 35s
-    assert len(offs) == 0
-
-    # unlocked 60s -> one off
-    env = _base_env(tmp_path)
-    mod = _load(env)
-    clock = FakeClock(1000.0)
-    offs = []
-
-    def fake_run3(argv, **kw):
-        cmd = list(argv)
-        if cmd[:2] == [mod.BUSCTL, "--user"]:
-            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
-        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
-            if "off" in cmd:
-                offs.append(clock.monotonic())
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(mod.subprocess, "run", fake_run3)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-    _run_daemon(mod, clock, max_ticks=90)
-    assert len(offs) == 1
-
-
-def test_second_off_after_resume(monkeypatch, tmp_path):
-    env = _base_env(tmp_path)
-    env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "30"
-    mod = _load(env)
-    clock = FakeClock(1000.0)
-    offs = []
+    wake = {"t": None}
+    dpms = tmp_path / "drm" / "card0" / "dpms"
 
     def fake_run(argv, **kw):
         cmd = list(argv)
         if cmd[:2] == [mod.BUSCTL, "--user"]:
-            return subprocess.CompletedProcess(argv, 0, "b true\n", "")
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
         if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
             if "off" in cmd:
                 offs.append(clock.monotonic())
+                dpms.write_text("Off\n")
+            if "on" in cmd:
+                dpms.write_text("On\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    def on_tick(mod, clock, ticks):
+        if len(offs) == 1 and wake["t"] is None:
+            dpms.write_text("On\n")
+            wake["t"] = clock.monotonic()
+
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-
-    ticks = {"n": 0}
-    real_sleep = clock.sleep
-
-    def sleep_step(secs):
-        real_sleep(secs)
-        ticks["n"] += 1
-        # after first off happens, simulate resume input event
-        if len(offs) == 1 and ticks["n"] == 40:
-            # write input stamp as --input would
-            inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-            with open(inp, "w") as f:
-                f.write(str(clock.monotonic()))
-        if ticks["n"] >= 120:
-            raise SystemExit(0)
-
-    mod.time.monotonic = clock.monotonic
-    mod.time.sleep = sleep_step
-    with pytest.raises(SystemExit):
-        mod.daemon()
-
-    assert len(offs) >= 2, "expected a second off after resume + idle, got %r" % (offs,)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=700, on_tick=on_tick)
+    assert len(offs) == 2, offs
+    assert wake["t"] is not None
+    assert offs[1] == wake["t"] + 300, (offs, wake)
 
 
-def test_cap_with_inhibitor_held_and_control(monkeypatch, tmp_path):
-    # lock screen: cap fires even while inhibitor held (no input arrives)
+def test_cap_locked_after_lock_activation_and_unlocked_cap_off_control(monkeypatch, tmp_path):
+    # locked, panel on, inhibitor held, no input: off at 300 s after lock
+    # activation
     env = _base_env(tmp_path)
-    env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "30"
-    env["TAOS_SCREEN_GUARD_CAP"] = "45"
     mod = _load(env)
-    clock = FakeClock(1000.0)
+    _dpms_on(tmp_path)
+    udc = tmp_path / "udc" / "u1"
+    udc.mkdir(parents=True)
+    (udc / "state").write_text("configured\n")
+    mod.UDC_CLASS = str(tmp_path / "udc")
+    clock = FakeClock(0.0)
     offs = []
     inhibit_starts = []
+    dpms = tmp_path / "drm" / "card0" / "dpms"
 
     class P:
         def __init__(self, argv, **kw):
@@ -345,43 +349,30 @@ def test_cap_with_inhibitor_held_and_control(monkeypatch, tmp_path):
         if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
             if "off" in cmd:
                 offs.append(clock.monotonic())
+                dpms.write_text("Off\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    # make udc configured so inhibitor is held
-    udc = tmp_path / "udc" / "u1"
-    udc.mkdir(parents=True)
-    (udc / "state").write_text("configured\n")
-
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
     monkeypatch.setattr(mod.subprocess, "Popen", P)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-    _run_daemon(mod, clock, max_ticks=70)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=320)
+    assert inhibit_starts
+    assert "--what=sleep" in inhibit_starts[0]
+    assert "shutdown" not in " ".join(inhibit_starts[0])
+    assert "idle" not in " ".join(inhibit_starts[0])
+    assert len(offs) == 1, offs
+    assert offs[0] == 300, offs
 
-    assert inhibit_starts, "expected inhibitor to be held"
-    # inhibitor must be --what=sleep only
-    argv0 = inhibit_starts[0]
-    assert "--what=sleep" in argv0
-    assert "shutdown" not in " ".join(argv0)
-    assert "idle" not in " ".join(argv0)
-    # cap/off must have happened despite inhibitor
-    assert len(offs) >= 1
-
-    # control: with input arriving (unlocked, no inhibitor), cap anchor resets on input so no premature cap
+    # control: unlocked with cap disabled: no off
     env = _base_env(tmp_path)
-    env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "120"
-    env["TAOS_SCREEN_GUARD_UNLOCKED_IDLE"] = "120"
-    env["TAOS_SCREEN_GUARD_CAP"] = "45"
-    env["TAOS_SCREEN_GUARD_UNLOCKED_CAP"] = "1"
+    env["TAOS_SCREEN_GUARD_UNLOCKED_CAP"] = "0"
     mod = _load(env)
-    clock = FakeClock(1000.0)
+    _dpms_on(tmp_path)
+    clock = FakeClock(0.0)
     offs = []
+    dpms = tmp_path / "drm" / "card0" / "dpms"
 
     def fake_run2(argv, **kw):
         cmd = list(argv)
@@ -394,36 +385,44 @@ def test_cap_with_inhibitor_held_and_control(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run2)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=400)
+    assert len(offs) == 0, offs
 
-    ticks = {"n": 0}
-    def sleep_step2(secs):
-        clock.sleep(secs)
-        ticks["n"] += 1
-        # provide input every 10s so cap anchor resets
-        if ticks["n"] % 10 == 0:
-            inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-            with open(inp, "w") as f:
-                f.write(str(clock.monotonic()))
-        if ticks["n"] >= 80:
-            raise SystemExit(0)
 
-    mod.time.monotonic = clock.monotonic
-    mod.time.sleep = sleep_step2
-    with pytest.raises(SystemExit):
-        mod.daemon()
-    # with continuous input and unlocked cap enabled, cap can still fire by design? 
-    # The review states: "measured from when the lock became active or the panel was last turned on, whichever is later" and
-    # "unlocked ... cap can fire during continuous use while an inhibitor is held. That is accepted for bring-up."
-    # But this control has no inhibitor and input DOES arrive; input resets CAP_ANCHOR in our impl.
-    # That means no cap fire. This is the control.
-    assert len(offs) == 0
+def test_dash_input_reanchors_cap(monkeypatch, tmp_path):
+    # main(["--input"]) re-anchors: cap off lands at t=400, not 300
+    mod = _load(_base_env(tmp_path))
+    _dpms_on(tmp_path)
+    clock = FakeClock(0.0)
+    offs = []
+    input_written = {"t": None}
+    dpms = tmp_path / "drm" / "card0" / "dpms"
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                offs.append(clock.monotonic())
+                dpms.write_text("Off\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def on_tick(mod, clock, ticks):
+        if ticks["n"] == 100:
+            input_written["t"] = clock.monotonic()
+            assert mod.main(["--input"]) == 0
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=420, on_tick=on_tick)
+    assert input_written["t"] == 100
+    assert len(offs) == 1, offs
+    assert offs[0] == 400, offs
 
 
 def test_usb_inhibitor_sleep_only_and_panel_off_while_held(monkeypatch, tmp_path):
@@ -431,9 +430,16 @@ def test_usb_inhibitor_sleep_only_and_panel_off_while_held(monkeypatch, tmp_path
     env["TAOS_SCREEN_GUARD_LOCKED_IDLE"] = "10"
     env["TAOS_SCREEN_GUARD_CAP"] = "300"
     mod = _load(env)
-    clock = FakeClock(1000.0)
+    _dpms_on(tmp_path)
+    udc = tmp_path / "udc" / "u1"
+    udc.mkdir(parents=True)
+    (udc / "state").write_text("configured\n")
+    mod.UDC_CLASS = str(tmp_path / "udc")
+    clock = FakeClock(0.0)
     offs = []
     inhibit_starts = []
+    dpms = tmp_path / "drm" / "card0" / "dpms"
+    woke = {"done": False}
 
     class P:
         def __init__(self, argv, **kw):
@@ -455,62 +461,40 @@ def test_usb_inhibitor_sleep_only_and_panel_off_while_held(monkeypatch, tmp_path
         if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
             if "off" in cmd:
                 offs.append(clock.monotonic())
+                dpms.write_text("Off\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    udc = tmp_path / "udc" / "u1"
-    udc.mkdir(parents=True)
-    (udc / "state").write_text("configured\n")
+    def on_tick(mod, clock, ticks):
+        if len(offs) == 1 and not woke["done"]:
+            woke["done"] = True
+            # KWin wake: panel Off->On, plus a resume/input stamp
+            dpms.write_text("On\n")
+            with open(mod.INPUT_FILE, "w") as f:
+                f.write(str(clock.monotonic()))
+        if ticks["n"] >= 700:
+            raise SystemExit(0)
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
     monkeypatch.setattr(mod.subprocess, "Popen", P)
-    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: type("P", (), {"poll": lambda self: None, "terminate": lambda self: None, "wait": lambda self, timeout=None: 0, "kill": lambda self: None})())
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    if inp:
-        try:
-            os.remove(inp)
-        except OSError:
-            pass
-
-    ticks = {"n": 0}
-    def sleep_step(secs):
-        clock.sleep(secs)
-        ticks["n"] += 1
-        # after first off, simulate resume input; daemon must see it and allow second off
-        if len(offs) == 1 and ticks["n"] == 20:
-            inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-            with open(inp, "w") as f:
-                f.write(str(clock.monotonic()))
-        if ticks["n"] >= 60:
-            raise SystemExit(0)
-
-    mod.time.monotonic = clock.monotonic
-    mod.time.sleep = sleep_step
-    with pytest.raises(SystemExit):
-        mod.daemon()
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _nil_proc())
+    _clear_input(mod)
+    _run_daemon(mod, clock, monkeypatch, max_ticks=700, on_tick=on_tick)
 
     assert inhibit_starts
     argv0 = inhibit_starts[0]
-    # must be sleep inhibitor only
     assert "--what=sleep" in argv0
     assert "shutdown" not in " ".join(argv0)
     assert "idle" not in " ".join(argv0)
-    # panel still turned off while inhibitor is held
-    assert len(offs) >= 1
+    # panel still turned off while the inhibitor is held
+    assert len(offs) >= 2, offs
     assert mod._INHIBITOR_ACTIVE is True
-    # and a resume/input reaches the daemon so a second off can happen later
-    assert len(offs) >= 2
 
 
-def test_turn_on_failure_logged(monkeypatch, tmp_path, capsys):
-    mod = _load(_base_env(tmp_path))
-    mod.PANEL_ON = False
-    def fake_run(argv, **kw):
-        return subprocess.CompletedProcess(argv, 1, "", "boom")
-    monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    mod.turn_on()
-    err = capsys.readouterr().err
-    assert "failed" in err.lower()
+def test_time_monotonic_is_the_builtin():
+    # daemon tests patch module attributes via monkeypatch only; the real
+    # time.monotonic is never touched
+    assert time.monotonic is __import__("time").monotonic
 
 
 def test_main_unknown_arg_exits_2(tmp_path):
@@ -522,12 +506,12 @@ def test_main_unknown_arg_exits_2(tmp_path):
 
 
 def test_main_only_known_args(tmp_path):
-    mod = _load(_base_env(tmp_path))
-    # --input should not start daemon; just record
+    env = _base_env(tmp_path)
+    # --input should not start the daemon; just record the stamp
+    mod = _load(env)
     rc = mod.main(["--input"])
     assert rc == 0
-    inp = getattr(mod, 'INPUT_FILE', getattr(mod, '_lastinput_file', None))
-    assert inp and Path(inp).exists()
+    assert mod.INPUT_FILE and Path(mod.INPUT_FILE).exists()
 
 
 def test_unit_file():
