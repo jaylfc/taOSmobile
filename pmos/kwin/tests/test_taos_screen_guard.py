@@ -258,6 +258,56 @@ def test_inhibitor_active_only_after_popen_succeeds(monkeypatch, tmp_path):
     assert attempts["n"] == 2, "no further Popen once the inhibitor is active"
 
 
+# Item 3: a failed systemd-inhibit spawn is retried each tick, but the failure
+# is logged at most once per 60 s (fake clock).
+def test_inhibitor_failed_spawn_retried_rate_limited(monkeypatch, tmp_path, capsys):
+    mod = _load(_base_env(tmp_path))
+    udc = tmp_path / "udc" / "u1"
+    udc.mkdir(parents=True)
+    (udc / "state").write_text("configured\n")
+    mod.UDC_CLASS = str(tmp_path / "udc")
+    mod._INHIBITOR_ACTIVE = False
+    mod._INHIBITOR_PROC = None
+    mod._INHIBITOR_LOG_AT = 0.0
+
+    t = {"now": 1000.0}
+    monkeypatch.setattr(mod, "_monotonic", lambda: t["now"])
+
+    attempts = {"n": 0}
+
+    def fake_popen(argv, **kw):
+        attempts["n"] += 1
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    # Tick 1: spawn fails -> logged, not active, retried next tick
+    mod.update_inhibitor()
+    assert mod._INHIBITOR_ACTIVE is False
+    assert mod._INHIBITOR_PROC is None
+    assert attempts["n"] == 1
+    err = capsys.readouterr().err
+    assert "systemd-inhibit start failed" in err
+
+    # Tick 2: 30s later (< 60s since last log) -> retried, not logged again
+    t["now"] += 30
+    capsys.readouterr()
+    mod.update_inhibitor()
+    assert mod._INHIBITOR_ACTIVE is False
+    assert attempts["n"] == 2
+    err = capsys.readouterr().err
+    assert "systemd-inhibit start failed" not in err
+
+    # Tick 3: 60s more (>= 60s since last log) -> retried, logged again
+    t["now"] += 60
+    capsys.readouterr()
+    mod.update_inhibitor()
+    assert mod._INHIBITOR_ACTIVE is False
+    assert attempts["n"] == 3
+    err = capsys.readouterr().err
+    assert "systemd-inhibit start failed" in err
+
+
 # --- Lane failures: base daemon bugs, RED on base, GREEN on the fix ---
 
 # e1. turn_off() with dpms already Off calls kscreen-doctor zero times.
@@ -326,6 +376,22 @@ def test_turn_on_failure_logged(monkeypatch, tmp_path, capsys):
     assert "failed" in err.lower()
 
 
+# Item 2: get_lock_state() parses busctl STDOUT only. A stderr warning must
+# not flip the lock state.
+def test_get_lock_state_stdout_only(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "b false\n", "warning: true\n")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.get_lock_state() is False
+    assert mod.LOCKED is False
+    assert calls, "busctl was not called"
+
+
 def test_main_unknown_arg_exits_2(tmp_path):
     env = _base_env(tmp_path)
     # run in subprocess so old code that wrongly enters daemon does not hang test
@@ -349,6 +415,17 @@ def test_unit_file():
     assert "Restart=always" in text
     assert "RestartSec=2" in text
     assert "PartOf=graphical-session.target" in text
+    assert "WantedBy=graphical-session.target" in text
+
+
+# Item 4: taos-screen-guard.service is a systemd USER unit pulled in by the
+# Plasma session (graphical-session.target). It must not run as a system user
+# (no User= line) and must be wanted by graphical-session.target.
+def test_unit_is_user_unit():
+    text = UNIT.read_text()
+    for line in text.splitlines():
+        if line.strip().startswith("User="):
+            raise AssertionError("user unit must not set User=: %r" % line)
     assert "WantedBy=graphical-session.target" in text
 
 
@@ -404,6 +481,7 @@ def test_second_off_after_kwin_wake(monkeypatch, tmp_path):
     dpms_file = _dpms(tmp_path)
     dpms_file.write_text("On\n")
     state = {"wake_sent": False}
+    wake = {"t": None}
 
     def fake_run(argv, **kw):
         cmd = list(argv)
@@ -432,6 +510,7 @@ def test_second_off_after_kwin_wake(monkeypatch, tmp_path):
         if offs and not state["wake_sent"] and dpms_file.read_text().strip() == "Off":
             dpms_file.write_text("On\n")
             state["wake_sent"] = True
+            wake["t"] = clock.monotonic()
         if ticks["n"] >= 700:
             raise SystemExit(0)
 
@@ -440,9 +519,13 @@ def test_second_off_after_kwin_wake(monkeypatch, tmp_path):
         mod.daemon()
 
     assert len(offs) >= 2, f"expected second off after wake, got {offs!r}"
-    # the wake re-anchors the cap, so the second off is a full cap after the
-    # wake (wake lands ~1301, cap 300 -> ~1601), not 1s after the first off
-    assert offs[1] >= 1500, f"second off too early (wake did not re-anchor): {offs[1]!r}"
+    assert wake["t"] is not None, "the KWin wake was never simulated"
+    # the wake re-anchors the cap, so the second off is a full cap (300s)
+    # after the wake, not merely 1500s after daemon start
+    assert offs[1] >= wake["t"] + 300, (
+        f"second off too early (wake did not re-anchor): {offs[1]!r} < {wake['t'] + 300!r}")
+    assert offs[1] < wake["t"] + 302, (
+        f"second off too late: {offs[1]!r} >= {wake['t'] + 302!r}")
 
 
 # c. Locked, panel on, inhibitor held, no input: the cap still turns the panel

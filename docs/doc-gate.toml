@@ -66,6 +66,9 @@ unscanned_paths = [
   # would demand those exist here, and copying pmaports into this repo to
   # satisfy a linter would be the tail wagging the dog.
   "pmos/kernel/README.md",
+  # pmos/kwin/README.md documents installing the taos-screen-guard user unit;
+  # it is a procedure doc for a single area, not scanned for path drift.
+  "pmos/kwin/README.md",
   # The taOSusb pairing plan spans three repos: most of the paths it names live
   # in tinyagentos (routes/auth.py, hub/relay.py) or in the taosusb board repo,
   # not here.

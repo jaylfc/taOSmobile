@@ -65,6 +65,7 @@ UNLOCKED_CAP = _env_bool("TAOS_SCREEN_GUARD_UNLOCKED_CAP", True)
 LOCKED = False
 _INHIBITOR_PROC = None
 _INHIBITOR_ACTIVE = False
+_INHIBITOR_LOG_AT = 0.0
 
 _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 PIDFILE = os.path.join(_runtime, "taos-screen-guard.pid")
@@ -127,7 +128,7 @@ def get_lock_state():
             [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
              "org.freedesktop.ScreenSaver", "GetActive"],
             capture_output=True, text=True, timeout=5)
-        out = (res.stdout or "") + " " + (res.stderr or "")
+        out = res.stdout or ""
     except Exception as exc:
         log("busctl lock state failed: %s" % exc)
         out = ""
@@ -195,7 +196,7 @@ def turn_on():
 
 
 def update_inhibitor():
-    global _INHIBITOR_ACTIVE, _INHIBITOR_PROC
+    global _INHIBITOR_ACTIVE, _INHIBITOR_PROC, _INHIBITOR_LOG_AT
     configured = udc_configured()
     if configured:
         if not _INHIBITOR_ACTIVE:
@@ -205,7 +206,10 @@ def update_inhibitor():
                      "--why=USB data link active", "sleep", "infinity"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception as exc:
-                log("systemd-inhibit start failed: %s" % exc)
+                now = _monotonic()
+                if now - _INHIBITOR_LOG_AT >= 60:
+                    log("systemd-inhibit start failed: %s" % exc)
+                    _INHIBITOR_LOG_AT = now
                 _INHIBITOR_PROC = None
                 # Not active: leave _INHIBITOR_ACTIVE False so the next tick
                 # retries the spawn (PR #66 blocker 2).
