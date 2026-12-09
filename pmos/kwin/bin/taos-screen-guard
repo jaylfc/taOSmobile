@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""taos-screen-guard: OLED safety for the Plasma Mobile KWin session.
+
+Idle source: swayidle (ext-idle-notify-v1, which KWin supports). Lock state via
+busctl ScreenSaver GetActive. Panel off/on via kscreen-doctor --dpms.
+
+swayidle owns idle: timeout/resume events drive the daemon via --off/--input.
+The daemon does not track idle time itself. A hard cap (independent of
+inhibitors) turns the panel off after TAOS_SCREEN_GUARD_CAP seconds measured
+from the latest of: daemon start, lock activation, panel Off->On transition,
+or --input stamp.
+
+Panel state is read from the DRM dpms sysfs node (panel_on), not from a
+daemon-side flag, so a wake that flips the panel back on (KWin or power key)
+is always seen and re-anchors the cap.
+
+Clock injection: the daemon reads time through the module globals _monotonic
+and _sleep (bound at import). Tests replace those globals; the real time
+module is never patched.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import signal
+import subprocess
+import sys
+import time
+
+UDC_CLASS = os.environ.get("TAOS_SCREEN_GUARD_UDC_CLASS", "/sys/class/udc")
+KSCREEN_DOCTOR = os.environ.get("TAOS_SCREEN_GUARD_KSCREEN_DOCTOR", "kscreen-doctor")
+BUSCTL = os.environ.get("TAOS_SCREEN_GUARD_BUSCTL", "busctl")
+SWAYIDLE = os.environ.get("TAOS_SCREEN_GUARD_SWAYIDLE", "swayidle")
+SYSTEMD_INHIBIT = os.environ.get("TAOS_SCREEN_GUARD_SYSTEMD_INHIBIT", "systemd-inhibit")
+DRM_DPMS_GLOB = os.environ.get("TAOS_SCREEN_GUARD_DRM_DPMS_GLOB", "/sys/class/drm/*/dpms")
+
+
+def _env_int(name, default):
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    try:
+        return int(float(v))
+    except (ValueError, TypeError):
+        return default
+
+
+LOCKED_IDLE = _env_int("TAOS_SCREEN_GUARD_LOCKED_IDLE", 30)
+UNLOCKED_IDLE = _env_int("TAOS_SCREEN_GUARD_UNLOCKED_IDLE", 60)
+CAP_SECONDS = _env_int("TAOS_SCREEN_GUARD_CAP", 300)
+RETRY_DELAY = _env_int("TAOS_SCREEN_GUARD_RETRY_DELAY", 5)
+MAX_RETRIES = _env_int("TAOS_SCREEN_GUARD_MAX_RETRIES", 3)
+TICK = float(os.environ.get("TAOS_SCREEN_GUARD_TICK", "1.0"))
+
+
+def _env_bool(name, default=True):
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+UNLOCKED_CAP = _env_bool("TAOS_SCREEN_GUARD_UNLOCKED_CAP", True)
+
+LOCKED = False
+_INHIBITOR_PROC = None
+_INHIBITOR_ACTIVE = False
+
+_runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDFILE = os.path.join(_runtime, "taos-screen-guard.pid")
+INPUT_FILE = os.path.join(_runtime, "taos-screen-guard.input")
+
+LAST_INPUT_SEEN = None
+CAP_ANCHOR = 0.0
+
+# Clock injection for tests: the daemon reads time through these globals so
+# tests can replace them without touching the real time module.
+_monotonic = time.monotonic
+_sleep = time.sleep
+
+
+def log(msg):
+    print("taos-screen-guard: " + msg, file=sys.stderr, flush=True)
+
+
+def panel_on():
+    """True when any DRM dpms node reads On (the panel is lit)."""
+    for path in glob.glob(DRM_DPMS_GLOB):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "On":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def record_input():
+    try:
+        with open(INPUT_FILE, "w") as f:
+            f.write(str(_monotonic()))
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as exc:
+        log("input write failed: %s" % exc)
+        return 1
+    return 0
+
+
+def _read_input_stamp():
+    try:
+        with open(INPUT_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _note_input(now):
+    global CAP_ANCHOR
+    CAP_ANCHOR = now
+
+
+def get_lock_state():
+    global LOCKED
+    try:
+        res = subprocess.run(
+            [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
+             "org.freedesktop.ScreenSaver", "GetActive"],
+            capture_output=True, text=True, timeout=5)
+        out = (res.stdout or "") + " " + (res.stderr or "")
+    except Exception as exc:
+        log("busctl lock state failed: %s" % exc)
+        out = ""
+    low = out.lower().split()
+    val = False
+    last_bool = None
+    for tok in low:
+        if tok in ("true", "false"):
+            last_bool = (tok == "true")
+    if last_bool is not None:
+        val = last_bool
+    LOCKED = val
+    return val
+
+
+def udc_configured():
+    try:
+        names = sorted(os.listdir(UDC_CLASS))
+    except OSError:
+        return False
+    for name in names:
+        try:
+            with open(os.path.join(UDC_CLASS, name, "state")) as f:
+                if f.read().strip() == "configured":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def turn_off():
+    """Turn the panel off. No-op (rc 0, no kscreen-doctor call) when already off."""
+    if not panel_on():
+        return 0
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "off"],
+                                 capture_output=True, text=True, timeout=10)
+            rc = res.returncode
+        except Exception as exc:
+            rc = 1
+            log("kscreen-doctor off raised: %s" % exc)
+        if rc == 0:
+            log("panel off")
+            return 0
+        log("kscreen-doctor --dpms off failed (attempt %d/%d)" % (attempt, MAX_RETRIES))
+        if attempt < MAX_RETRIES:
+            _sleep(RETRY_DELAY)
+    log("error: kscreen-doctor --dpms off failed after %d attempts" % MAX_RETRIES)
+    return 1
+
+
+def turn_on():
+    """Turn the panel on. Returns kscreen-doctor's exit code (non-zero on failure)."""
+    try:
+        res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "on"],
+                             capture_output=True, text=True, timeout=10)
+        rc = res.returncode
+    except Exception as exc:
+        rc = 1
+        log("kscreen-doctor on raised: %s" % exc)
+    if rc != 0:
+        log("kscreen-doctor --dpms on failed")
+    return rc
+
+
+def update_inhibitor():
+    global _INHIBITOR_ACTIVE, _INHIBITOR_PROC
+    configured = udc_configured()
+    if configured:
+        if not _INHIBITOR_ACTIVE:
+            try:
+                _INHIBITOR_PROC = subprocess.Popen(
+                    [SYSTEMD_INHIBIT, "--what=sleep", "--who=taos-screen-guard",
+                     "--why=USB data link active", "sleep", "infinity"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as exc:
+                log("systemd-inhibit start failed: %s" % exc)
+                _INHIBITOR_PROC = None
+                # Not active: leave _INHIBITOR_ACTIVE False so the next tick
+                # retries the spawn (PR #66 blocker 2).
+                return
+            _INHIBITOR_ACTIVE = True
+            log("usb data link up: holding sleep inhibitor")
+    else:
+        if _INHIBITOR_ACTIVE:
+            if _INHIBITOR_PROC is not None:
+                try:
+                    _INHIBITOR_PROC.terminate()
+                    _INHIBITOR_PROC.wait(timeout=2)
+                except Exception:
+                    try:
+                        _INHIBITOR_PROC.kill()
+                    except Exception:
+                        pass
+            _INHIBITOR_PROC = None
+            _INHIBITOR_ACTIVE = False
+            log("usb data link down: released sleep inhibitor")
+
+
+def spawn_swayidle(idle_threshold):
+    cmd = [SWAYIDLE, "-w",
+           "timeout", str(idle_threshold), sys.argv[0], "--off",
+           "resume", sys.argv[0], "--input"]
+    try:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        log("swayidle start failed: %s" % exc)
+        return None
+
+
+def _write_pid():
+    try:
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def daemon():
+    global LAST_INPUT_SEEN, CAP_ANCHOR, LOCKED
+    _write_pid()
+    now = _monotonic()
+    CAP_ANCHOR = now
+    # seed input stamp so we don't treat stale file as a new event
+    stamp = _read_input_stamp()
+    LAST_INPUT_SEEN = stamp
+
+    def _sigusr1(signum, frame):
+        n = _monotonic()
+        _note_input(n)
+    signal.signal(signal.SIGUSR1, _sigusr1)
+
+    sway_proc = None
+    current_threshold = None
+    last_locked = None
+    last_panel_on = panel_on()
+    while True:
+        locked = get_lock_state()
+        now = _monotonic()
+        if last_locked is None:
+            last_locked = locked
+        elif locked != last_locked:
+            if locked and not last_locked:
+                CAP_ANCHOR = now
+            last_locked = locked
+
+        idle_threshold = LOCKED_IDLE if locked else UNLOCKED_IDLE
+        cap_enabled = locked or UNLOCKED_CAP
+
+        if sway_proc is None or current_threshold != idle_threshold or sway_proc.poll() is not None:
+            if sway_proc is not None:
+                try:
+                    sway_proc.terminate()
+                    sway_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        sway_proc.kill()
+                    except Exception:
+                        pass
+            sway_proc = spawn_swayidle(idle_threshold)
+            current_threshold = idle_threshold
+
+        update_inhibitor()
+
+        # pick up input events written by --input
+        stamp = _read_input_stamp()
+        if stamp is not None and stamp != LAST_INPUT_SEEN:
+            LAST_INPUT_SEEN = stamp
+            _note_input(now)
+            log("input")
+
+        panel_now = panel_on()
+        if not last_panel_on and panel_now:
+            # Off->On wake (KWin or power key): re-anchor the cap so the next
+            # off is a full cap window after the wake, not right after it.
+            CAP_ANCHOR = now
+        last_panel_on = panel_now
+
+        cap_for = now - CAP_ANCHOR
+        if cap_enabled and panel_now and cap_for >= CAP_SECONDS:
+            rc = turn_off()
+            if rc == 0:
+                # Re-read after the off. If the panel reads Off, remember it so
+                # a later wake is detected as an Off->On change and re-anchors.
+                # If it still reads On (kscreen-doctor said 0 but the panel
+                # stayed lit), do NOT force it Off again here: the cap condition
+                # stays true, so the next tick re-offs, which is the safer path
+                # (PR #66 blocker 1: forcing Off would also re-anchor and leave
+                # the panel lit a further full cap).
+                last_panel_on = panel_on()
+
+        _sleep(TICK)
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        daemon()
+        return 0
+    if len(argv) != 1:
+        print("usage: taos-screen-guard [--off|--on|--input]", file=sys.stderr)
+        return 2
+    a = argv[0]
+    if a == "--off":
+        return turn_off()
+    if a == "--on":
+        return turn_on()
+    if a == "--input":
+        return record_input()
+    if a in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    print("unknown argument: %s" % a, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
