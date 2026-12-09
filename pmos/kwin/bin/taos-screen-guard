@@ -4,14 +4,23 @@
 Idle source: swayidle (ext-idle-notify-v1, which KWin supports). Lock state via
 busctl ScreenSaver GetActive. Panel off/on via kscreen-doctor --dpms.
 
-The daemon owns the idle decision. swayidle emits timeout/resume events; resume
-is delivered to the daemon via a state file the daemon polls, so input reaches
-the running daemon. The hard cap is independent of swayidle's idle timer (which
-is suppressed by inhibitors) and is measured from lock activation or the last
-panel-on, whichever is later.
+swayidle owns idle: timeout/resume events drive the daemon via --off/--input.
+The daemon does not track idle time itself. A hard cap (independent of
+inhibitors) turns the panel off after TAOS_SCREEN_GUARD_CAP seconds measured
+from the latest of: daemon start, lock activation, panel Off->On transition,
+or --input stamp.
+
+Panel state is read from the DRM dpms sysfs node (panel_on), not from a
+daemon-side flag, so a wake that flips the panel back on (KWin or power key)
+is always seen and re-anchors the cap.
+
+Clock injection: the daemon reads time through the module globals _monotonic
+and _sleep (bound at import). Tests replace those globals; the real time
+module is never patched.
 """
 from __future__ import annotations
 
+import glob
 import os
 import signal
 import subprocess
@@ -23,6 +32,8 @@ KSCREEN_DOCTOR = os.environ.get("TAOS_SCREEN_GUARD_KSCREEN_DOCTOR", "kscreen-doc
 BUSCTL = os.environ.get("TAOS_SCREEN_GUARD_BUSCTL", "busctl")
 SWAYIDLE = os.environ.get("TAOS_SCREEN_GUARD_SWAYIDLE", "swayidle")
 SYSTEMD_INHIBIT = os.environ.get("TAOS_SCREEN_GUARD_SYSTEMD_INHIBIT", "systemd-inhibit")
+DRM_DPMS_GLOB = os.environ.get("TAOS_SCREEN_GUARD_DRM_DPMS_GLOB", "/sys/class/drm/*/dpms")
+
 
 def _env_int(name, default):
     v = os.environ.get(name)
@@ -33,6 +44,7 @@ def _env_int(name, default):
     except (ValueError, TypeError):
         return default
 
+
 LOCKED_IDLE = _env_int("TAOS_SCREEN_GUARD_LOCKED_IDLE", 30)
 UNLOCKED_IDLE = _env_int("TAOS_SCREEN_GUARD_UNLOCKED_IDLE", 60)
 CAP_SECONDS = _env_int("TAOS_SCREEN_GUARD_CAP", 300)
@@ -40,15 +52,16 @@ RETRY_DELAY = _env_int("TAOS_SCREEN_GUARD_RETRY_DELAY", 5)
 MAX_RETRIES = _env_int("TAOS_SCREEN_GUARD_MAX_RETRIES", 3)
 TICK = float(os.environ.get("TAOS_SCREEN_GUARD_TICK", "1.0"))
 
+
 def _env_bool(name, default=True):
     v = os.environ.get(name)
     if v is None or v == "":
         return default
     return v.strip().lower() in ("1", "true", "yes", "on")
 
+
 UNLOCKED_CAP = _env_bool("TAOS_SCREEN_GUARD_UNLOCKED_CAP", True)
 
-PANEL_ON = True
 LOCKED = False
 _INHIBITOR_PROC = None
 _INHIBITOR_ACTIVE = False
@@ -57,19 +70,35 @@ _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 PIDFILE = os.path.join(_runtime, "taos-screen-guard.pid")
 INPUT_FILE = os.path.join(_runtime, "taos-screen-guard.input")
 
-LAST_INPUT = 0.0
-LAST_INPUT_SEEN = 0.0
+LAST_INPUT_SEEN = None
 CAP_ANCHOR = 0.0
+
+# Clock injection for tests: the daemon reads time through these globals so
+# tests can replace them without touching the real time module.
+_monotonic = time.monotonic
+_sleep = time.sleep
 
 
 def log(msg):
     print("taos-screen-guard: " + msg, file=sys.stderr, flush=True)
 
 
+def panel_on():
+    """True when any DRM dpms node reads On (the panel is lit)."""
+    for path in glob.glob(DRM_DPMS_GLOB):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "On":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def record_input():
     try:
         with open(INPUT_FILE, "w") as f:
-            f.write(str(time.monotonic()))
+            f.write(str(_monotonic()))
             f.flush()
             os.fsync(f.fileno())
     except OSError as exc:
@@ -87,10 +116,8 @@ def _read_input_stamp():
 
 
 def _note_input(now):
-    global LAST_INPUT, CAP_ANCHOR, PANEL_ON
-    LAST_INPUT = now
+    global CAP_ANCHOR
     CAP_ANCHOR = now
-    PANEL_ON = True
 
 
 def get_lock_state():
@@ -105,8 +132,7 @@ def get_lock_state():
         log("busctl lock state failed: %s" % exc)
         out = ""
     low = out.lower().split()
-    val = "true" in low and "false" not in [t for t in low if t in ("true", "false")][-1:]
-    # explicit: prefer last boolean token
+    val = False
     last_bool = None
     for tok in low:
         if tok in ("true", "false"):
@@ -133,8 +159,8 @@ def udc_configured():
 
 
 def turn_off():
-    global PANEL_ON
-    if not PANEL_ON:
+    """Turn the panel off. No-op (rc 0, no kscreen-doctor call) when already off."""
+    if not panel_on():
         return 0
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -145,18 +171,17 @@ def turn_off():
             rc = 1
             log("kscreen-doctor off raised: %s" % exc)
         if rc == 0:
-            PANEL_ON = False
             log("panel off")
             return 0
         log("kscreen-doctor --dpms off failed (attempt %d/%d)" % (attempt, MAX_RETRIES))
         if attempt < MAX_RETRIES:
-            time.sleep(RETRY_DELAY)
+            _sleep(RETRY_DELAY)
     log("error: kscreen-doctor --dpms off failed after %d attempts" % MAX_RETRIES)
     return 1
 
 
 def turn_on():
-    global PANEL_ON, CAP_ANCHOR, LAST_INPUT
+    """Turn the panel on. Returns kscreen-doctor's exit code (non-zero on failure)."""
     try:
         res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "on"],
                              capture_output=True, text=True, timeout=10)
@@ -166,12 +191,7 @@ def turn_on():
         log("kscreen-doctor on raised: %s" % exc)
     if rc != 0:
         log("kscreen-doctor --dpms on failed")
-    PANEL_ON = True
-    now = time.monotonic()
-    LAST_INPUT = now
-    CAP_ANCHOR = now
-    log("panel on")
-    return 0
+    return rc
 
 
 def update_inhibitor():
@@ -225,32 +245,29 @@ def _write_pid():
 
 
 def daemon():
-    global LAST_INPUT, LAST_INPUT_SEEN, CAP_ANCHOR, PANEL_ON, LOCKED
+    global LAST_INPUT_SEEN, CAP_ANCHOR, LOCKED
     _write_pid()
-    now = time.monotonic()
-    LAST_INPUT = now
+    now = _monotonic()
     CAP_ANCHOR = now
-    PANEL_ON = True
     # seed input stamp so we don't treat stale file as a new event
     stamp = _read_input_stamp()
     LAST_INPUT_SEEN = stamp
 
     def _sigusr1(signum, frame):
-        # treat as input
-        n = time.monotonic()
+        n = _monotonic()
         _note_input(n)
     signal.signal(signal.SIGUSR1, _sigusr1)
 
     sway_proc = None
     current_threshold = None
     last_locked = None
+    last_panel_on = panel_on()
     while True:
         locked = get_lock_state()
-        now = time.monotonic()
+        now = _monotonic()
         if last_locked is None:
             last_locked = locked
         elif locked != last_locked:
-            # lock state changed: if became locked, anchor cap to now
             if locked and not last_locked:
                 CAP_ANCHOR = now
             last_locked = locked
@@ -280,19 +297,24 @@ def daemon():
             _note_input(now)
             log("input")
 
-        idle_for = now - LAST_INPUT
+        panel_now = panel_on()
+        if not last_panel_on and panel_now:
+            # Off->On wake (KWin or power key): re-anchor the cap so the next
+            # off is a full cap window after the wake, not right after it.
+            CAP_ANCHOR = now
+        last_panel_on = panel_now
+
         cap_for = now - CAP_ANCHOR
+        if cap_enabled and panel_now and cap_for >= CAP_SECONDS:
+            rc = turn_off()
+            if rc == 0:
+                # Re-read after the off: a wake can land between ticks. If the
+                # panel reads On again, record it as the new state so the next
+                # tick sees the Off->On transition and re-anchors; if it reads
+                # Off, remember that so a later wake is detected as a change.
+                last_panel_on = panel_on()
 
-        # hard cap (independent of inhibitors)
-        if cap_enabled and cap_for >= CAP_SECONDS:
-            turn_off()
-            # after cap turns off, anchor moves forward only on real input / turn_on
-
-        # idle threshold
-        if idle_for >= idle_threshold:
-            turn_off()
-
-        time.sleep(TICK)
+        _sleep(TICK)
 
 
 def main(argv=None):
