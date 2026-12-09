@@ -23,7 +23,7 @@
 #                       {"ok":false,"error":"..."}                        exit 1
 #                     Bad usage exits 2. Thinking is OFF by default for ask:
 #                     LFM3 is a reasoning model and spends a small token budget
-#                     entirely on its </think> block, returning an empty answer.
+#                     entirely on its thinking block, returning an empty answer.
 #   taos-llm accept --by NAME
 #                     ROOT. Record licence acceptance for the on-device model.
 #                     Writes /var/lib/taos/licences/lfm3-1.7b.json with
@@ -45,6 +45,9 @@ WAIT=60
 TESTING=
 MODEL_JSON=/usr/share/taos/models/lfm3-1.7b.json
 LICENCE_DIR=/var/lib/taos/licences
+# Production defaults for MODEL_CACHE and MODELS_DIR (used when not in test mode)
+MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
+MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
 # Test hooks, honoured ONLY when not root: a root caller (sudo) can never be steered by them.
 if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   ENV_FILE="${TAOS_LLM_ENV:-$ENV_FILE}"
@@ -52,8 +55,8 @@ if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   [ -z "${TAOS_LLM_TEST_PATH:-}" ] || PATH="$TAOS_LLM_TEST_PATH:$PATH"
   MODEL_JSON="${TAOS_LLM_TEST_MODEL_JSON:-$MODEL_JSON}"
   LICENCE_DIR="${TAOS_LICENCE_DIR:-$LICENCE_DIR}"
-  MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
-  MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
+  MODEL_CACHE="${TAOS_MODEL_CACHE:-$MODEL_CACHE}"
+  MODELS_DIR="${TAOS_MODELS_DIR:-$MODELS_DIR}"
   TESTING=1
 fi
 if [ "$(id -u)" = 0 ]; then
@@ -114,7 +117,15 @@ get_licence_record() {
   read_model_json
   _record=$(licence_record_path)
   [ -r "$_record" ] || { echo "null"; return; }
-  cat "$_record"
+  python3 -c "
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+    json.dump(data, sys.stdout, ensure_ascii=False)
+except (ValueError, OSError):
+    sys.stdout.write('null')
+" "$_record"
 }
 
 licence_refused_message() {
@@ -124,16 +135,21 @@ licence_refused_message() {
 
 download_and_verify_model() {
   read_model_json
-  _model_file="${MODELS_DIR}/${MODEL}"
-  # Pinned hashes from the installer
+  # Accept bare model name (without .gguf) by appending .gguf once
   case "$MODEL" in
+    *.gguf) _model_name="$MODEL" ;;
+    *) _model_name="${MODEL}.gguf" ;;
+  esac
+  _model_file="${MODELS_DIR}/${_model_name}"
+  # Pinned hashes from the installer
+  case "$_model_name" in
     LFM3-1.7B-QAD-Q4_0.gguf) _want_sha256="43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452" ;;
     LFM3-1.7B-Q8_0.gguf) _want_sha256="8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6" ;;
-    *) echo "taos-llm: unknown model $MODEL" >&2; return 1 ;;
+    *) echo "taos-llm: unknown model $_model_name" >&2; return 1 ;;
   esac
   # Test hook: allow overriding the expected hash
   [ -n "${TAOS_LLM_TEST_MODEL_SHA256:-}" ] && _want_sha256="$TAOS_LLM_TEST_MODEL_SHA256"
-  _url="https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/$MODEL"
+  _url="https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/$_model_name"
 
   # If model already exists with correct hash, keep it
   if [ -f "$_model_file" ] && sha256sum "$_model_file" 2>/dev/null | grep -q "^$_want_sha256[[:space:]]"; then
@@ -143,13 +159,13 @@ download_and_verify_model() {
 
   echo "taos-llm: downloading $_url" >&2
   mkdir -p "$MODEL_CACHE"
-  _dl="$MODEL_CACHE/$MODEL"
+  _dl="$MODEL_CACHE/$_model_name"
   curl -fsSL --retry 3 --retry-delay 5 -o "$_dl" "$_url" || { echo "taos-llm: download failed" >&2; return 1; }
   sha256sum "$_dl" 2>/dev/null | grep -q "^$_want_sha256[[:space:]]" || { echo "taos-llm: model hash mismatch" >&2; rm -f "$_dl"; return 1; }
   mkdir -p "$MODELS_DIR"
   install -m 0644 "$_dl" "$_model_file" || { echo "taos-llm: failed to install model" >&2; rm -f "$_dl"; return 1; }
   rm -f "$_dl"
-  echo "taos-llm: model hash verified: $MODEL" >&2
+  echo "taos-llm: model hash verified: $_model_name" >&2
   return 0
 }
 
@@ -169,8 +185,19 @@ accept() {
   mkdir -p "$LICENCE_DIR"
   _record=$(licence_record_path)
   _now=$(date +%s)
-  printf '{"id":"%s","licence":"%s","licence_version":"%s","accepted_by":"%s","accepted_at":%s}\n' \
-    "$MODEL_ID" "$MODEL_LICENCE" "$MODEL_LICENCE_VERSION" "$_by" "$_now" > "$_record"
+  python3 -c "
+import json, sys
+record = {
+    'id': sys.argv[1],
+    'licence': sys.argv[2],
+    'licence_version': sys.argv[3],
+    'accepted_by': sys.argv[4],
+    'accepted_at': int(sys.argv[5])
+}
+with open(sys.argv[6], 'w') as f:
+    json.dump(record, f, ensure_ascii=False)
+    f.write('\n')
+" "$MODEL_ID" "$MODEL_LICENCE" "$MODEL_LICENCE_VERSION" "$_by" "$_now" "$_record"
   chmod 0644 "$_record"
   echo "taos-llm: licence acceptance recorded for $MODEL_ID by $_by" >&2
 }
