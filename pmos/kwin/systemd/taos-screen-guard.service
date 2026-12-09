@@ -1,5 +1,11 @@
+# systemd USER unit for the Plasma Mobile KWin session.
+# Install to the user unit dir (e.g. ~/.config/systemd/user/) and enable with
+# `systemctl --user enable taos-screen-guard.service`. Pulled in by the Plasma
+# session via graphical-session.target (WantedBy=graphical-session.target).
+# Relies on XDG_RUNTIME_DIR, WAYLAND_DISPLAY and the user D-Bus bus, all imported
+# by the Plasma session. Runs as the session user: no User= line.
 [Unit]
-Description=taOS screen guard (KWin/OLED safety)
+Description=taos-screen-guard (KWin/OLED safety)
 PartOf=graphical-session.target
 After=graphical-session.target
 
