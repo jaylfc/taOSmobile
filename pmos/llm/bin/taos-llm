@@ -23,7 +23,7 @@
 #                       {"ok":false,"error":"..."}                        exit 1
 #                     Bad usage exits 2. Thinking is OFF by default for ask:
 #                     LFM3 is a reasoning model and spends a small token budget
-#                     entirely on its thinking block, returning an empty answer.
+#                     entirely on its  block, returning an empty answer.
 #   taos-llm accept --by NAME
 #                     ROOT. Record licence acceptance for the on-device model.
 #                     Writes /var/lib/taos/licences/lfm3-1.7b.json with
@@ -45,10 +45,11 @@ WAIT=60
 TESTING=
 MODEL_JSON=/usr/share/taos/models/lfm3-1.7b.json
 LICENCE_DIR=/var/lib/taos/licences
-# Production defaults for MODEL_CACHE and MODELS_DIR (used when not in test mode)
-MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
-MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
+# Production defaults for MODEL_CACHE and MODELS_DIR (used when not in test mode).
+MODEL_CACHE=/var/cache/taos-llm/dl
+MODELS_DIR=/var/lib/taos/models
 # Test hooks, honoured ONLY when not root: a root caller (sudo) can never be steered by them.
+# TAOS_MODEL_CACHE, TAOS_MODELS_DIR and TAOS_LLM_TEST_MODEL_SHA256 are read only here.
 if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   ENV_FILE="${TAOS_LLM_ENV:-$ENV_FILE}"
   WAIT="${TAOS_LLM_START_WAIT:-$WAIT}"
@@ -57,6 +58,7 @@ if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   LICENCE_DIR="${TAOS_LICENCE_DIR:-$LICENCE_DIR}"
   MODEL_CACHE="${TAOS_MODEL_CACHE:-$MODEL_CACHE}"
   MODELS_DIR="${TAOS_MODELS_DIR:-$MODELS_DIR}"
+  _test_model_sha256="${TAOS_LLM_TEST_MODEL_SHA256:-}"
   TESTING=1
 fi
 if [ "$(id -u)" = 0 ]; then
@@ -147,8 +149,10 @@ download_and_verify_model() {
     LFM3-1.7B-Q8_0.gguf) _want_sha256="8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6" ;;
     *) echo "taos-llm: unknown model $_model_name" >&2; return 1 ;;
   esac
-  # Test hook: allow overriding the expected hash
-  [ -n "${TAOS_LLM_TEST_MODEL_SHA256:-}" ] && _want_sha256="$TAOS_LLM_TEST_MODEL_SHA256"
+  # Test hook: override the expected hash. TAOS_LLM_TEST_MODEL_SHA256 is read
+  # only in the non-root TESTING hook above (_test_model_sha256), so a root
+  # caller can never steer the verification hash.
+  [ -n "${_test_model_sha256:-}" ] && _want_sha256="$_test_model_sha256"
   _url="https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/$_model_name"
 
   # If model already exists with correct hash, keep it
