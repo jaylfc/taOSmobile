@@ -446,15 +446,32 @@ def sudoers_text() -> list[str]:
     return m.group(1).splitlines()
 
 
-def test_sudoers_allows_exactly_start_and_stop_with_a_fixed_path():
+def test_sudoers_allows_exactly_start_stop_and_accept_with_a_fixed_path():
     rules = [ln for ln in sudoers_text() if not ln.startswith("#") and ln.strip()]
     assert rules == [
         "Defaults!/usr/local/sbin/taos-llm secure_path=/usr/sbin:/usr/bin:/sbin:/bin",
-        "@CTL_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/taos-llm start, /usr/local/sbin/taos-llm stop",
+        "@CTL_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/taos-llm start, /usr/local/sbin/taos-llm stop, "
+        "/usr/local/sbin/taos-llm accept --by *",
     ]
-    allow = rules[1].split("NOPASSWD:")[1]
-    assert "*" not in allow and "ALL" not in allow
-    assert "status" not in allow and "ask" not in allow
+    allowed = [c.strip() for c in rules[1].split("NOPASSWD:")[1].split(",")]
+    assert allowed == ["/usr/local/sbin/taos-llm start", "/usr/local/sbin/taos-llm stop",
+                       "/usr/local/sbin/taos-llm accept --by *"]
+    # the only wildcard is the accept name; taos-llm narrows it (next test)
+    assert sum(c.count("*") for c in allowed) == 1 and "ALL" not in rules[1].split("NOPASSWD:")[1]
+    assert not any(w in rules[1] for w in (" status", " ask", "sudoedit"))
+
+
+def test_accept_takes_only_a_plain_account_name(rig):
+    """sudo's `accept --by *` matches any words; the helper is the narrow gate."""
+    path = rig.lic_dir / "lfm3-1.7b.json"
+    for bad in ("Jay L", "-rf", "--by", "a/b", "a;b", "a" * 65, "", "a\tb", "jay$", "\u00e9"):
+        p, _ = rig("taos-llm", "accept", "--by", bad)
+        assert p.returncode == 2, (bad, p.returncode, p.stderr)
+        assert not path.exists(), bad
+    for good in ("jay", "Jay", "taos_ctl", "user.name", "a-b", "a" * 64, "1"):
+        p, _ = rig("taos-llm", "accept", "--by", good)
+        assert p.returncode == 0, (good, p.stderr)
+        assert json.loads(path.read_text())["accepted_by"] == good
 
 
 def test_installer_writes_sudoers_only_after_visudo_validates_it():
@@ -1104,8 +1121,10 @@ def test_status_without_a_record_has_a_null_record(rig):
 
 
 def test_status_is_valid_json_for_a_name_with_a_quote_and_a_backslash(rig):
+    # accept itself now takes only plain names; a record written another way
+    # (an older helper, a hand edit) must still come out as valid JSON.
     name = 'Jo "J" O\\Brien \\ end'
-    assert rig("taos-llm", "accept", "--by", name)[0].returncode == 0
+    rig.accept_record(accepted_by=name)
     p, _ = rig("taos-llm", "status")
     st = json.loads(p.stdout)           # raises if the line is not valid JSON
     assert st["licence_record"]["accepted_by"] == name
