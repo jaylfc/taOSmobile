@@ -33,7 +33,7 @@
 # USAGE
 #   PHONE=jay@172.16.42.1 scripts/phone-checkpoint.sh [label]
 #   env: PHONE      ssh target (default jay@172.16.42.1, the USB link)
-#        DEST_ROOT  where checkpoints go (default ~/phone-checkpoints)
+#        DEST_ROOT  where checkpoints go (default ~/work/taosmobile-dev/phone-checkpoints)
 #        PARTS      space-separated partlabels (default "boot_<active> userdata");
 #                   an entry "file:/abs/path" dumps a regular file without sudo
 #                   and exists so the pipeline can be tested without the PIN.
@@ -46,7 +46,7 @@
 set -euo pipefail
 
 PHONE="${PHONE:-jay@172.16.42.1}"
-DEST_ROOT="${DEST_ROOT:-$HOME/phone-checkpoints}"
+DEST_ROOT="${DEST_ROOT:-$HOME/work/taosmobile-dev/phone-checkpoints}"
 LABEL="${1:-checkpoint}"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$PHONE")
 
