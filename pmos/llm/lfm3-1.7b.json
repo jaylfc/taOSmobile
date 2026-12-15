@@ -2,9 +2,13 @@
   "id": "lfm3-1.7b",
   "name": "LFM3 1.7B",
   "licence": "LFM Open License v1.0",
+  "licence_version": "1.0",
   "licence_note": "Commercial use allowed only below USD 10 million annual revenue",
   "source": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
   "offline": true,
   "thinking_default": "off",
-  "performance_note": "On this phone it runs on 3 cores (4-6) to stay cool: decode about 11 tokens per second, and a 7.7K-token first prompt takes 134 s on 3 threads (192 s on 2). Peak 79 C, no heat pauses. Agents with long system prompts should use host models (the default)."
+  "performance_note": "On this phone it runs on 3 cores (4-6) to stay cool: decode about 11 tokens per second, and a 7.7K-token first prompt takes 134 s on 3 threads (192 s on 2). Peak 79 C, no heat pauses. Agents with long system prompts should use host models (the default).",
+  "file": "LFM3-1.7B-QAD-Q4_0.gguf",
+  "url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf",
+  "sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"
 }
