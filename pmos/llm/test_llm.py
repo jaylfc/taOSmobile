@@ -464,7 +464,7 @@ def test_sudoers_allows_exactly_start_stop_and_accept_with_a_fixed_path():
 def test_accept_takes_only_a_plain_account_name(rig):
     """sudo's `accept --by *` matches any words; the helper is the narrow gate."""
     path = rig.lic_dir / "lfm3-1.7b.json"
-    for bad in ("Jay L", "-rf", "--by", "a/b", "a;b", "a" * 65, "", "a\tb", "jay$", "\u00e9"):
+    for bad in ("Jay L", "-rf", "--by", "a/b", "a;b", "a" * 65, "", "a\tb", "jay$", "\u00e9", ".", "..", "_x", ".hidden"):
         p, _ = rig("taos-llm", "accept", "--by", bad)
         assert p.returncode == 2, (bad, p.returncode, p.stderr)
         assert not path.exists(), bad

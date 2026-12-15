@@ -178,7 +178,7 @@ install -m 0644 "$CACHE/taos-llm.env.rendered" /etc/taos-llm.env
 # in /etc/sudoers.d breaks sudo for everyone.
 T="$CACHE/50-taos-llm.rendered"
 cat > "$T.in" <<'SUDO'
-# taOS controller -> the on-device model. Exactly these three commands.
+# taOS controller -> the on-device model: start, stop and accept (accept takes one name).
 # The tool runs as root: sudo gives it a fixed PATH whatever the caller had.
 # `accept --by *`: sudo's wildcard is wide, so taos-llm itself refuses anything
 # but exactly `accept --by NAME` with NAME a plain account name (exit 2).
