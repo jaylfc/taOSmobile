@@ -11,8 +11,11 @@
 # It installs:
 #   - Alpine's llama-server + libggml-cpu packages (llama.cpp 1.0.0 on edge,
 #     which has LFM3 support; CPU only, no GPU backend),
-#   - LFM3-1.7B, downloaded and VERIFIED against a pinned sha256, into the
-#     controller's models dir,
+#   - NOT the model file. LFM3-1.7B is under a restrictive licence (LFM Open
+#     License v1.0), so it is never bundled or fetched here: `sudo taos-llm
+#     accept --by NAME` records the acceptance, and the first `taos-llm start`
+#     after that downloads it from the url in lfm3-1.7b.json and verifies its
+#     sha256. A model file already on the device is kept as it is.
 #   - llama-cpp.service (taOS core's name; router mode, port 7835, ctx 16384,
 #     3 threads on cpu4-6), never enabled,
 #   - /usr/local/sbin/taos-llm (start|stop need root, status|ask do not),
@@ -28,50 +31,30 @@
 # or binary changed, the script says so and leaves the restart to you.
 #
 # Options (environment):
-#   TAOS_LLAMA_MODEL=q4_0|q8_0   which LFM3-1.7B quant (default q4_0, the QAD build)
 #   TAOS_LLM_IDLE_MIN=N          idle minutes before the auto-stop (default 10)
 #   TAOS_LLM_SMOKE=1             after installing, start the model, run one
 #                                tool-call turn, and stop it again (default: off)
+#                                (needs the licence accepted already: start refuses otherwise)
 #   TAOS_LLAMACPP_PORT, TAOS_LLAMACPP_MODELS_DIR   core's names, same defaults
 #
 # Fails loudly: set -eu, and no `|| true` on anything that matters.
 set -eu
 
-# ---- pins ----------------------------------------------------------------
-HF=https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main
-case "${TAOS_LLAMA_MODEL:-q4_0}" in
-  q4_0) MODEL_FILE=LFM3-1.7B-QAD-Q4_0.gguf
-        MODEL_SHA256=43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452 ;;
-  q8_0) MODEL_FILE=LFM3-1.7B-Q8_0.gguf
-        MODEL_SHA256=8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6 ;;
-  *) echo "install-llama-cpp: FAIL: TAOS_LLAMA_MODEL must be q4_0 or q8_0" >&2; exit 1 ;;
-esac
-MODEL_NAME=${MODEL_FILE%.gguf}
-
+# ---- model name ------------------------------------------------------------
+# The bare model name (no .gguf) comes from the shipped model json, so the
+# installer, the env file and taos-llm all use the same one.
 CACHE=/var/cache/taos-llm
+LLAMA_SERVER=/usr/bin/llama-server
 SVC=llama-cpp
 IDLE_MIN="${TAOS_LLM_IDLE_MIN:-10}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Test hook, honoured only when the REAL uid (not the PATH's `id`) is not root.
+if [ "${TAOS_INSTALL_TEST:-0}" = 1 ] && [ "$(PATH=/usr/bin:/bin id -u)" != 0 ]; then
+  CACHE=${TAOS_INSTALL_CACHE:?}; LLAMA_SERVER=${TAOS_INSTALL_LLAMA_SERVER:?}
+fi
 
 die() { echo "install-llama-cpp: FAIL: $*" >&2; exit 1; }
 say() { echo "install-llama-cpp: $*"; }
-
-# verify_sha256 FILE WANT_HEX64 -> 0 if FILE hashes to WANT, else 1 (loudly).
-verify_sha256() {
-  _f=$1; _want=$2
-  case $_want in
-    *[!0-9a-f]*|"") echo "verify_sha256: bad pinned hash '$_want'" >&2; return 1 ;;
-  esac
-  [ "${#_want}" -eq 64 ] || { echo "verify_sha256: pinned hash is not 64 hex chars" >&2; return 1; }
-  [ -f "$_f" ] || { echo "verify_sha256: $_f is missing" >&2; return 1; }
-  _got=$(sha256sum "$_f") || return 1
-  _got=${_got%% *}
-  if [ "$_got" != "$_want" ]; then
-    echo "verify_sha256: MISMATCH $_f: want $_want got $_got" >&2
-    return 1
-  fi
-  return 0
-}
 
 # check_port VALUE: a TCP port, digits only, 1..65535, no leading zero. The value
 # lands in /etc/taos-llm.env and the unit file, so anything else is refused.
@@ -106,11 +89,14 @@ check_models_dir() {
   esac
 }
 
-# Sourced by the tests to reach verify_sha256, check_port and check_models_dir alone.
+# Sourced by the tests to reach check_port and check_models_dir alone.
 if [ "${INSTALL_LLAMA_SOURCE_ONLY:-0}" = 1 ]; then return 0; fi
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 case $IDLE_MIN in ''|*[!0-9]*|0) die "TAOS_LLM_IDLE_MIN must be a positive number of minutes" ;; esac
+MODEL_FILE=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["file"])' "$HERE/lfm3-1.7b.json") ||
+  die "cannot read the model file name from $HERE/lfm3-1.7b.json"
+MODEL_NAME=${MODEL_FILE%.gguf}
 START=$(date +%s)
 CHANGED=0
 
@@ -151,11 +137,11 @@ if ! apk info -e llama-server >/dev/null 2>&1 || ! apk info -e libggml-cpu >/dev
     die "apk could not install llama-server (it is in Alpine edge community; is that repository enabled?)"
   CHANGED=1
 fi
-[ -x /usr/bin/llama-server ] || die "/usr/bin/llama-server is missing after apk add"
-say "$(/usr/bin/llama-server --version 2>&1 | head -n 2 | tr '\n' ' ')"
+[ -x "$LLAMA_SERVER" ] || die "$LLAMA_SERVER is missing after apk add"
+say "$($LLAMA_SERVER --version 2>&1 | head -n 2 | tr '\n' ' ')"
 
 # The models dir sits inside the controller's 0700 data dir and is the controller's.
-mkdir -p "$CACHE/dl"
+mkdir -p "$CACHE"
 # Owner and mode go on the models dir ONLY: with several operands install -d
 # applies -o/-g/-m to every one, so an override like /srv/models would chown /srv.
 # A parent that already exists keeps its owner and mode; one this run creates
@@ -167,21 +153,10 @@ if [ ! -d "$MODELS_PARENT" ]; then
 fi
 install -d -o "$CTL_USER" -g "$(id -gn "$CTL_USER")" -m 0755 "$MODELS_DIR"
 
-# ---- 2. the model: verify, fetch only if needed, verify again -----------------
-MODEL="$MODELS_DIR/$MODEL_FILE"
-if verify_sha256 "$MODEL" "$MODEL_SHA256" 2>/dev/null; then
-  say "$MODEL_FILE present with the pinned hash, skipping the download"
-else
-  say "downloading $HF/$MODEL_FILE"
-  curl -fsSL --retry 3 --retry-delay 5 -o "$CACHE/dl/$MODEL_FILE" "$HF/$MODEL_FILE"
-  verify_sha256 "$CACHE/dl/$MODEL_FILE" "$MODEL_SHA256" || die "model hash mismatch"
-  install -m 0644 -o "$CTL_USER" -g "$(id -gn "$CTL_USER")" "$CACHE/dl/$MODEL_FILE" "$MODEL.new"
-  mv -f "$MODEL.new" "$MODEL"
-  rm -f "$CACHE/dl/$MODEL_FILE"
-  CHANGED=1
-fi
-verify_sha256 "$MODEL" "$MODEL_SHA256" || die "$MODEL failed verification"
-say "model hash verified: $MODEL_NAME"
+# ---- 2. the model: NOT fetched here -----------------------------------------
+# The licence must be accepted first; taos-llm start downloads and verifies the
+# file then. Any model file already in the models dir is left alone.
+say "model $MODEL_NAME is fetched on first start, after the licence is accepted"
 
 # ---- 3. helper, guards, settings file, licence ---------------------------------
 # /usr/local/sbin does not exist on a fresh postmarketOS install.
@@ -192,9 +167,9 @@ for f in taos-llm-thermal taos-llm-idle; do
 done
 rm -f /usr/local/bin/taos-llm   # an earlier install put the helper here
 install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share/taos/models/lfm3-1.7b.json
-# Read by taos-llm (port, model) and, as EnvironmentFile, by taos-llm-idle.
-printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_IDLE_MIN=%s\n' \
-  "$PORT" "$MODEL_NAME" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"
+# Read by taos-llm (port, model, models dir) and, as EnvironmentFile, by taos-llm-idle.
+printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_MODELS_DIR=%s\nTAOS_LLM_IDLE_MIN=%s\n' \
+  "$PORT" "$MODEL_NAME" "$MODELS_DIR" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"
 install -m 0644 "$CACHE/taos-llm.env.rendered" /etc/taos-llm.env
 
 # ---- 3b. sudoers: the controller may start and stop the model, nothing else ----

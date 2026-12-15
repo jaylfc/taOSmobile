@@ -6,9 +6,16 @@
 #                     thermal guard and the idle auto-stop), wait for /health,
 #                     print status.
 #   taos-llm stop     ROOT. Stop it, print status.
-#   taos-llm status   Any user. Print {"running":bool,"healthy":bool,"model":"...","port":N}.
-#                     running is `systemctl is-active` (needs no root); healthy
-#                     is /health over loopback.
+#   taos-llm accept --by NAME
+#                     ROOT. Record that NAME accepted the model's licence (id,
+#                     licence, licence_version, accepted_by, accepted_at) in
+#                     /var/lib/taos/licences/<model id>.json, atomically.
+#   taos-llm status   Any user. Print one JSON object: running, healthy, model,
+#                     port, licence_accepted (true only for a record matching the
+#                     model json's id, licence and licence_version) and
+#                     licence_record (the record or null). running is
+#                     `systemctl is-active` (needs no root); healthy is /health
+#                     over loopback.
 #   taos-llm ask [--thinking on|off] [--max-tokens N] [--prompt TEXT]
 #                     Any user. One chat completion against the local server,
 #                     prompt from --prompt or stdin. Prints one JSON line:
@@ -20,6 +27,11 @@
 #                     Bad usage exits 2. Thinking is OFF by default for ask:
 #                     LFM3 is a reasoning model and spends a small token budget
 #                     entirely on its <think> block, returning an empty answer.
+#
+# The model file is NOT shipped or installed: its licence is restrictive, so
+# `start` refuses (exit 5) until a matching acceptance record exists, and on the
+# first start after acceptance it downloads the file named by the model json
+# (resumable), checks its sha256 and refuses on a mismatch.
 #
 # The service is never enabled: phone agents use the taOS host's models by
 # default, and this model is for offline use and quick replies. It stops itself
@@ -34,19 +46,29 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 ENV_FILE=/etc/taos-llm.env
 WAIT=60
 TESTING=
+# Fixed root defaults. Nothing from the caller's environment reaches these
+# except through the not-root test hooks below.
+CACHE=/var/cache/taos-llm
+LIC_DIR=/var/lib/taos/licences
+MODEL_JSON=/usr/share/taos/models/lfm3-1.7b.json
+TEST_MODELS_DIR=
+TEST_SHA=
 # Test hooks, honoured ONLY when not root: a root caller (sudo) can never be steered by them.
 if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   ENV_FILE="${TAOS_LLM_ENV:-$ENV_FILE}"
   WAIT="${TAOS_LLM_START_WAIT:-$WAIT}"
+  CACHE="${TAOS_LLM_CACHE:-$CACHE}"; LIC_DIR="${TAOS_LLM_LICENCE_DIR:-$LIC_DIR}"; MODEL_JSON="${TAOS_LLM_MODEL_JSON:-$MODEL_JSON}"
+  TEST_MODELS_DIR="${TAOS_LLM_MODELS_DIR:-}"; TEST_SHA="${TAOS_LLM_TEST_SHA256:-}"
   [ -z "${TAOS_LLM_TEST_PATH:-}" ] || PATH="$TAOS_LLM_TEST_PATH:$PATH"
   TESTING=1
 fi
 if [ "$(id -u)" = 0 ]; then
-  unset TAOS_LLAMACPP_PORT TAOS_LLM_MODEL
+  unset TAOS_LLAMACPP_PORT TAOS_LLM_MODEL TAOS_LLM_CACHE TAOS_LLM_LICENCE_DIR TAOS_LLM_MODEL_JSON TAOS_LLM_MODELS_DIR TAOS_LLM_TEST_SHA256
 fi
 SVC=llama-cpp.service
 PORT="${TAOS_LLAMACPP_PORT:-7835}"
-MODEL="${TAOS_LLM_MODEL:-LFM3-1.7B-QAD-Q4_0}"
+MODEL="${TAOS_LLM_MODEL:-LFM3-1.7B-QAD-Q4_0}"   # the bare model name, no .gguf
+ENV_MODELS_DIR=
 # The env file is DATA, never sourced: this runs as root. Only the three
 # expected KEY=value lines are read, each only if its value has the expected
 # shape; anything else (other keys, quotes, command text) is ignored.
@@ -56,13 +78,123 @@ if [ -r "$ENV_FILE" ]; then
     case $_line in
       TAOS_LLAMACPP_PORT=*) case $_v in ''|*[!0-9]*) ;; *) PORT=$_v ;; esac ;;
       TAOS_LLM_MODEL=*) case $_v in ''|*[!A-Za-z0-9._-]*) ;; *) MODEL=$_v ;; esac ;;
+      TAOS_LLM_MODELS_DIR=*) case $_v in /*) case $_v in *[!A-Za-z0-9._/-]*|*/../*|*/..) ;; *) ENV_MODELS_DIR=$_v ;; esac ;; esac ;;
       TAOS_LLM_IDLE_MIN=*) ;;   # read by taos-llm-idle, not here
     esac
   done < "$ENV_FILE"
 fi
 case $PORT in ''|*[!0-9]*|0*) PORT=7835 ;; esac
 [ "${#PORT}" -le 5 ] && [ "$PORT" -le 65535 ] || PORT=7835
-USAGE="usage: taos-llm start|stop|status|ask"
+MODELS_DIR=${TEST_MODELS_DIR:-$ENV_MODELS_DIR}
+USAGE="usage: taos-llm start|stop|status|ask|accept --by NAME"
+
+# One python helper for everything that touches JSON, so no JSON is built or
+# parsed with shell text tools. -I: a root caller is never steered by PYTHON* vars.
+PYLIC='
+import json, os, re, sys, tempfile, time
+def load(path):
+    try:
+        with open(path) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+def model():
+    m = load(os.environ["L_JSON"])
+    if not m or not isinstance(m.get("id"), str) or not ID_RE.match(m["id"]):
+        return None
+    return m
+def rec_path(m):
+    return os.path.join(os.environ["L_DIR"], m["id"] + ".json")
+def record(m):
+    return load(rec_path(m)) if m else None
+def matches(m, r):
+    if not m or not r:
+        return False
+    for k in ("id", "licence", "licence_version"):
+        if not isinstance(m.get(k), str) or not m[k] or r.get(k) != m[k]:
+            return False
+    return True
+op = sys.argv[1]
+m = model()
+if op == "field":
+    v = (m or {}).get(sys.argv[2])
+    if not isinstance(v, str) or not v:
+        sys.exit(1)
+    print(v)
+elif op == "match":
+    sys.exit(0 if matches(m, record(m)) else 1)
+elif op == "status":
+    r = record(m)
+    print(json.dumps({"running": os.environ["L_RUNNING"] == "true",
+                      "healthy": os.environ["L_HEALTHY"] == "true",
+                      "model": os.environ["L_MODEL"], "port": int(os.environ["L_PORT"]),
+                      "licence_accepted": matches(m, r), "licence_record": r}))
+elif op == "accept":
+    by = os.environ["L_BY"]
+    if not m or not m.get("licence") or not m.get("licence_version"):
+        sys.stderr.write("taos-llm: the model json has no licence and licence_version\n"); sys.exit(1)
+    if not by or len(by) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in by):
+        sys.stderr.write("taos-llm: --by must be 1-128 printable characters\n"); sys.exit(2)
+    rec = {"id": m["id"], "licence": m["licence"], "licence_version": m["licence_version"],
+           "accepted_by": by, "accepted_at": int(time.time())}
+    d = os.environ["L_DIR"]
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".accept.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f); f.write("\n"); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, rec_path(m))
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+'
+lic() { L_JSON=$MODEL_JSON L_DIR=$LIC_DIR python3 -I -c "$PYLIC" "$@"; }
+licence_ok() { lic match; }
+licence_name() { lic field licence 2>/dev/null || echo "unknown"; }
+
+# fetch_model: make the model file present and verified. A file already in the
+# models dir with the right hash is kept; otherwise download the json url
+# (resumable) into the cache, verify, and only then put it in place.
+fetch_model() {
+  _url=$(lic field url) || { echo "taos-llm: the model json has no url" >&2; return 1; }
+  _file=$(lic field file) || { echo "taos-llm: the model json has no file" >&2; return 1; }
+  _want=${TEST_SHA:-$(lic field sha256)} || { echo "taos-llm: the model json has no sha256" >&2; return 1; }
+  case $_url in https://*) ;; *) echo "taos-llm: the model url is not https" >&2; return 1 ;; esac
+  case $_file in ''|-*|.*|*[!A-Za-z0-9._-]*) echo "taos-llm: bad model file name" >&2; return 1 ;; esac
+  case $_want in *[!0-9a-f]*|"") echo "taos-llm: bad pinned hash" >&2; return 1 ;; esac
+  [ "${#_want}" -eq 64 ] || { echo "taos-llm: pinned hash is not 64 hex chars" >&2; return 1; }
+  [ -n "$MODELS_DIR" ] && [ -d "$MODELS_DIR" ] || { echo "taos-llm: models dir is not configured or missing (re-run the installer)" >&2; return 1; }
+  _dest="$MODELS_DIR/$_file"
+  if [ -f "$_dest" ]; then
+    _got=$(sha256sum "$_dest") || return 1; _got=${_got%% *}
+    if [ "$_got" = "$_want" ]; then return 0; fi
+  fi
+  mkdir -p "$CACHE/dl" || return 1
+  _part="$CACHE/dl/$_file.part"
+  _got=
+  if [ -f "$_part" ]; then _got=$(sha256sum "$_part") || return 1; _got=${_got%% *}; fi
+  if [ "$_got" != "$_want" ]; then
+    echo "taos-llm: downloading $_file" >&2
+    curl -fL --retry 3 --retry-delay 5 -C - -o "$_part" "$_url" ||
+      { echo "taos-llm: model download failed (run start again to resume)" >&2; return 1; }
+    _got=$(sha256sum "$_part") || return 1; _got=${_got%% *}
+  fi
+  if [ "$_got" != "$_want" ]; then
+    rm -f "$_part"
+    echo "taos-llm: model hash mismatch: want $_want got $_got; partial file removed, nothing installed" >&2
+    return 1
+  fi
+  cp "$_part" "$_dest.new" || return 1
+  chmod 0644 "$_dest.new"
+  if [ "$(id -u)" = 0 ]; then chown "$(stat -c %u:%g "$MODELS_DIR")" "$_dest.new" || return 1; fi
+  mv -f "$_dest.new" "$_dest" || return 1
+  rm -f "$_part"
+  return 0
+}
 
 need_root() {
   [ -n "$TESTING" ] || [ "$(id -u)" = 0 ] || { echo "taos-llm: $1 needs root" >&2; exit 1; }
@@ -73,7 +205,7 @@ healthy() { curl -fsS --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>
 status() {
   if systemctl is-active --quiet "$SVC"; then running=true; else running=false; fi
   if [ "$running" = true ] && healthy; then h=true; else h=false; fi
-  printf '{"running":%s,"healthy":%s,"model":"%s","port":%s}\n' "$running" "$h" "$MODEL" "$PORT"
+  L_RUNNING=$running L_HEALTHY=$h L_MODEL=$MODEL L_PORT=$PORT lic status
 }
 
 ask() {
@@ -140,10 +272,15 @@ out({"ok": True, "answer": content, "reasoning_used": bool(reasoning.strip()), "
 '
 }
 
+# Sourced by the tests to read the resolved configuration alone.
+if [ "${TAOS_LLM_SOURCE_ONLY:-0}" = 1 ]; then return 0; fi
+
 case "${1:-}" in
   start)
     [ "$#" -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
     need_root start
+    licence_ok || { echo "taos-llm: licence not accepted: $(licence_name) (run taos-llm accept or accept it in Settings)" >&2; exit 5; }
+    fetch_model || exit 1
     systemctl start "$SVC" || { echo "taos-llm: $SVC failed to start" >&2; exit 1; }
     i=0
     until healthy; do
@@ -168,6 +305,11 @@ case "${1:-}" in
     status ;;
   status)
     [ "$#" -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
+    status ;;
+  accept)
+    [ "$#" -eq 3 ] && [ "$2" = --by ] || { echo "$USAGE" >&2; exit 2; }
+    need_root accept
+    L_BY=$3 lic accept || exit $?
     status ;;
   ask) ask "$@" ;;
   *) echo "$USAGE" >&2; exit 2 ;;
