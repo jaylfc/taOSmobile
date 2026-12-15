@@ -172,16 +172,18 @@ printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_MODELS_DIR=%s\nTAOS_L
   "$PORT" "$MODEL_NAME" "$MODELS_DIR" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"
 install -m 0644 "$CACHE/taos-llm.env.rendered" /etc/taos-llm.env
 
-# ---- 3b. sudoers: the controller may start and stop the model, nothing else ----
+# ---- 3b. sudoers: the controller may start and stop the model and record a licence acceptance, nothing else ----
 # CTL_USER came from tinyagentos.service above (the installer already refused
 # without one). Validated with visudo before it is put in place: a broken file
 # in /etc/sudoers.d breaks sudo for everyone.
 T="$CACHE/50-taos-llm.rendered"
 cat > "$T.in" <<'SUDO'
-# taOS controller -> the on-device model. Exactly these two commands, these arguments.
+# taOS controller -> the on-device model: start, stop and accept (accept takes one name).
 # The tool runs as root: sudo gives it a fixed PATH whatever the caller had.
+# `accept --by *`: sudo's wildcard is wide, so taos-llm itself refuses anything
+# but exactly `accept --by NAME` with NAME a plain account name (exit 2).
 Defaults!/usr/local/sbin/taos-llm secure_path=/usr/sbin:/usr/bin:/sbin:/bin
-@CTL_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/taos-llm start, /usr/local/sbin/taos-llm stop
+@CTL_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/taos-llm start, /usr/local/sbin/taos-llm stop, /usr/local/sbin/taos-llm accept --by *
 SUDO
 sed "s|@CTL_USER@|$CTL_USER|" "$T.in" > "$T"
 rm -f "$T.in"

@@ -135,8 +135,10 @@ elif op == "accept":
     by = os.environ["L_BY"]
     if not m or not m.get("licence") or not m.get("licence_version"):
         sys.stderr.write("taos-llm: the model json has no licence and licence_version\n"); sys.exit(1)
-    if not by or len(by) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in by):
-        sys.stderr.write("taos-llm: --by must be 1-128 printable characters\n"); sys.exit(2)
+    # A plain account name only: sudo lets the controller run `accept --by *`, so
+    # this check, not the sudoers rule, is what keeps the argument narrow.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", by):
+        sys.stderr.write("taos-llm: --by must be a plain name: letters, digits, '_', '.', '-', 1-64, starting with a letter or digit\n"); sys.exit(2)
     rec = {"id": m["id"], "licence": m["licence"], "licence_version": m["licence_version"],
            "accepted_by": by, "accepted_at": int(time.time())}
     d = os.environ["L_DIR"]
