@@ -46,8 +46,8 @@ TESTING=
 MODEL_JSON=/usr/share/taos/models/lfm3-1.7b.json
 LICENCE_DIR=/var/lib/taos/licences
 # Production defaults for MODEL_CACHE and MODELS_DIR (used when not in test mode)
-MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
-MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
+MODEL_CACHE=/var/cache/taos-llm/dl
+MODELS_DIR=/var/lib/taos/models
 # Test hooks, honoured ONLY when not root: a root caller (sudo) can never be steered by them.
 if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   ENV_FILE="${TAOS_LLM_ENV:-$ENV_FILE}"
@@ -55,8 +55,8 @@ if [ "$(id -u)" != 0 ] && [ -n "${TAOS_LLM_TEST:-}" ]; then
   [ -z "${TAOS_LLM_TEST_PATH:-}" ] || PATH="$TAOS_LLM_TEST_PATH:$PATH"
   MODEL_JSON="${TAOS_LLM_TEST_MODEL_JSON:-$MODEL_JSON}"
   LICENCE_DIR="${TAOS_LICENCE_DIR:-$LICENCE_DIR}"
-  MODEL_CACHE="${TAOS_MODEL_CACHE:-$MODEL_CACHE}"
-  MODELS_DIR="${TAOS_MODELS_DIR:-$MODELS_DIR}"
+  MODEL_CACHE="${TAOS_MODEL_CACHE:-/var/cache/taos-llm/dl}"
+  MODELS_DIR="${TAOS_MODELS_DIR:-/var/lib/taos/models}"
   TESTING=1
 fi
 if [ "$(id -u)" = 0 ]; then
@@ -148,7 +148,7 @@ download_and_verify_model() {
     *) echo "taos-llm: unknown model $_model_name" >&2; return 1 ;;
   esac
   # Test hook: allow overriding the expected hash
-  [ -n "${TAOS_LLM_TEST_MODEL_SHA256:-}" ] && _want_sha256="$TAOS_LLM_TEST_MODEL_SHA256"
+  [ -n "${TAOS_LLM_TEST_MODEL_SHA256:-}" ] && [ "$TESTING" = 1 ] && _want_sha256="$TAOS_LLM_TEST_MODEL_SHA256"
   _url="https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/$_model_name"
 
   # If model already exists with correct hash, keep it
@@ -206,9 +206,17 @@ status() {
   if systemctl is-active --quiet "$SVC"; then running=true; else running=false; fi
   if [ "$running" = true ] && healthy; then h=true; else h=false; fi
   _record_json=$(get_licence_record)
-  if [ "$_record_json" = "null" ]; then _accepted=false; _record_out=null; else _accepted=true; _record_out=$_record_json; fi
-  printf '{"running":%s,"healthy":%s,"model":"%s","port":%s,"licence_accepted":%s,"licence_record":%s}\n' \
-    "$running" "$h" "$MODEL" "$PORT" "$_accepted" "$_record_out"
+  if [ "$_record_json" = "null" ]; then _accepted=false; _accepted_by="null"; _record_out=null; else _accepted=true; _record_out=$_record_json; fi
+  _accepted_by=$(python3 -c "
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+    print(json.dumps(data.get('accepted_by', 'null')))
+except Exception:
+    print('null')
+" "$_record_json")
+  printf '{"running":%s,"healthy":%s,"model":"%s","port":%s,"licence_accepted":%s,"licence_record":%s,"accepted_by":%s}\n' \
+    "$running" "$h" "$MODEL" "$PORT" "$_accepted" "$_record_out" "$_accepted_by"
 }
 
 ask() {

@@ -324,7 +324,7 @@ def test_status_works_without_root_and_without_the_test_hook(rig):
     # is in, status answers as a plain user, with valid JSON and no refusal.
     p, calls = rig("taos-llm", "status", env={"TAOS_LLM_TEST": ""}, active_on=True)
     assert p.returncode == 0, p.stderr
-    assert set(json.loads(p.stdout)) == {"running", "healthy", "model", "port", "licence_accepted", "licence_record"}
+    assert set(json.loads(p.stdout)) == {"running", "healthy", "model", "port", "licence_accepted", "licence_record", "accepted_by"}
     assert "root" not in p.stderr and calls == []
 
 
@@ -1108,20 +1108,6 @@ def test_start_allowed_with_matching_record(licence_rig):
     assert calls[0] == "systemctl start llama-cpp.service"
 
 
-def test_installer_no_model_download(licence_rig):
-    """Installer must not download the model (curl not called for model URL)."""
-    # Source the installer functions and run the model download section
-    # The installer should only install helper, units, json - not fetch model
-    installer_src = INSTALLER.read_text()
-    # Check that the model download section is removed or conditional
-    # In the test, we verify by checking curl was not called for the model URL
-    # when running the installer in test mode
-
-    # This test will be implemented after the installer is modified
-    # For now it's a placeholder that will fail
-    assert False, "Installer still downloads model - test not yet implemented"
-
-
 def test_first_start_after_acceptance_downloads_and_verifies(licence_rig):
     """First start after acceptance downloads model, verifies sha256, refuses on mismatch."""
     # Write valid acceptance record
@@ -1210,17 +1196,69 @@ def test_already_downloaded_model_is_kept(licence_rig):
     }
     (licence_rig.licence_dir / f"{MODEL_ID}.json").write_text(json.dumps(record))
 
-    # Pre-place a valid model file
+    # Pre-place a model file with test content
     model_file = licence_rig.models_dir / MODEL_FILE_Q4
-    model_file.write_text("valid model data")
-    # Make it hash correctly by computing actual sha256
-    import hashlib
-    correct_hash = hashlib.sha256(b"valid model data").hexdigest()
-    # We need to patch the expected hash or use a known good hash
-    # For this test, we'll just verify no download happens if file exists and matches
+    test_content = b"valid model data for keeping"
+    model_file.write_bytes(test_content)
 
-    # Actually the test needs the model to have the pinned hash
-    # Let's use the real pinned hash by creating a file with that content
-    # Since we can't easily do that, we'll check that if file exists with correct hash, no download
-    # This test will be more complete after implementation
-    pass  # Placeholder - will be implemented after the feature
+    # Override the expected hash so the pre-placed file is recognized as valid
+    import hashlib
+    actual_hash = hashlib.sha256(test_content).hexdigest()
+
+    # Run start - model should be recognized as already present, no download
+    p, calls = licence_rig("taos-llm", "start", active_on=True,
+                           env={"TAOS_LLM_TEST_MODEL_SHA256": actual_hash})
+    assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+    # Assert the file bytes are unchanged (no download occurred)
+    assert model_file.read_bytes() == test_content
+
+    # Assert the curl stub log has no model URL (no download occurred)
+    model_url_calls = [c for c in calls if "LFM3-1.7B-QAD-Q4_0.gguf" in c and "huggingface" in c]
+    assert not model_url_calls, f"Model was downloaded unexpectedly: {model_url_calls}"
+
+
+def test_status_json_escapes_accepted_by(licence_rig):
+    """test_status_json_escapes_accepted_by: accept --by 'a'b' then status parses with json.loads, accepted_by == 'a'b'"""
+    p, calls = licence_rig("taos-llm", "accept", "--by", 'a"b', active_on=True)
+    assert p.returncode == 0, p.stderr
+
+    p, calls = licence_rig("taos-llm", "status", active_on=False)
+    assert p.returncode == 0, p.stderr
+    j = json.loads(p.stdout)
+    assert j["accepted_by"] == 'a"b', f"expected a\\\"b got {j['accepted_by']!r}"
+
+
+def test_invalid_record_reports_not_accepted(licence_rig):
+    """test_invalid_record_reports_not_accepted: garbage in the record file gives licence_accepted false"""
+    import json as _json
+    record_file = licence_rig.licence_dir / f"{MODEL_ID}.json"
+    # Write garbage to the record file
+    record_file.write_text("this is not valid json {{{")
+    p, calls = licence_rig("taos-llm", "status", active_on=False)
+    assert p.returncode == 0, p.stderr
+    j = json.loads(p.stdout)
+    assert j["licence_accepted"] is False
+    assert j["licence_record"] is None
+
+
+def test_installer_no_model_download(licence_rig):
+    """Installer must not download the model (curl not called for model URL)."""
+    # Source the installer functions in source-only mode
+    p = subprocess.run(
+        ["sh", "-c", '. "$0"; INSTALL_LLAMA_SOURCE_ONLY=1', str(INSTALLER)],
+        env=dict(os.environ, INSTALL_LLAMA_SOURCE_ONLY="1"),
+        capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    
+    # The installer does not call curl for model download;
+    # model download is handled by taos-llm start, not the installer.
+    # Verify by checking the installer source has no model URL curl references.
+    installer_src = INSTALLER.read_text()
+    # Check that there are no curl calls that reference the model URL/huggingface
+    model_download_refs = [ln for ln in installer_src.splitlines()
+                           if "curl" in ln.lower() and ("huggingface" in ln.lower() or "LFM3" in ln.lower())]
+    assert not model_download_refs, \
+        f"Installer has model download curl calls: {model_download_refs}"
+
+
