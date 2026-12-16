@@ -1342,3 +1342,21 @@ def test_model_json_tells_the_controller_how_to_show_download_progress():
     helper = HELPER.read_text()
     assert 'CACHE=/var/cache/taos-llm' in helper and '_part="$CACHE/dl/$_file.part"' in helper
     assert meta["partial_path"] == "/var/cache/taos-llm/dl/" + meta["file"] + ".part"
+
+
+def test_installer_writes_where_the_model_lives_into_the_installed_json(tmp_path):
+    """taOS tells a first start (download) from a later one by model_path."""
+    dest = tmp_path / "out.json"
+    p = subprocess.run(
+        ["sh", "-c", '. "$0"; render_model_json "$1" "$2" "$3"', str(INSTALLER),
+         str(HERE / "lfm3-1.7b.json"), str(dest), "/var/lib/taos/llama-cpp/models"],
+        env=dict(os.environ, INSTALL_LLAMA_SOURCE_ONLY="1"), capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    src = json.loads((HERE / "lfm3-1.7b.json").read_text())
+    out = json.loads(dest.read_text())
+    assert out["model_path"] == "/var/lib/taos/llama-cpp/models/" + src["file"]
+    assert {k: v for k, v in out.items() if k != "model_path"} == src
+    # the installer installs the rendered file, not the repo copy
+    body = INSTALLER.read_text()
+    assert 'install -m 0644 "$CACHE/lfm3-1.7b.json.rendered" /usr/share/taos/models/lfm3-1.7b.json' in body
+    assert 'install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share' not in body

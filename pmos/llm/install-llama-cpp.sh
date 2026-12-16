@@ -89,7 +89,22 @@ check_models_dir() {
   esac
 }
 
-# Sourced by the tests to reach check_port and check_models_dir alone.
+# render_model_json SRC DEST MODELS_DIR: the model json as installed, plus
+# model_path (where taos-llm puts the model on THIS machine). taOS reads it to
+# tell a first start, which downloads, from a later one.
+render_model_json() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import json, os, sys
+src, dest, models = sys.argv[1:4]
+d = json.load(open(src))
+d["model_path"] = os.path.join(models, d["file"])
+with open(dest, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+PY
+}
+
+# Sourced by the tests to reach check_port, check_models_dir and render_model_json alone.
 if [ "${INSTALL_LLAMA_SOURCE_ONLY:-0}" = 1 ]; then return 0; fi
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
@@ -166,7 +181,9 @@ for f in taos-llm-thermal taos-llm-idle; do
   install -m 0755 "$HERE/bin/$f" "/usr/local/bin/$f"
 done
 rm -f /usr/local/bin/taos-llm   # an earlier install put the helper here
-install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share/taos/models/lfm3-1.7b.json
+render_model_json "$HERE/lfm3-1.7b.json" "$CACHE/lfm3-1.7b.json.rendered" "$MODELS_DIR" ||
+  die "cannot render the model json"
+install -m 0644 "$CACHE/lfm3-1.7b.json.rendered" /usr/share/taos/models/lfm3-1.7b.json
 # Read by taos-llm (port, model, models dir) and, as EnvironmentFile, by taos-llm-idle.
 printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_MODELS_DIR=%s\nTAOS_LLM_IDLE_MIN=%s\n' \
   "$PORT" "$MODEL_NAME" "$MODELS_DIR" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"
