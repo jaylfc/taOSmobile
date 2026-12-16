@@ -151,6 +151,8 @@ def test_licence_json_matches_the_model_card():
         "file": "LFM3-1.7B-QAD-Q4_0.gguf",
         "url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf",
         "sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+        "size_bytes": 1049615680,
+        "partial_path": "/var/cache/taos-llm/dl/LFM3-1.7B-QAD-Q4_0.gguf.part",
         "licence_note": "Commercial use allowed only below USD 10 million annual revenue",
         "thinking_default": "off",
         "source": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
@@ -1331,3 +1333,12 @@ def test_the_bare_model_name_is_the_same_everywhere():
     assert bare == "LFM3-1.7B-QAD-Q4_0"
     assert 'MODEL="${TAOS_LLM_MODEL:-%s}"' % bare in HELPER.read_text()
     assert "MODEL_NAME=${MODEL_FILE%.gguf}" in INSTALLER.read_text()
+
+
+def test_model_json_tells_the_controller_how_to_show_download_progress():
+    """taOS reads size_bytes and partial_path to show a percentage while the first start downloads."""
+    meta = json.loads((HERE / "lfm3-1.7b.json").read_text())
+    assert type(meta["size_bytes"]) is int and meta["size_bytes"] == 1049615680  # measured 2026-11-19 with the pinned sha256
+    helper = HELPER.read_text()
+    assert 'CACHE=/var/cache/taos-llm' in helper and '_part="$CACHE/dl/$_file.part"' in helper
+    assert meta["partial_path"] == "/var/cache/taos-llm/dl/" + meta["file"] + ".part"
