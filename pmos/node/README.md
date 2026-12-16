@@ -17,11 +17,21 @@ from pip.
 Measured 12-16 on the handset, unpaired: the worker refuses locally ("worker not paired: no signing
 key") without contacting the hub, and the sign-in socket answers `{"error": "unpaired"}`.
 
-At the sitting, Jay approves the pairing:
+At the sitting, Jay approves the pairing. The command reads the staged values, so the paired name
+cannot drift from the one in the worker unit:
 
 ```sh
-/opt/taos/node/venv/bin/python -m tinyagentos.worker.pair <controller-url> --name <name> --state-dir /opt/taos/node/state
+set -a; . /etc/taos/node-signin.env; set +a
+PYTHONUNBUFFERED=1 "$TAOS_WORKER_PYTHON" -m tinyagentos.worker.pair "$TAOS_CONTROLLER_URL" \
+    --name "$TAOS_WORKER_NAME" --state-dir "$TAOS_WORKER_STATE_DIR"
 systemctl enable --now tinyagentos-worker taos-node-signin
 ```
+
+`PYTHONUNBUFFERED=1` matters when the command runs over ssh without a terminal: otherwise the pairing
+code is held in Python's output buffer and never shown while the command waits for approval.
+
+The script refuses a worker name or controller url that would split the unit's `ExecStart` line or the
+env file (spaces, `#`, `$`, quotes, a leading `-`), before it writes anything. It checks the new source
+tree imports before replacing the live one. `test_stage_node.py` covers the refusals.
 
 Undo: `stage-node.sh --uninstall` removes `/opt/taos/node`, both units and `/etc/taos/node-signin.env`.
