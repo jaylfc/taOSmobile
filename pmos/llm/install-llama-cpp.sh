@@ -89,7 +89,26 @@ check_models_dir() {
   esac
 }
 
-# Sourced by the tests to reach check_port and check_models_dir alone.
+# render_model_json SRC DEST MODELS_DIR: the model json as installed, plus
+# model_path (where taos-llm puts the model on THIS machine). taOS reads it to
+# tell a first start, which downloads, from a later one.
+render_model_json() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import json, os, sys
+src, dest, models = sys.argv[1:4]
+with open(src) as f:
+    d = json.load(f)
+name = d.get("file", "")
+if not os.path.isabs(models) or not name or "/" in name or name in (".", ".."):
+    sys.exit("render_model_json: models dir must be absolute and file a plain name")
+d["model_path"] = os.path.join(models, name)
+with open(dest, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+PY
+}
+
+# Sourced by the tests to reach check_port, check_models_dir and render_model_json alone.
 if [ "${INSTALL_LLAMA_SOURCE_ONLY:-0}" = 1 ]; then return 0; fi
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
@@ -141,7 +160,9 @@ fi
 say "$($LLAMA_SERVER --version 2>&1 | head -n 2 | tr '\n' ' ')"
 
 # The models dir sits inside the controller's 0700 data dir and is the controller's.
+# Root only: every *.rendered file below is written here as root, then installed.
 mkdir -p "$CACHE"
+if [ "$(id -u)" = 0 ]; then chown root:root "$CACHE" && chmod 0755 "$CACHE" || die "cannot secure $CACHE"; fi
 # Owner and mode go on the models dir ONLY: with several operands install -d
 # applies -o/-g/-m to every one, so an override like /srv/models would chown /srv.
 # A parent that already exists keeps its owner and mode; one this run creates
@@ -166,7 +187,10 @@ for f in taos-llm-thermal taos-llm-idle; do
   install -m 0755 "$HERE/bin/$f" "/usr/local/bin/$f"
 done
 rm -f /usr/local/bin/taos-llm   # an earlier install put the helper here
-install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share/taos/models/lfm3-1.7b.json
+J=$(mktemp "$CACHE/lfm3-1.7b.json.XXXXXX") || die "cannot make a temp file in $CACHE"
+render_model_json "$HERE/lfm3-1.7b.json" "$J" "$MODELS_DIR" || { rm -f "$J"; die "cannot render the model json"; }
+install -m 0644 "$J" /usr/share/taos/models/lfm3-1.7b.json
+rm -f "$J"
 # Read by taos-llm (port, model, models dir) and, as EnvironmentFile, by taos-llm-idle.
 printf 'TAOS_LLAMACPP_PORT=%s\nTAOS_LLM_MODEL=%s\nTAOS_LLM_MODELS_DIR=%s\nTAOS_LLM_IDLE_MIN=%s\n' \
   "$PORT" "$MODEL_NAME" "$MODELS_DIR" "$IDLE_MIN" > "$CACHE/taos-llm.env.rendered"

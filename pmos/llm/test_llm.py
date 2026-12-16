@@ -151,6 +151,8 @@ def test_licence_json_matches_the_model_card():
         "file": "LFM3-1.7B-QAD-Q4_0.gguf",
         "url": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf",
         "sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+        "size_bytes": 1049615680,
+        "partial_path": "/var/cache/taos-llm/dl/LFM3-1.7B-QAD-Q4_0.gguf.part",
         "licence_note": "Commercial use allowed only below USD 10 million annual revenue",
         "thinking_default": "off",
         "source": "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
@@ -1331,3 +1333,42 @@ def test_the_bare_model_name_is_the_same_everywhere():
     assert bare == "LFM3-1.7B-QAD-Q4_0"
     assert 'MODEL="${TAOS_LLM_MODEL:-%s}"' % bare in HELPER.read_text()
     assert "MODEL_NAME=${MODEL_FILE%.gguf}" in INSTALLER.read_text()
+
+
+def test_model_json_tells_the_controller_how_to_show_download_progress():
+    """taOS reads size_bytes and partial_path to show a percentage while the first start downloads."""
+    meta = json.loads((HERE / "lfm3-1.7b.json").read_text())
+    assert type(meta["size_bytes"]) is int and meta["size_bytes"] == 1049615680  # measured 2026-11-19 with the pinned sha256
+    helper = HELPER.read_text()
+    assert 'CACHE=/var/cache/taos-llm' in helper and '_part="$CACHE/dl/$_file.part"' in helper
+    assert meta["partial_path"] == "/var/cache/taos-llm/dl/" + meta["file"] + ".part"
+
+
+def test_installer_writes_where_the_model_lives_into_the_installed_json(tmp_path):
+    """taOS tells a first start (download) from a later one by model_path."""
+    dest = tmp_path / "out.json"
+    p = subprocess.run(
+        ["sh", "-c", '. "$0"; render_model_json "$1" "$2" "$3"', str(INSTALLER),
+         str(HERE / "lfm3-1.7b.json"), str(dest), "/var/lib/taos/llama-cpp/models"],
+        env=dict(os.environ, INSTALL_LLAMA_SOURCE_ONLY="1"), capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    src = json.loads((HERE / "lfm3-1.7b.json").read_text())
+    out = json.loads(dest.read_text())
+    assert out["model_path"] == "/var/lib/taos/llama-cpp/models/" + src["file"]
+    assert {k: v for k, v in out.items() if k != "model_path"} == src
+    # the installer installs the rendered file, not the repo copy
+    body = INSTALLER.read_text()
+    assert 'render_model_json "$HERE/lfm3-1.7b.json" "$J" "$MODELS_DIR"' in body
+    assert 'install -m 0644 "$J" /usr/share/taos/models/lfm3-1.7b.json' in body
+    assert 'J=$(mktemp "$CACHE/lfm3-1.7b.json.XXXXXX")' in body
+    assert 'install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share' not in body
+
+
+@pytest.mark.parametrize("models", ["relative/dir", ""])
+def test_render_model_json_refuses_a_relative_or_empty_models_dir(tmp_path, models):
+    dest = tmp_path / "out.json"
+    p = subprocess.run(
+        ["sh", "-c", '. "$0"; render_model_json "$1" "$2" "$3"', str(INSTALLER),
+         str(HERE / "lfm3-1.7b.json"), str(dest), models],
+        env=dict(os.environ, INSTALL_LLAMA_SOURCE_ONLY="1"), capture_output=True, text=True, timeout=30)
+    assert p.returncode != 0 and not dest.exists()
