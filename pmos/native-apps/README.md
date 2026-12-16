@@ -1,0 +1,34 @@
+# Native taOS apps on the phone
+
+The native Qt apps from taOS (`native/` on the `native` branch): Messages, Decisions, Projects, Agents,
+Notifications, Dashboard, Settings, Store and taOStask. They run on the handset against the ACTIVE controller
+(Jay 12-16: all apps follow it through one lookup; on the phone that is the Pi, set in `/etc/taos/shell.env`).
+
+## Why a self-contained runtime
+
+The apps need Qt 6.12. The handset runs Qt 6.11.1, Mesa 26.2 and kernel 7.2.2, and is hundreds of packages
+behind edge, kernel included. A binary built against 6.12 fails on the phone's own libraries
+(`Error relocating ...: symbol not found`). Upgrading the phone is its own sitting. So the bundle carries
+everything: musl's loader, Qt 6.12 with its plugins and QML modules, Mesa 26.3, and their whole library
+closure. Each wrapper starts its app through the bundled loader with `--library-path`, clears the Qt
+variables Plasma Mobile exports, and pins Qt and Mesa to the bundle. `qt.conf` sits in `lib/` because,
+started through the loader, Qt's application directory is the loader's.
+
+Measured on the handset 12-16 (live Wayland, kiosk sway session): `taos-projects` created an OpenGL ES 3.2
+context on freedreno (Adreno 7c+ Gen 3, Mesa 26.3.2 from the bundle), `/proc/<pid>/maps` held no library
+outside `/opt/taos/phone` (only fonts and zoneinfo), and the sign-in form rendered on the glass.
+
+## Build, install, roll back
+
+1. A build root on the handset: an Alpine edge aarch64 chroot at `/home/jay/n1/root` (the live system's
+   packages are never touched), with the taOS `native` sources in `root/src`, built the way
+   `.github/workflows/native.yml` builds them (`native/qt`, `native/apps`, `native/apps/activity`,
+   `native/apps/settings`). It needs `native` with taOS PR #4854 (musl include fix).
+2. `build-bundle.sh /src /stage` inside the build root: packs `/stage/opt/taos/phone` plus the wrappers,
+   `.desktop` files and icons under `/stage/usr/local`, and fails if any ELF in it resolves outside it.
+3. `install-bundle.sh <build root>/stage` as root on the handset.
+4. Rollback, one command: `install-bundle.sh --uninstall`. It removes `/opt/taos/phone` and exactly the
+   `/usr/local` files listed in its `MANIFEST`, nothing else.
+
+The build root's `/proc`, `/sys` and `/dev` are rbind-mounted. Before deleting it, run
+`mount --make-rslave` on each, then `umount -R`, and confirm with `findmnt` that nothing is left.
