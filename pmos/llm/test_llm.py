@@ -1358,5 +1358,17 @@ def test_installer_writes_where_the_model_lives_into_the_installed_json(tmp_path
     assert {k: v for k, v in out.items() if k != "model_path"} == src
     # the installer installs the rendered file, not the repo copy
     body = INSTALLER.read_text()
-    assert 'install -m 0644 "$CACHE/lfm3-1.7b.json.rendered" /usr/share/taos/models/lfm3-1.7b.json' in body
+    assert 'render_model_json "$HERE/lfm3-1.7b.json" "$J" "$MODELS_DIR"' in body
+    assert 'install -m 0644 "$J" /usr/share/taos/models/lfm3-1.7b.json' in body
+    assert 'J=$(mktemp "$CACHE/lfm3-1.7b.json.XXXXXX")' in body
     assert 'install -m 0644 "$HERE/lfm3-1.7b.json" /usr/share' not in body
+
+
+@pytest.mark.parametrize("models", ["relative/dir", ""])
+def test_render_model_json_refuses_a_relative_or_empty_models_dir(tmp_path, models):
+    dest = tmp_path / "out.json"
+    p = subprocess.run(
+        ["sh", "-c", '. "$0"; render_model_json "$1" "$2" "$3"', str(INSTALLER),
+         str(HERE / "lfm3-1.7b.json"), str(dest), models],
+        env=dict(os.environ, INSTALL_LLAMA_SOURCE_ONLY="1"), capture_output=True, text=True, timeout=30)
+    assert p.returncode != 0 and not dest.exists()
