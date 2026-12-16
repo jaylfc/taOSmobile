@@ -90,9 +90,10 @@ for a in $apps; do
 # taOS phone app wrapper (taOSmobile pmos/native-apps/build-bundle.sh). Self-contained runtime: $P.
 ENV_FILE=\${TAOS_SHELL_ENV_FILE:-/etc/taos/shell.env}
 if [ -r "\$ENV_FILE" ]; then set -a; . "\$ENV_FILE"; set +a; fi
-# Plasma Mobile exports its own Qt theme, style and paths; any of them would make the bundled
+# Plasma Mobile exports its own Qt theme, style (startplasmamobile: QT_QPA_PLATFORMTHEME=KDE,
+# QT_QUICK_CONTROLS_STYLE=org.kde.breeze) and paths; any of them would make the bundled
 # Qt 6.12 load the system's Qt 6.11 plugins and fail.
-unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE QT_PLUGIN_PATH QML_IMPORT_PATH QML2_IMPORT_PATH \\
+unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE QT_QUICK_CONTROLS_STYLE QT_PLUGIN_PATH QML_IMPORT_PATH QML2_IMPORT_PATH \\
       QT_QPA_PLATFORM_PLUGIN_PATH LD_LIBRARY_PATH LD_PRELOAD QT_WAYLAND_SHELL_INTEGRATION
 export QT_PLUGIN_PATH=$P/plugins QML_IMPORT_PATH=$P/qml QML2_IMPORT_PATH=$P/qml \\
        LIBGL_DRIVERS_PATH=$P/lib/dri GBM_BACKENDS_PATH=$P/lib/gbm

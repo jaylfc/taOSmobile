@@ -27,7 +27,7 @@ stage=${1:?usage: install-bundle.sh <staging root> | --uninstall}
 # refuse to overwrite anything under /usr/local that this bundle does not own (collected first:
 # an exit inside the while-pipeline would only leave its subshell)
 conflicts=$(grep -v "^\./opt/taos/phone/" "$stage$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
-    if [ -e "$f" ] && ! { [ -r "$P/MANIFEST" ] && grep -qx ".$f" "$P/MANIFEST"; }; then echo "$f"; fi
+    if [ -e "$f" ] && ! { [ -r "$P/MANIFEST" ] && grep -qFx ".$f" "$P/MANIFEST"; }; then echo "$f"; fi
 done)
 if [ -n "$conflicts" ]; then
     echo "refusing: these exist and are not ours:" >&2; echo "$conflicts" >&2; exit 1
