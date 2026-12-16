@@ -69,6 +69,8 @@ unscanned_paths = [
   # pmos/native-apps/README.md names the taOS native tree it builds (native/qt,
   # native/apps, .github/workflows/native.yml), which lives in the other repo.
   "pmos/native-apps/README.md",
+  # pmos/node/README.md names the taOS worker modules and units it stages (other repo).
+  "pmos/node/README.md",
   # pmos/kwin/README.md documents installing the taos-screen-guard user unit;
   # it is a procedure doc for a single area, not scanned for path drift.
   "pmos/kwin/README.md",
