@@ -11,11 +11,11 @@ missing WCD9385 costs us the **microphone** (and USB-C wired audio), not headpho
 in this repo that paired "mic + headphones" as the wcd938x deliverable were wrong about the
 headphone half.
 
-The two speakers are **top** (`codec@34`) and **bottom** (`codec@35`) — a stereo pair, not
+The two speakers are **top** (`codec@34`) and **bottom** (`codec@35`) -- a stereo pair, not
 "earpiece + main". Stale `/* EAR */` and `/* SPK */` comments in the DTS say otherwise; upstream has
 since relabelled them.
 
-## Prior art — this is largely solved, upstream, already
+## Prior art -- this is largely solved, upstream, already
 
 `sc7280-mainline/linux` **PR #29, "Draft: 7.0.y spacewar audio"** (open, by `f-izzo`, a co-maintainer
 of the pmOS kernel package). In his own words:
@@ -25,7 +25,7 @@ of the pmOS kernel package). In his own words:
 > WCD codec enumerates but gives no sound (mic/headphones).**
 
 So the speaker problem has a known, working solution; the mic problem is open even for the person who
-spent three months on it. No released build has working audio — public reports agree audio is broken,
+spent three months on it. No released build has working audio -- public reports agree audio is broken,
 and the pmOS wiki page is behind Anubis and could not be read (HTTP 200 returning only the challenge
 page, not the article).
 
@@ -41,7 +41,7 @@ making the fix a kernel bring-up. **That was wrong.** The link is present and co
 | `/sound/i2s-dai-link` | resolves to |
 |---|---|
 | `cpu/sound-dai = <0x194 16>` | q6afe dai **16 = `PRIMARY_MI2S_RX`** |
-| `codec/sound-dai = <0x196 0>, <0x197 0>` | `codec@34` and `codec@35` — both tfa9873 amps |
+| `codec/sound-dai = <0x196 0>, <0x197 0>` | `codec@34` and `codec@35` -- both tfa9873 amps |
 | `platform/sound-dai = <0x195>` | q6asm / q6routing |
 
 `PRIMARY_MI2S_RX` is independently confirmed as the right port by the stock vendor mixer file.
@@ -58,7 +58,7 @@ MultiMedia1: ASoC: no backend DAIs enabled for MultiMedia1
 ```
 
 The DAPM graph breaks before any backend enumerates, which is what leaves card `NP1` with 18
-HDMI/DisplayPort-only controls and 0 matching `MI2S` — the state that was misread as a missing link.
+HDMI/DisplayPort-only controls and 0 matching `MI2S` -- the state that was misread as a missing link.
 
 **`sound-name-prefix` is necessary but not sufficient.** PR #29 also sets `sound-channel`, which is
 what gives real L/R stereo rather than both amps playing the same content.
@@ -89,7 +89,7 @@ tree. (Izzo predicted they would stop being necessary once Val Packett's driver 
 **Still unproven:** that the DTS change alone is enough on 7.2.2. Izzo's result was on 7.0.y *with*
 the reverts. The mechanism is confirmed at source level; the outcome is not, until it is booted.
 
-## Test loop — it DOES need a boot-partition write (claim retracted)
+## Test loop -- it DOES need a boot-partition write (claim retracted)
 
 **An earlier version of this document said "no flashing required". That was wrong, and it was tested
 and disproved on 2026-09-15.** Recording the disproof because the reasoning was superficially sound.
@@ -105,7 +105,7 @@ Measured proof: the patched dtb was installed to `/boot` and the device rebooted
 stayed at 18, and dmesg still showed both `widget overwritten` lines. The edit was inert.
 
 **The device is running slot `_b`** (`androidboot.slot_suffix=_b` in `/proc/cmdline`), so the flash
-target is `boot_b`, **not** `boot_a`. Backing up `boot_a` — the obvious-looking name — backs up the
+target is `boot_b`, **not** `boot_a`. Backing up `boot_a` -- the obvious-looking name -- backs up the
 *inactive* slot and would give false confidence in a recovery path.
 
 So the real loop is: edit `/boot/<dtb>`, run `boot-deploy` to regenerate `boot.img`, write it to the
@@ -113,9 +113,9 @@ So the real loop is: edit `/boot/<dtb>`, run `boot-deploy` to regenerate `boot.i
 Recovery is fastboot with a backup of the active slot; the bootloader is unlocked. Still nowhere near
 `xbl`/`abl`.
 
-Note `/tmp` on the device is tmpfs in RAM — do not stage 100 MB partition dumps there.
+Note `/tmp` on the device is tmpfs in RAM -- do not stage 100 MB partition dumps there.
 
-## Microphone — genuinely open
+## Microphone -- genuinely open
 
 `wcd938x` is absent from the DT. PR #29 adds it (+205 lines: `wcd9385` node, SoundWire `swr0`/`swr1`,
 `lpass_rx_macro`/`lpass_tx_macro`, and `wcd-playback` / `wcd-capture` dai-links on
@@ -127,11 +127,11 @@ sm8250 TX dai, without which "the record stream never starts". Even with all tha
 
 Reference artefacts are kept **outside this public repo** (proprietary Nothing/Qualcomm content) at
 `~/.taos-team/spacewar-audio-refs/` with `SHA256SUMS`: stock `mixer_paths_yupikqrd.xml` and friends,
-`dtbo_a.img`, and the decompiled board overlay. They came from the device's own stock partitions —
+`dtbo_a.img`, and the decompiled board overlay. They came from the device's own stock partitions --
 `vendor` was mounted **read-only** from `/dev/mapper/vendor_a` and unmounted afterwards, and nothing
 was written to the device. Stock fingerprint: `Nothing/Spacewar/Spacewar:11/RKQ1.230824.001`.
 
-**`tfa98xx.cnt` (3745 B) is not usable.** It was previously recorded as a valuable recovery — the
+**`tfa98xx.cnt` (3745 B) is not usable.** It was previously recorded as a valuable recovery -- the
 TFA tuning container missing from `/lib/firmware`. The mainline `tfa9872.c` driver contains **zero**
 firmware-loading code (no `request_firmware`, no `firmware-name`), so it cannot consume this blob.
 It is a downstream artefact only, kept for reference. By contrast FP5's AW88261 *does* take a
@@ -141,10 +141,10 @@ Other board facts worth not re-deriving: the amp reset is **tlmm GPIO 0x65 (101)
 on `codec@34` only, while pmOS sets `reset-gpio` on both. The `spkr_1_sd_n`/`spkr_2_sd_n` pinctrl
 entries (gpio15/gpio42) visible in Qualcomm's **SoC** dtb are generic reference-design nodes and are
 **not** this board's amp pins. Stock drives the speaker purely through the vendor driver's own
-`TFA_CHIP_SELECTOR` / `TFA Profile` controls, which mainline does not expose — so the stock mixer
+`TFA_CHIP_SELECTOR` / `TFA Profile` controls, which mainline does not expose -- so the stock mixer
 file is a reference for the backend port, not a recipe to replay.
 
-## Route (a): the change as a kernel-package patch — the durable form
+## Route (a): the change as a kernel-package patch -- the durable form
 
 The quick route (edit `/boot/<dtb>`, `boot-deploy`, flash) does not survive a kernel upgrade. The
 durable form is a patch carried by the pmOS kernel package, which is what this section records.
@@ -166,7 +166,7 @@ correcting the stale `/* EAR */` / `/* SPK */` comments to top/bottom speaker. U
 labels the nodes `_l` and `_r`, so the labels needed no change.
 
 Both patch anchors were asserted to match **exactly once** before substitution rather than
-replaced blind — a silent zero-match or double-match is the failure mode that produces a patch
+replaced blind -- a silent zero-match or double-match is the failure mode that produces a patch
 that applies cleanly and changes nothing.
 
 ## Verifying the dtb without the device
@@ -181,7 +181,7 @@ fdtput -t u out.dtb /soc@0/geniqup@9c0000/i2c@988000/codec@34 sound-channel 0
 ```
 
 (and the same for `codec@35` with `"Amplifier R"` / `1`). **Read the properties back out of the
-binary with `fdtget`**, then decompile both dtbs and diff them — the diff must be exactly the four
+binary with `fdtget`**, then decompile both dtbs and diff them -- the diff must be exactly the four
 added lines and nothing else. Writing a property and not reading it back is how a typo'd node path
 becomes a silent no-op: `fdtput` will happily create a node that the kernel never looks at.
 
@@ -189,7 +189,7 @@ becomes a silent no-op: `fdtput` will happily create a node that the kernel neve
 `0921a547…` while the copy staged on the phone is `6c42fbe7…`; the difference is padding/growth
 from a different patching method, not a difference in content. The meaningful comparison is the
 decompiled diff, not the hash. A hash is only good for confirming a file did not change in
-transit — which is what `SHA256SUMS` in `~/.taos-team/spacewar-audio-refs/` is for.
+transit -- which is what `SHA256SUMS` in `~/.taos-team/spacewar-audio-refs/` is for.
 
 ## Still not proven
 
@@ -198,10 +198,10 @@ boot.img carrying the new dtb is flashed to the **active** slot and the device b
 that decide it, in order: `sound-name-prefix` present under
 `/sys/firmware/devicetree/base/.../codec@34`, the `widget overwritten` lines **gone** from dmesg,
 control count above 18 with `MI2S` among them, and only then `speaker-test`. The first three are
-what distinguish "the change landed and did not work" from "the change never landed" — the exact
+what distinguish "the change landed and did not work" from "the change never landed" -- the exact
 ambiguity that wasted the first attempt.
 
-## Result of the first real test — 2026-09-15, patched kernel booted and measured
+## Result of the first real test -- 2026-09-15, patched kernel booted and measured
 
 The 4-property DTS patch was built as `linux-postmarketos-qcom-sc7280-7.2.2-r1`, flashed, and
 booted. **The widget collision is fixed. Audio still does not work.** Both halves matter.
@@ -212,7 +212,7 @@ booted. **The widget collision is fixed. Audio still does not work.** Both halve
   with `sound-channel` 0 and 1.
 - The two `ASoC: sink widget PWUP/Speaker overwritten` lines are **gone** from dmesg. Confirmed
   against a control (`grep -c "Linux version"` = 1) so that the zero is a real absence and not an
-  unreadable `dmesg` — `sudo dmesg` without `-S` returns nothing and reads as a clean result.
+  unreadable `dmesg` -- `sudo dmesg` without `-S` returns nothing and reads as a clean result.
 
 **Not fixed:**
 
@@ -227,7 +227,7 @@ So `sound-name-prefix` was **necessary but not sufficient**, exactly as predicte
 the DAPM collision did not cause the `PRIMARY_MI2S_RX` backend to register with q6routing: the
 per-backend mixers that q6routing creates exist for HDMI and DisplayPort but not for MI2S. The next
 question is therefore why the `i2s-dai-link` backend does not register, not anything about the amps
-— both amps probe, both are prefixed, neither is routed to.
+-- both amps probe, both are prefixed, neither is routed to.
 
 ## The boot hang, and what actually caused it
 
@@ -242,14 +242,14 @@ would have hidden it: the device would have booted and the patch would have been
 **`pmbootstrap flasher flash_kernel` flashes what is installed in the rootfs chroot, and it
 upgrades that chroot from the local package repo first.** The chroot held r0 before the flash and
 r1 after, and its dtb went from 147967 to 148079 bytes. So the "recovery" flash actually shipped the
-*patched* kernel. That was lucky rather than intended — verify the chroot's version before treating
+*patched* kernel. That was lucky rather than intended -- verify the chroot's version before treating
 this command as a rollback, because it is not one while a newer local package exists.
 
 **Two ways in, and the second one saved this session.** Tailscale took minutes to reconnect after
 boot, but pmOS brings up USB networking: the phone is `172.16.42.1` from the build host. When the
 tailnet is down, that path still works.
 
-## Correction — the backend was registered all along; the instrument was broken (2026-09-15, later)
+## Correction -- the backend was registered all along; the instrument was broken (2026-09-15, later)
 
 **Speakers work.** Measured on the device with the r1 kernel already flashed: stereo playback through
 `speaker-test -D plughw:0,0` and, after the UCM fix below, through PulseAudio
@@ -264,20 +264,20 @@ tailnet is down, that path still works.
 (the `PRIMARY_MI2S_RX` spelling is only the DT-binding constant), `q6afe-dai.c` has the `PRI_MI2S_RX`
 AIF widget, debugfs shows both on the card, and `sm8250.c` never sets `disable_route_checks`, so a
 failed route would have failed the whole card bind. The `-22` from `speaker-test` was the ordinary
-DPCM state with no mixer switch on — precisely what a UCM profile exists to set.
+DPCM state with no mixer switch on -- precisely what a UCM profile exists to set.
 
 **Why the listing broke:** the shipped UCM profile includes `/lib/ctl-remap.conf`, which wraps
 `ctl.default` in alsa-lib's `remap` plugin. With it, the `default:0`/`sysdefault:0` control listing
 stops at 20 lines; with that one include removed, the same command lists all 1050. PulseAudio opens
 the mixer through the same `default:${CardId}` path. ~20 upstream profiles include the same file, so
-this is either spacewar-specific or an alsa-lib edge case — not yet root-caused, only measured.
+this is either spacewar-specific or an alsa-lib edge case -- not yet root-caused, only measured.
 
 **Why PulseAudio had no sink:** pmOS ships `alsa-ucm-conf-qcom-sc7280`, which already carries
 `ucm2/Nothing/spacewar/{NP1,HiFi}.conf` (upstream `sc7280-mainline/alsa-ucm-conf`, byte-identical).
 It was written for the PR #29 kernel: its `BootSequence` sets `HPHL Volume`/`ADC1 Volume` and it
 includes `codecs/wcd938x/init.conf`, none of which exist without wcd938x, so `snd_use_case_mgr_open`
 fails and `module-alsa-card` logs *"Failed to find a working profile"*. Note the daemon that owns the
-card here is **PulseAudio** (`/etc/xdg/autostart/pulseaudio.desktop`), not WirePlumber — WirePlumber
+card here is **PulseAudio** (`/etc/xdg/autostart/pulseaudio.desktop`), not WirePlumber -- WirePlumber
 runs, but only hosts the loopback filters.
 
 **The fix** is `pmos/ucm2/Nothing/spacewar/`: the same profile with every wcd938x-dependent part
@@ -285,12 +285,12 @@ wrapped in `If … { Condition { Type ControlExists Control "name='HPHL Volume'"
 shipped kernel and regains headphones/mics automatically when the codec lands; and the `ctl-remap`
 include dropped. Verified: `alsaucm -c NP1 set _verb HiFi list _devices` → only `Speaker`; PA
 `Active Profile: HiFi`; listing 1050; playback audible. Installed on the phone by copying over the
-package's files (originals in `~/ucm-backup/` there) — **an `apk upgrade` of
+package's files (originals in `~/ucm-backup/` there) -- **an `apk upgrade` of
 `alsa-ucm-conf-qcom-sc7280` will overwrite it** until the change is upstream and repackaged.
 
 **Retained lesson:** a control count was read as a property of the kernel when it was a property of
-the tool. The tell was there the whole time — the `snd_hctl_elem_info` error line printed *above* the
-count — and the fix was one flag (`-D hw:0`). Read the error line before the number.
+the tool. The tell was there the whole time -- the `snd_hctl_elem_info` error line printed *above* the
+count -- and the fix was one flag (`-D hw:0`). Read the error line before the number.
 
 ## Why there were two outputs, and the one-device landscape swap (2026-09-15, evening)
 
@@ -341,7 +341,7 @@ mixer device`. With the `ctl-remap` include dropped (upstream PR #9, commit 2) n
 volume is software-only. Harmless today (the amps have no volume controls to bind anyway) but the PR
 should probably switch the mixer to `hw:${CardId}` or say so.
 
-## The channel swap moves into the device tree (2026-09-15, night) — built, not yet flashed
+## The channel swap moves into the device tree (2026-09-15, night) -- built, not yet flashed
 
 The landscape L/R swap belongs in the DT, not in a Pulse remap or a UCM route PCM. The patch we
 already own for the amp names and channels now assigns them for the fixed landscape mount: the top

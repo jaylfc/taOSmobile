@@ -46,7 +46,7 @@ with the daemon killed (`kill -9`), not just stopped.
 only carries frames when they change: an idle kiosk costs close to nothing.
 
 **Input.** Touch, not mouse. The page is a touch UI: swipes, long-press, and the edge gestures all
-expect touch events. The daemon drives the `taos-touch` uinput touchscreen (taOSmobile PR #5, not yet merged), mapped to the
+expect touch events. The daemon drives the `taos-touch` uinput touchscreen (taOSmobile PR #5, closed without merging), mapped to the
 headless output with `map_to_output`. `taos-kiosk-screen` exempts that one device from the panel-off
 touch guard while mirroring. Hardware keys (power, volume) and text go through a second virtual
 device, so the existing key handlers see them as real presses.

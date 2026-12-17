@@ -3,11 +3,11 @@
 The kernel is `linux-postmarketos-qcom-sc7280` in pmaports, built from the
 **fork** `github.com/sc7280-mainline/linux` at tag `v7.2.2-sc7280`.
 
-## 0002-s5kjn1-add-19p2mhz-mclk.patch — FIXES BOTH CAMERAS
+## 0002-s5kjn1-add-19p2mhz-mclk.patch -- FIXES BOTH CAMERAS
 
 Upstream patch 1/2 of "Add Ultra Wide Camera Support for Nothing Phone (1)" by
 Danila Tikhonov, Tested-by Vasiliy Doylov, posted 2026-08-01. Still UNDER REVIEW
-upstream and **not in the fork** — verified against both `v7.2.2-sc7280` and the
+upstream and **not in the fork** -- verified against both `v7.2.2-sc7280` and the
 fork's default branch `sc7280-7.2.y`, where the driver still reads:
 
 ```c
@@ -22,8 +22,8 @@ if (freq != S5KJN1_MCLK_FREQ_24MHZ)
 
 Measured on the handset (see `CAMERA-taosmobile-dev.md`):
 
-- The DT declares BOTH sensors — `sony,imx471` (front, `camera@1a`) and
-  `samsung,s5kjn1` (rear, `camera@2d`) — and every `cam_cc_mclk*` runs at
+- The DT declares BOTH sensors -- `sony,imx471` (front, `camera@1a`) and
+  `samsung,s5kjn1` (rear, `camera@2d`) -- and every `cam_cc_mclk*` runs at
   **19200000**.
 - The front driver BINDS. The rear driver REJECTS 19.2MHz and fails probe.
 - The front sensor sits in `/dev/media0`'s graph with **0 links**, while every
@@ -31,7 +31,7 @@ Measured on the handset (see `CAMERA-taosmobile-dev.md`):
 
 CAMSS creates its sensor links in the async-notifier COMPLETE callback, which
 only runs once EVERY DT-declared subdev has bound. The rear sensor never binds,
-so the notifier never completes, so NO sensor links are made — and libcamera,
+so the notifier never completes, so NO sensor links are made -- and libcamera,
 walking back from a video node, finds no sensor at all. **The rear camera's
 clock check is what keeps the front camera dark.**
 
@@ -48,7 +48,7 @@ It would be a one-line change and it is the wrong one. The sensor's PLL setup
 depends on its input clock: this patch adds `EXTCLK_19P2MHZ_INTEGER/FRACTION`
 and `VT_PRE_PLL_DIV/VT_PLL_MUL` values for 19.2MHz. Re-pointing the DT at 24MHz
 would ask the board's clock tree for a rate the hardware may not produce
-exactly, and a mismatch would fail probe again — costing a second flash, which
+exactly, and a mismatch would fail probe again -- costing a second flash, which
 is the thing being avoided.
 
 ### APPLYING IT
@@ -58,13 +58,13 @@ In pmaports, `device/community/linux-postmarketos-qcom-sc7280/`:
 2. add it to `source=`
 3. `pmbootstrap checksum linux-postmarketos-qcom-sc7280`
 4. `pmbootstrap build --force linux-postmarketos-qcom-sc7280`
-5. flash the kernel from omarchy via `flash_kernel` — **NOT** an on-device
+5. flash the kernel from omarchy via `flash_kernel` -- **NOT** an on-device
    `apk add`, which boots but hangs after `pmos_continue_boot`
    (see `FLASHING-taosmobile-dev.md`), and install matching modules as root
    (see the `flash_kernel` modules lesson).
 
 
-## 0003-s5kjn1-link-freq-700mhz.patch — THE SECOND HALF, found by testing the first
+## 0003-s5kjn1-link-freq-700mhz.patch -- THE SECOND HALF, found by testing the first
 
 With 0002 applied the MCLK error is GONE and the driver fails one step later:
 
@@ -79,14 +79,14 @@ s5kjn1 endpoint (line ~937), and the driver supports only
 this sets. `data-lanes = <1 2 3 4>` already matches upstream and is untouched.
 
 ⚠ **ONLY the s5kjn1 endpoint changes.** The imx471 endpoint also declares
-600MHz and its driver ACCEPTS it — that camera already binds, and "fix both
+600MHz and its driver ACCEPTS it -- that camera already binds, and "fix both
 endpoints" would break a working one.
 
 ### HOW 0002 WAS PROVEN WITHOUT A FLASH
 
 `s5kjn1` is a loadable MODULE and 0002 touches only that one file, so the
 rebuilt `s5kjn1.ko.zst` was installed on the live handset and the driver
-reloaded — no flash. vermagic matched (`7.2.2 SMP preempt mod_unload aarch64`,
+reloaded -- no flash. vermagic matched (`7.2.2 SMP preempt mod_unload aarch64`,
 same pkgrel), and `v4l2-async` waits indefinitely rather than timing out, so a
 late-registering subdev is still eligible. The original module is backed up
 on-device at `s5kjn1.ko.zst.orig`.
@@ -99,7 +99,7 @@ hot-loaded, so the flash is still required for 0003.**
 
 Reading `link-frequencies` with `od -An -tu8 --endian=big` printed NOTHING, and
 I read that as "the property does not exist" and wrote it up as such. **busybox
-`od` has no `--endian`** — the flag makes od fail and emit nothing, so an absent
+`od` has no `--endian`** -- the flag makes od fail and emit nothing, so an absent
 property and an unreadable one look identical.
 
 This exact trap is already documented in
@@ -109,7 +109,7 @@ on this device, never `od --endian`.
 
 ---
 
-# ⇨ FLASHED AND VERIFIED ON THE HANDSET — 2026-09-17 ~16:00Z
+# ⇨ FLASHED AND VERIFIED ON THE HANDSET -- 2026-09-17 ~16:00Z
 
 `pmbootstrap flasher flash_kernel` from omarchy, `r5`, into **boot_b** (`current-slot: b`,
 `unlocked: yes`, `partition-size:boot_b 0x6000000`). Booted first try: `7.2.2
@@ -125,7 +125,7 @@ soc@0/cci@ac4a000/i2c-bus@0/camera@1a/port/endpoint/link-frequencies -> [6000000
 soc@0/cci@ac4b000/i2c-bus@0/camera@2d/port/endpoint/link-frequencies -> [700000000]   # s5kjn1, MY CHANGE
 ```
 
-Read with python3 `int.from_bytes(..., "big")`, **not** `od --endian` — see the trap above. The
+Read with python3 `int.from_bytes(..., "big")`, **not** `od --endian` -- see the trap above. The
 600MHz neighbour is the control: it proves the reading discriminates, rather than printing 700MHz
 for everything.
 
@@ -153,7 +153,7 @@ Jay's call to fix BOTH sensors in one flash rather than disabling the rear one (
 camera notes) is what produced this: Option A would have got the front camera working and left the
 50MP rear permanently off.
 
-## ⇨ THE REMAINING BLOCKER IS NOT THE CAMERA — IT IS DMA HEAPS (r6)
+## ⇨ THE REMAINING BLOCKER IS NOT THE CAMERA -- IT IS DMA HEAPS (r6)
 
 `cam -C3` configures both cameras, then fails in the ALLOCATOR:
 
@@ -163,7 +163,7 @@ ERROR DmaBufAllocator dma_buf_allocator.cpp:173 dma-heap allocation failure for 
 
 Measured cause, three independent readings agreeing:
 
-1. `/dev/dma_heap/` contains **only `reserved`** — because
+1. `/dev/dma_heap/` contains **only `reserved`** -- because
    `# CONFIG_DMABUF_HEAPS_SYSTEM is not set`. There is no `system` heap, so the only heap
    libcamera can reach is CMA-backed.
 2. That CMA area is **16 MiB** (`CONFIG_CMA_SIZE_MBYTES=16`; `CmaTotal: 16384 kB`).
@@ -174,18 +174,18 @@ Measured cause, three independent readings agreeing:
 
 So a 16 MiB CMA area cannot satisfy even the FRONT camera, let alone a 50MP frame.
 
-**`config-r6-dma-heaps.diff` is the fix** — two hunks, config-only, no source change:
+**`config-r6-dma-heaps.diff` is the fix** -- two hunks, config-only, no source change:
 `CONFIG_DMABUF_HEAPS_SYSTEM=y` (gives `/dev/dma_heap/system`, ordinary pages, no contiguity
-requirement — CAMSS is behind an IOMMU, so scatter-gather is fine) and
+requirement -- CAMSS is behind an IOMMU, so scatter-gather is fine) and
 `CONFIG_CMA_SIZE_MBYTES=512` as belt-and-braces for any consumer that really does want contiguous
 memory. CMA reservation is not lost memory: the area accepts movable allocations when no DMA client
 is using it.
 
-## TWO FLASHER TRAPS HIT THIS SESSION — BOTH COST A CYCLE
+## TWO FLASHER TRAPS HIT THIS SESSION -- BOTH COST A CYCLE
 
 - **`pmbootstrap flasher` globs `config-*` in the aport dir.** A leftover
   `config-postmarketos-qcom-sc7280.aarch64.bak-sdam` made it abort with
-  *"...bak-sdam is not a valid kernel configname"* — and it aborted at the `mkinitfs` step,
+  *"...bak-sdam is not a valid kernel configname"* -- and it aborted at the `mkinitfs` step,
   AFTER "install device-nothing-spacewar", which reads like a device-package problem rather than a
   stray file. The `pmbootstrap build` of the same package tolerated the file, so the build passing
   is NOT evidence the flasher will. **Keep config backups OUTSIDE the aport directory.**
@@ -194,7 +194,7 @@ is using it.
   `pmbootstrap checksum linux-postmarketos-qcom-sc7280` after ANY config edit.
 
 ⚠ **And `pmbootstrap build ... | tail` exits 0 even when the build FAILED.** The pipeline's status
-is `tail`'s. Assert on the artefact — `ls .../linux-...-r<N>.apk` — never on the return code.
+is `tail`'s. Assert on the artefact -- `ls .../linux-...-r<N>.apk` -- never on the return code.
 
 ---
 
@@ -214,12 +214,12 @@ All three heaps (`system`, `reserved`, `default_cma_region`) exist and capture s
 The blocker is CMA **size**: one front-camera frame wants 3888 pages (15.2 MiB) and the whole region
 is 4096 pages (16 MiB) with 3072 free. The rear 50MP frame wants **49152 pages (192 MiB)**.
 
-**And `CONFIG_CMA_SIZE_MBYTES=512` is actively dangerous here.** It cannot be reserved —
-`cma: Failed to reserve 512 MiB`, leaving `CmaTotal: 0 kB` — because CMA lives only in ZONE_DMA
+**And `CONFIG_CMA_SIZE_MBYTES=512` is actively dangerous here.** It cannot be reserved --
+`cma: Failed to reserve 512 MiB`, leaving `CmaTotal: 0 kB` -- because CMA lives only in ZONE_DMA
 (`0x80000000-0x100000000`, `DMA32 empty`, `Normal` starts at 4 GiB) which ~20 `no-map` carveouts
 shred. With CMA at zero the remoteprocs never start, and on this SoC that takes out **wifi (WPSS)
 and the battery gauge (ADSP `charger_pd` over PMIC GLINK)** together, while the display keeps
-working — a very misleading symptom set that looks exactly like a module mismatch. It is not one:
+working -- a very misleading symptom set that looks exactly like a module mismatch. It is not one:
 `dmesg` showed zero module errors.
 
 ⇨ The fix to carry forward is **`CONFIG_CMA_SIZE_MBYTES=256`**, stepping DOWN (192/128/64) if it
@@ -228,7 +228,7 @@ plus wifi and battery, because a failed reservation is silent in userspace.
 
 ---
 
-# ✅ r8 — BOTH CAMERAS CAPTURE. PROVEN ON THE HANDSET 2026-09-17 ~18:0xZ
+# ✅ r8 -- BOTH CAMERAS CAPTURE. PROVEN ON THE HANDSET 2026-09-17 ~18:0xZ
 
 `CONFIG_CMA_SIZE_MBYTES=256` (+ `DMABUF_HEAPS_SYSTEM=y`, kept but not the fix) is in
 `config-r8-cma-256.diff`. Flashed by **dd over USB, no fastboot chord**, read back and verified
@@ -242,16 +242,16 @@ byte-identical before reboot.
 | `cam -c 1 -C20` (front) | `dma-heap allocation failure` | **20 frames, 24 fps, 2296x1728 ABGR8888** |
 | `cam -c 2 -C1` (rear, 50MP) | not reached | **1 frame, 8152x6144, 201326592 bytes** |
 
-`dmesg | grep "cma:"` is SILENT — no failed reservation, no allocation failure. The rear frame
+`dmesg | grep "cma:"` is SILENT -- no failed reservation, no allocation failure. The rear frame
 alone is 192 MiB, which is why 256 was the number and why anything under ~200 would have served
 the front camera only.
 
-**What the pictures look like:** real, recognisable scenes. Exposure needs ~20 frames to settle —
+**What the pictures look like:** real, recognisable scenes. Exposure needs ~20 frames to settle --
 a `-C1` grab is nearly black and reads like a broken sensor, so **capture a burst and keep the
 last frame**. Colour carries a magenta cast, which is the known missing calibration
 (`IPASoft: Failed to create camera sensor helper` for both sensors; no AWB tuning), not a
-pipeline fault. Raw frames are ABGR8888 with a PADDED stride — front 2304 px for 2296 visible,
-rear 8192 for 8152 — so convert with `ffmpeg -f rawvideo -pix_fmt rgba -s <stride>x<h>` and crop.
+pipeline fault. Raw frames are ABGR8888 with a PADDED stride -- front 2304 px for 2296 visible,
+rear 8192 for 8152 -- so convert with `ffmpeg -f rawvideo -pix_fmt rgba -s <stride>x<h>` and crop.
 
 ⚠ `/tmp` on the phone is tmpfs in RAM. A 20-frame front burst is 318 MB and one rear frame is
 201 MB; delete them after converting.

@@ -1,4 +1,4 @@
-# linux-android-nothing-spacewar — Droidian kernel packaging
+# linux-android-nothing-spacewar -- Droidian kernel packaging
 
 Debian packaging that turns the Nothing Phone (1) Halium kernel into Droidian
 kernel packages (`linux-image-*`, `linux-bootimage-*`, `linux-headers-*`).
@@ -6,7 +6,7 @@ kernel packages (`linux-image-*`, `linux-bootimage-*`, `linux-headers-*`).
 ## Source
 
 - Kernel: `Nonta72/android_kernel_nothing_sm7325`, branch `halium-11.0-rebase`
-  (Linux 5.4.289) — the tree behind the working Ubuntu Touch port.
+  (Linux 5.4.289) -- the tree behind the working Ubuntu Touch port.
 - Parameters: taken from that port's `deviceinfo` (`Nonta72/nothing-spacewar`,
   branch `halium-11.0`), i.e. a configuration already proven to boot.
 

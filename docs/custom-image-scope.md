@@ -1,4 +1,6 @@
-# taOS phone image — scope
+# taOS phone image -- scope
+
+**Superseded (2026-09-15):** the port moved to postmarketOS (`pmos/`). Kept as the record of what was tried.
 
 Why a custom image is required, what to change, and how to build and flash it
 without bricking the device.
@@ -8,7 +10,7 @@ without bricking the device.
 
 ## Why the stock image cannot do this
 
-Ubuntu Touch's session shell is not an app — it is a **nested Mir server**.
+Ubuntu Touch's session shell is not an app -- it is a **nested Mir server**.
 `lomiri-system-compositor` owns the VT and the Android hwcomposer HAL and
 serves `/run/mir_socket`; Lomiri hosts on that socket and in turn provides
 `/run/user/<uid>/mir_socket` to apps.
@@ -22,19 +24,19 @@ That leaves exactly two options for a web kiosk, both dead ends:
 
 Other paths tested and ruled out on hardware:
 
-- **cage / wlroots** — powers the device off. wlroots drives KMS directly; on
+- **cage / wlroots** -- powers the device off. wlroots drives KMS directly; on
   Halium the pipeline belongs to the Android hwcomposer HAL. Mir works only
   because it loads `mir1/server-platform/graphics-android2.so` via libhybris.
   The presence of `/dev/dri/card0` and Mesa freedreno is misleading.
-- **Qt `eglfs`** — runs, but one process owns the framebuffer, so there is no
+- **Qt `eglfs`** -- runs, but one process owns the framebuffer, so there is no
   on-screen keyboard and no compositor.
-- **Electron on Mir's Wayland** (`/run/wayland-syscomp`) — connects, then dies:
+- **Electron on Mir's Wayland** (`/run/wayland-syscomp`) -- connects, then dies:
   Mir's Wayland lacks `wp_viewporter`, `text-input-v3` (the keyboard protocol)
   and errors on every `Surface::commit()`.
-- **Electron on DRM** — this build has no `drm` ozone backend.
-- **Masking `lomiri-full-greeter`** — the session loses its main process, so
+- **Electron on DRM** -- this build has no `drm` ozone backend.
+- **Masking `lomiri-full-greeter`** -- the session loses its main process, so
   lightdm falls back to its own greeter and the shell returns.
-- **Overriding that unit's `ExecStart`** — shell stays down and the kiosk runs,
+- **Overriding that unit's `ExecStart`** -- shell stays down and the kiosk runs,
   but as a plain client it never becomes the active session, so the spinner
   never clears.
 
@@ -44,7 +46,7 @@ the stock image.** The shell must be chosen at build time.
 ## What the image changes
 
 Minimal delta against the UBports `nothing-spacewar` rootfs. The kernel, HAL,
-modem and drivers are untouched — that is what keeps the risk low.
+modem and drivers are untouched -- that is what keeps the risk low.
 
 1. **Replace the shell.** Drop `lomiri` (and its greeter/indicators) from the
    session. Provide a MirAL-based kiosk shell that hosts a single fullscreen
@@ -54,18 +56,18 @@ modem and drivers are untouched — that is what keeps the risk low.
 2. **Choose a browser engine that works in-shell.** Two candidates, decided by
    experiment during the build:
    - QtWebEngine embedded *in the shell process* (one Qt app that is both Mir
-     server and web view) — avoids the cross-process GL failure seen with
+     server and web view) -- avoids the cross-process GL failure seen with
      `webapp-container`.
    - A newer Chromium/Electron on a Mir version whose Wayland implements
      `wp_viewporter` and `text-input-v3`. Electron 43 already runs on the
      device, so this becomes viable the moment the compositor is adequate.
-3. **taOS preinstalled** — controller venv under `/home` (or `/opt`), systemd
+3. **taOS preinstalled** -- controller venv under `/home` (or `/opt`), systemd
    units enabled, lingering on so it starts with no login. Already proven on
    device; only the packaging moves.
-4. **Boot splash** — replace `lomiri-system-compositor-spinner` (the animation
+4. **Boot splash** -- replace `lomiri-system-compositor-spinner` (the animation
    still showing today) and ship the Plymouth theme in
    `kiosk/plymouth-taos/`. Both are ordinary rootfs files.
-5. **Keyboard and gestures** — with a real compositor, `maliit` attaches as it
+5. **Keyboard and gestures** -- with a real compositor, `maliit` attaches as it
    does for Lomiri. The web OSK in `kiosk/osk.js` stays as the fallback for
    engines/sessions where it cannot.
 
@@ -74,7 +76,7 @@ modem and drivers are untouched — that is what keeps the risk low.
 - Device port: https://gitlab.com/ubports/porting/community-ports/android11/nothing-phone-1/nothing-spacewar
 - Kernel: https://gitlab.com/ubports/porting/community-ports/android11/nothing-phone-1/kernel-nothing-sm7325
 
-The kernel repo matters only if we need HAL/driver changes — we do not. Work
+The kernel repo matters only if we need HAL/driver changes -- we do not. Work
 happens in the rootfs, not the kernel.
 
 ## Not bricking it
@@ -87,7 +89,7 @@ Researched failure modes for this device, worst first:
 - **Super partition resize.** The common soft-brick: custom recoveries that
   repartition, after which stock images no longer fit and fastboot restore
   fails. **Never modify the `super` layout.**
-- **Flashing with the bootloader locked** — leaves the device stuck in
+- **Flashing with the bootloader locked** -- leaves the device stuck in
   fastboot ("Flashing not allowed in Lock State"). **Keep it unlocked.**
 
 Rules for this project:
@@ -101,7 +103,7 @@ Rules for this project:
    changing it is the only remaining item that requires a partition write, and
    it is purely cosmetic. Not worth the only unrecoverable risk class.
 5. Every image keeps SSH enabled and `taos-tailscaled.service` at
-   `multi-user.target`, so a black screen is always recoverable remotely — this
+   `multi-user.target`, so a black screen is always recoverable remotely -- this
    already rescued the device three times.
 
 ## Build and flash loop
@@ -116,7 +118,7 @@ Rules for this project:
 
 ## Sequencing
 
-1. Prove the shell **on the current phone first** — a MirAL kiosk hosting a web
+1. Prove the shell **on the current phone first** -- a MirAL kiosk hosting a web
    view, run in place of Lomiri via the `ExecStart` override already working in
    `kiosk/`. If it renders and clears the spinner, the image is packaging.
 2. Only then build the image.

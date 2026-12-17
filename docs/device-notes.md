@@ -1,4 +1,4 @@
-# Device notes — Nothing Phone (1), Ubuntu Touch
+# Device notes -- Nothing Phone (1), Ubuntu Touch
 
 Findings from the task 1 validation pass. Tasks 4 (SMS) and 6 (dial) are
 written against this file, not against assumptions. Raw logs stay untracked
@@ -33,7 +33,7 @@ the home directory: the image ships `/home/phablet` as `root:root drwxrwxrwx`,
 and sshd's `StrictModes` silently rejects keys when the home directory is
 world-writable. Fixed to `phablet:phablet drwxr-xr-x`.
 
-`chmod` alone would have been wrong — with root ownership retained, `755`
+`chmod` alone would have been wrong -- with root ownership retained, `755`
 would strip the phablet user's write access to its own home. Ownership had to
 change with it. Contents were already `phablet`-owned; `~/.config` remains
 `root:root 777` and was deliberately left alone (apps rely on it).
@@ -41,7 +41,7 @@ change with it. Contents were already `phablet`-owned; `~/.config` remains
 sshd config is stock: `StrictModes` default yes, `AuthorizedKeysFile` default
 `.ssh/authorized_keys`.
 
-## Telephony — oFono (system bus, `org.ofono`)
+## Telephony -- oFono (system bus, `org.ofono`)
 
 **Two modems: `/ril_0` and `/ril_1`** (dual SIM). Enumerate via
 `org.ofono.Manager.GetModems`; never hardcode a path, and do not assume one.
@@ -58,7 +58,7 @@ Features:   sim
 ### Blocker: no SIM present
 
 `org.ofono.SimManager.GetProperties` returns `Present: false` on **both**
-slots — there is no SIM card in the phone.
+slots -- there is no SIM card in the phone.
 
 Consequence: **`org.ofono.MessageManager` is absent from the Interfaces list.**
 oFono only exposes it once a SIM is present and registered, so SMS cannot be
@@ -69,8 +69,8 @@ Still outstanding, and only doable with a SIM in the phone plus a second phone
 to text:
 
 1. Confirm `MessageManager` appears in `Interfaces` once a SIM is in.
-2. Capture the `IncomingMessage` signal shape — argument order and the info
-   dict keys (`Sender`, `SentTime`) — via
+2. Capture the `IncomingMessage` signal shape -- argument order and the info
+   dict keys (`Sender`, `SentTime`) -- via
    `dbus-monitor --system "interface='org.ofono.MessageManager'"`.
    Task 4's parser is written against this capture.
 3. Send one message with `MessageManager.SendMessage ss <number> <text>`.
@@ -84,7 +84,7 @@ Both candidate paths exist:
 
 - **`com.lomiri.URLDispatcher`** at `/com/lomiri/URLDispatcher` exposes
   `DispatchURL(ss)`. This is the fallback from the spec, but it turns out to be
-  a clean DBus method rather than a subprocess — so the "fallback" is actually
+  a clean DBus method rather than a subprocess -- so the "fallback" is actually
   the tidier implementation. Dial with `tel:<number>`.
 - **telephony-service** is present as Telepathy clients
   (`com.lomiri.TelephonyServiceHandler`, `...Approver`,
@@ -100,7 +100,7 @@ be verified end-to-end until a SIM is in.
 Relevant binaries present: `lomiri-dialer-app`,
 `lomiri-telephony-service-handler`, `lomiri-url-dispatcher-*`.
 
-## Battery — UPower (system bus)
+## Battery -- UPower (system bus)
 
 Works as expected, no surprises:
 
@@ -122,5 +122,5 @@ stands.
 - **Task 6 (dial) is unblocked for implementation** via `DispatchURL`, though
   untestable without a SIM.
 - **Task 5 (battery) is fully unblocked.**
-- Everything non-telephony — bridge uplink, shell app, deployment — is
+- Everything non-telephony -- bridge uplink, shell app, deployment -- is
   unaffected and can proceed to completion.
