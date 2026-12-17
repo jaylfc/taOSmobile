@@ -112,5 +112,6 @@ if [ -d "$src/native/apps/icons" ]; then
 fi
 
 # 7. manifest
+sh "$(dirname "$0")/write-version.sh" "$src" "$T/VERSION"
 ( cd "$stage" && find . -type f | sort ) > "$T/MANIFEST"
 echo "bundle: $(du -sh "$T" | cut -f1) in $T, $(wc -l < "$T/MANIFEST") files"
