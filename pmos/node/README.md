@@ -17,8 +17,10 @@ from pip.
 Measured 12-16 on the handset, unpaired: the worker refuses locally ("worker not paired: no signing
 key") without contacting the hub, and the sign-in socket answers `{"error": "unpaired"}`.
 
-At the sitting, Jay approves the pairing. The command reads the staged values, so the paired name
-cannot drift from the one in the worker unit:
+**Not the current route (2026-12-16):** pairing by hand was stood down. The planned route is that the
+phone sets itself up and joins when you sign in on it, so the node stays unpaired until that lands. The
+manual command below is kept for reference only. It reads the staged values, so the paired name cannot
+drift from the one in the worker unit, and the pairing still needs the owner's own approval:
 
 ```sh
 set -a; . /etc/taos/node-signin.env; set +a

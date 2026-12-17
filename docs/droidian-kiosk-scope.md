@@ -1,5 +1,7 @@
 # taOS phone on Droidian — scope (recommended)
 
+**Superseded (2026-09-15):** the port moved to postmarketOS (`pmos/`). Kept as the record of what was tried.
+
 Jay's question — "do we really need a Mir shell, why not cage + Chromium
 kiosk?" — turns out to be the right one. The answer is yes to cage, but the
 base has to change: Droidian, not Ubuntu Touch.

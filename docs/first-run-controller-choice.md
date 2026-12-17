@@ -1,5 +1,7 @@
 # First run: local controller or remote controller
 
+**Superseded (2026-12-16):** the phone no longer runs a local controller; every app follows the active controller on the network. Kept as the record of the proposal.
+
 Proposed 2026-07-21. On first boot, taOSmobile should ask whether this device
 runs its own taOS controller or attaches to one that already exists.
 

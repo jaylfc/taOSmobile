@@ -1,5 +1,7 @@
 # taOS phone image — scope
 
+**Superseded (2026-09-15):** the port moved to postmarketOS (`pmos/`). Kept as the record of what was tried.
+
 Why a custom image is required, what to change, and how to build and flash it
 without bricking the device.
 

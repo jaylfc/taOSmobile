@@ -1,5 +1,7 @@
 # Porting Droidian to the Nothing Phone (1) — plan
 
+**Superseded (2026-09-15):** the port moved to postmarketOS (`pmos/`). Kept as the record of what was tried.
+
 Decision (2026-07-21): target **Droidian**, not postmarketOS. Supersedes the
 pmOS direction in `droidian-kiosk-scope.md`.
 

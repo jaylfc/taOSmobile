@@ -1,5 +1,7 @@
 # taOS phone via Android kiosk — scope
 
+**Superseded (2026-09-15):** the port moved to postmarketOS (`pmos/`). Kept as the record of what was tried.
+
 An alternative to the custom Ubuntu Touch image, proposed by Jay after the
 stock UT image was exhausted. For a concept phone whose value is showing what
 taOS feels like, this is the recommended route.

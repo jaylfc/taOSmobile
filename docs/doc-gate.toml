@@ -44,6 +44,8 @@ referenced_paths_scan = [
   "droidian/kernel-debian/README.md",
   "droidian/artifacts/README.md",
   "docs/superpowers/specs/2026-07-20-taosmobile-demo-design.md",
+  "pmos/llm/README.md",
+  "pmos/lock-feed/README.md",
 ]
 
 # Docs that exist in the repo and are DELIBERATELY not scanned by Layer A.
