@@ -5,6 +5,7 @@ Run: python3 -m pytest -q -p no:cacheprovider pmos/native-apps
 """
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -13,23 +14,26 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "pmos" / "native-apps" / "write-version.sh"
 BUNDLE = ROOT / "pmos" / "native-apps" / "build-bundle.sh"
 
+# No inherited GIT_* (a git hook exports GIT_DIR): fixtures must touch only their own repo.
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
-def run_script(src: Path, out: Path, root: Path | None = None) -> subprocess.CompletedProcess:
+
+def run_script(src: Path, out: Path, root: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     args = [str(SCRIPT), str(src), str(out)]
     if root is not None:
         args.append(str(root))
-    return subprocess.run(args, capture_output=True, text=True)
+    return subprocess.run(args, capture_output=True, text=True, env=CLEAN_ENV if env is None else env)
 
 
 def make_git_repo(path: Path) -> str:
     path.mkdir(parents=True, exist_ok=True)
     (path / "file").write_text("x\n")
-    subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "add", "file"], check=True, capture_output=True)
-    res = subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "base"], check=True, capture_output=True, text=True)
-    sha = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True, env=CLEAN_ENV)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True, capture_output=True, env=CLEAN_ENV)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True, capture_output=True, env=CLEAN_ENV)
+    subprocess.run(["git", "-C", str(path), "add", "file"], check=True, capture_output=True, env=CLEAN_ENV)
+    res = subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "base"], check=True, capture_output=True, text=True, env=CLEAN_ENV)
+    sha = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=CLEAN_ENV).stdout.strip()
     return sha
 
 
@@ -56,6 +60,25 @@ def test_all_three_keys_exact(tmp_path: Path) -> None:
     assert out.read_text() == f"taos_native_sha={sha}\nqt=6.12.1\nmesa=26.3.2\n"
     # install-bundle.sh copies with cp -a, so this mode is what the phone gets.
     assert out.stat().st_mode & 0o777 == 0o644
+
+
+
+def test_inherited_git_dir_does_not_leak(tmp_path: Path) -> None:
+    # A git hook exports GIT_DIR for the repo being committed; the writer must
+    # still record the SOURCE checkout's SHA, not that repo's.
+    other = tmp_path / "other"
+    make_git_repo(other)
+    subprocess.run(["git", "-C", str(other), "commit", "-q", "--allow-empty", "-m", "other"], check=True, capture_output=True, env=CLEAN_ENV)
+    other_sha = subprocess.run(["git", "-C", str(other), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=CLEAN_ENV).stdout.strip()
+    src = tmp_path / "src"
+    sha = make_git_repo(src)
+    assert sha != other_sha
+    root = make_root(tmp_path, qt="6.12.1", mesa=["26.3.2"])
+    out = tmp_path / "VERSION"
+    env = dict(CLEAN_ENV, GIT_DIR=str(other / ".git"))
+    res = run_script(src, out, root, env=env)
+    assert res.returncode == 0, res.stderr
+    assert out.read_text().splitlines()[0] == f"taos_native_sha={sha}"
 
 
 def test_no_git_repo_sha_unknown_exit_zero(tmp_path: Path) -> None:

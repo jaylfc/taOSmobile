@@ -14,7 +14,9 @@ src=${1:?usage: write-version.sh <src dir> <out file> [root]}
 out=${2:?usage: write-version.sh <src dir> <out file> [root]}
 root=${3:-/}
 
-# 1. taOS native source SHA
+# 1. taOS native source SHA. An inherited GIT_DIR (a git hook exports one) would make
+#    git -C read ANOTHER checkout, so drop the repository-location variables first.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
 if sha=$(git -C "$src" rev-parse HEAD 2>/dev/null); then
     :
 else

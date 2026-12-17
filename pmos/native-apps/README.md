@@ -33,6 +33,8 @@ outside `/opt/taos/phone` (only fonts and zoneinfo), and the sign-in form render
 The file `/opt/taos/phone/VERSION` inside the installed bundle records what it was built from: the taOS
 native source SHA and the Qt and Mesa versions it was packaged against, one `key=value` per line. Read it
 on the handset without a screen, over ssh: `cat /opt/taos/phone/VERSION`.
+The SHA is the source checkout's HEAD when the bundle was packaged; it is not checked against the build
+trees, so rebuild before packaging after the checkout moves.
 
 The build root's `/proc`, `/sys` and `/dev` are rbind-mounted. Before deleting it, run
 `mount --make-rslave` on each, then `umount -R`, and confirm with `findmnt` that nothing is left.
