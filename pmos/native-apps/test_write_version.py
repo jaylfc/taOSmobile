@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "pmos" / "native-apps" / "write-version.sh"
+BUNDLE = ROOT / "pmos" / "native-apps" / "build-bundle.sh"
 
 
 def run_script(src: Path, out: Path, root: Path | None = None) -> subprocess.CompletedProcess:
@@ -39,6 +40,7 @@ def make_root(tmp_path: Path, qt: str | None = "6.12.1", mesa: list[str] | None 
     if qt:
         (lib / f"libQt6Core.so.{qt}").write_text("")
         (lib / "libQt6Core.so.6").symlink_to(f"libQt6Core.so.6.{qt}")
+        (lib / "libQt6Core.so.6.1.2.3").symlink_to(f"libQt6Core.so.6.{qt}")
     for ver in mesa or []:
         (lib / f"libgallium-{ver}.so").write_text("")
     return root
@@ -89,25 +91,32 @@ def test_two_libgallium_ambiguous(tmp_path: Path) -> None:
     assert out.read_text() == f"taos_native_sha={sha}\nqt=6.12.1\nmesa=ambiguous\n"
 
 
-def test_manifest_trap_version_is_a_bundle_path(tmp_path: Path) -> None:
-    # install-bundle.sh reads MANIFEST line by line (lines 14-41): every line must
-    # be a file path. A non-path header line breaks install/uninstall. VERSION is
-    # written to $T/VERSION so MANIFEST (step 7 of build-bundle.sh) lists it as
-    # ./opt/taos/phone/VERSION, a normal bundle path handled like any other file
-    # under $P.
-    stage = tmp_path / "stage"
-    phone = stage / "opt" / "taos" / "phone"
-    phone.mkdir(parents=True)
-    (phone / "VERSION").write_text("taos_native_sha=abc\nqt=6.12.1\nmesa=26.3.2\n")
-    manifest = subprocess.run(
-        ["sh", "-c", f"cd {stage} && find . -type f | sort"],
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    assert "./opt/taos/phone/VERSION" in manifest
-    # install-bundle.sh's own path filter: lines starting with ./opt/taos/phone/
-    # are bundle-internal (removed with rm -rf $P), everything else is /usr/local.
-    filtered = subprocess.run(
-        ["sh", "-c", "grep -v '^\\./opt/taos/phone/' | sed 's|^\\.||'"],
-        input="\n".join(manifest) + "\n", capture_output=True, text=True, check=True,
-    ).stdout.split()
-    assert "opt/taos/phone/VERSION" not in filtered
+def test_two_qt_files_ambiguous(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    sha = make_git_repo(src)
+    root = tmp_path / "root"
+    lib = root / "usr" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "libQt6Core.so.6.12.1").write_text("")
+    (lib / "libQt6Core.so.6.11.1").write_text("")
+    out = tmp_path / "VERSION"
+    res = run_script(src, out, root)
+    assert res.returncode == 0, res.stderr
+    assert out.read_text() == f"taos_native_sha={sha}\nqt=ambiguous\nmesa=unknown\n"
+
+
+def test_manifest_trap_version_is_a_bundle_path() -> None:
+    # build-bundle.sh must write VERSION ($T/VERSION) before MANIFEST so the
+    # manifest lists VERSION as a normal bundle path; install-bundle.sh reads
+    # MANIFEST line by line and every line must be a file path.
+    lines = BUNDLE.read_text().splitlines()
+    invocations = [
+        (i, line)
+        for i, line in enumerate(lines)
+        if line.strip() and not line.lstrip().startswith("#") and "write-version.sh" in line
+    ]
+    assert len(invocations) == 1, invocations
+    idx, line = invocations[0]
+    assert '"$T/VERSION"' in line, line
+    manifest_idx = next(i for i, l in enumerate(lines) if '> "$T/MANIFEST"' in l)
+    assert idx < manifest_idx, (idx, manifest_idx)
