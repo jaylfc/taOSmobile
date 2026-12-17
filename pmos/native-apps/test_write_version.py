@@ -5,7 +5,7 @@ Run: python3 -m pytest -q -p no:cacheprovider pmos/native-apps
 """
 from __future__ import annotations
 
-import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -39,8 +39,8 @@ def make_root(tmp_path: Path, qt: str | None = "6.12.1", mesa: list[str] | None 
     lib.mkdir(parents=True)
     if qt:
         (lib / f"libQt6Core.so.{qt}").write_text("")
-        (lib / "libQt6Core.so.6").symlink_to(f"libQt6Core.so.6.{qt}")
-        (lib / "libQt6Core.so.6.1.2.3").symlink_to(f"libQt6Core.so.6.{qt}")
+        (lib / "libQt6Core.so.6").symlink_to(f"libQt6Core.so.{qt}")
+        (lib / "libQt6Core.so.6.1.2.3").symlink_to(f"libQt6Core.so.{qt}")
     for ver in mesa or []:
         (lib / f"libgallium-{ver}.so").write_text("")
     return root
@@ -54,6 +54,8 @@ def test_all_three_keys_exact(tmp_path: Path) -> None:
     res = run_script(src, out, root)
     assert res.returncode == 0, res.stderr
     assert out.read_text() == f"taos_native_sha={sha}\nqt=6.12.1\nmesa=26.3.2\n"
+    # install-bundle.sh copies with cp -a, so this mode is what the phone gets.
+    assert out.stat().st_mode & 0o777 == 0o644
 
 
 def test_no_git_repo_sha_unknown_exit_zero(tmp_path: Path) -> None:
@@ -117,6 +119,9 @@ def test_manifest_trap_version_is_a_bundle_path() -> None:
     ]
     assert len(invocations) == 1, invocations
     idx, line = invocations[0]
-    assert '"$T/VERSION"' in line, line
+    argv = shlex.split(line, posix=False)
+    assert argv[-2:] == ['"$src"', '"$T/VERSION"'], argv
+    # VERSION is inside the tree MANIFEST walks only because T is under stage.
+    assert 'T=$stage$P' in [l.strip() for l in lines], "T must be $stage$P"
     manifest_idx = next(i for i, l in enumerate(lines) if '> "$T/MANIFEST"' in l)
     assert idx < manifest_idx, (idx, manifest_idx)

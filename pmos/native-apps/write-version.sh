@@ -66,4 +66,6 @@ tmp=$(mktemp "$dir/.write-version.XXXXXX") || exit 1
     printf 'qt=%s\n' "$qt"
     printf 'mesa=%s\n' "$mesa"
 } > "$tmp"
+# mktemp makes 0600 and install-bundle.sh copies with cp -a: keep VERSION world-readable.
+chmod 0644 "$tmp"
 mv "$tmp" "$out"
