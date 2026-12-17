@@ -5,7 +5,7 @@ Run: python3 -m pytest -q -p no:cacheprovider pmos/native-apps
 """
 from __future__ import annotations
 
-import os
+import re
 import subprocess
 from pathlib import Path
 
