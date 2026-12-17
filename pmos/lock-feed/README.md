@@ -23,10 +23,11 @@ controller on the network as it stands.
 
 ## Install
 
-`systemd/taos-lock-feed.service` is a user unit:
+`systemd/taos-lock-feed.service` is a user unit, so only the binary needs root; run the rest as the
+handset's login user:
 
 ```sh
-install -D -m 0755 pmos/lock-feed/bin/taos-lock-feed /usr/local/bin/taos-lock-feed
+sudo install -D -m 0755 pmos/lock-feed/bin/taos-lock-feed /usr/local/bin/taos-lock-feed
 install -D -m 0644 pmos/lock-feed/systemd/taos-lock-feed.service \
     ~/.config/systemd/user/taos-lock-feed.service
 systemctl --user enable --now taos-lock-feed

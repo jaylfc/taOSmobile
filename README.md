@@ -16,9 +16,11 @@ state last measured on the handset on 2026-12-16:
   were applied on the handset by hand; no installer in this repo does it yet.
 - **The full-screen surface** is still the sway kiosk: Chromium showing taOS
   (`pmos/kiosk/etc/sway-kiosk.conf`, `pmos/kiosk/bin/`), now pointed at the
-  controller on the network. The power menu, double-tap to wake and the volume
-  keys are handled below the page (`pmos/kiosk/bin/taos-kiosk-power-hold`,
-  `pmos/kiosk/bin/taos-kiosk-dt2w`, `pmos/kiosk/bin/taos-kiosk-volume`).
+  controller on the network. Double-tap to wake is handled below the page and
+  stays local (`pmos/kiosk/bin/taos-kiosk-dt2w`). The power-hold menu and the
+  volume keys post to the controller on `127.0.0.1`
+  (`pmos/kiosk/bin/taos-kiosk-power-hold`, `pmos/kiosk/bin/taos-kiosk-volume`),
+  so with no controller on the phone they do not reach the page today.
   Because the controller is not on the phone, there is no lock screen at the
   moment.
 - **Native taOS apps** (Messages, Decisions, Projects, Agents, Notifications,

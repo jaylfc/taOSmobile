@@ -6,6 +6,10 @@ installer.
 
 ## Install
 
+The installer reads the controller's user from `tinyagentos.service` and refuses with `tinyagentos.service is
+not running` without it. The handset's local controller was retired on 2026-12-16, so this procedure does
+not work on the handset as it stands.
+
 As root on the handset:
 
 ```sh
