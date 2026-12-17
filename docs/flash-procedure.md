@@ -1,18 +1,18 @@
 # Flashing Droidian to the Nothing Phone (1)
 
 **Corrected 2026-08-26** after reading the porter's own installer and researching
-device-specific brick modes. The previous version of this file was **wrong** — it
+device-specific brick modes. The previous version of this file was **wrong** -- it
 described a hand-rolled `fastboot flash userdata rootfs.img` sequence. That is not how
 Droidian installs on this device.
 
 > **Do not confuse that with the prebuilt-`/data` route added below (2026-08-26).**
-> The mistake above was flashing `rootfs.img` *as* the userdata partition — the rootfs
+> The mistake above was flashing `rootfs.img` *as* the userdata partition -- the rootfs
 > is a **file that lives inside** the `/data` filesystem, not the filesystem itself.
 > The prebuilt route flashes a real `/data` **ext4 filesystem that contains**
 > `rootfs.img` plus the `android-rootfs` symlink, which is byte-for-byte the state the
 > porter's `adb push` sequence leaves behind. Same destination, different vehicle.
 
-- **A/B device.** Slot suffix is *not* fixed — see the slots section below; the `/data`
+- **A/B device.** Slot suffix is *not* fixed -- see the slots section below; the `/data`
   work is done from slot B and the system is booted from slot A.
 
 ## Device facts (verified on-device, not assumed)
@@ -27,13 +27,13 @@ Droidian installs on this device.
 - **Never run `qbootctl`.** On this device it causes a permanent reboot-to-fastboot loop.
 - **Never relock the bootloader.** Especially with a non-stock OS installed.
 - **Never take an OTA.**
-- **Never wipe data from recovery once Droidian is installed** — the rootfs is a *file*
+- **Never wipe data from recovery once Droidian is installed** -- the rootfs is a *file*
   on `/data`, so wiping data deletes the OS.
 - Never resize `super` or edit GPT; never touch `xbl`/`abl` (EDL 9008, unrecoverable).
 
 ## The actual procedure
 
-Taken from `Flash_on_Linux.sh` in Nonta72's `Droidian-beta` release — the porter's own
+Taken from `Flash_on_Linux.sh` in Nonta72's `Droidian-beta` release -- the porter's own
 installer for this exact device. Note the rootfs is **pushed as a file to `/data`**, not
 flashed to a partition, and **vbmeta and dtbo are not touched at all**.
 
@@ -54,7 +54,7 @@ adb shell "ln -s /halium-system/var/lib/lxc/android/android-rootfs.img /data/and
 adb reboot
 ```
 
-The `/data` half of that sequence — for **our** build, driven from the Linux Pi — is
+The `/data` half of that sequence -- for **our** build, driven from the Linux Pi -- is
 scripted as `scripts/install-ours-droidian.sh`. It asserts it is talking to a device in
 `recovery`, removes the old porter install, pushes the api30 rootfs, runs the fsck /
 resize / fsck, makes the symlink, and finally returns to the bootloader and restores
@@ -66,8 +66,8 @@ checked first.
 unmodified fails at that step.
 
 The first flash (2026-08-26) skipped the resize for that reason and did not boot. That
-skip is the leading hypothesis for the failure — Droidian appears to expect the rootfs
-grown to 32G rather than left at the raw 7.5GB image size — so the resize must not be
+skip is the leading hypothesis for the failure -- Droidian appears to expect the rootfs
+grown to 32G rather than left at the raw 7.5GB image size -- so the resize must not be
 skipped again.
 
 A **statically linked aarch64 `resize2fs`** is now staged next to the images at
@@ -95,13 +95,13 @@ tar xf e2fsprogs-1.47.2.tar.gz && mkdir -p e2fsprogs-1.47.2/build && cd e2fsprog
 make -j4 libs && make -j4 -C resize resize2fs && make -j4 -C e2fsck e2fsck
 ```
 
-If recovery turns out to ship its own working `resize2fs`, the pushed copy is harmless —
+If recovery turns out to ship its own working `resize2fs`, the pushed copy is harmless --
 the procedure above calls `/data/resize2fs` by absolute path, so it never depends on
 which one `PATH` resolves to.
 
 ## Attempt log
 
-### 2026-08-26 — Nonta72 `Droidian-beta`, did NOT boot
+### 2026-08-26 -- Nonta72 `Droidian-beta`, did NOT boot
 
 Ran the sequence above **with the resize step skipped**, because the upstream tarball is
 missing the `resize2fs` binary its own script pushes.
@@ -115,20 +115,20 @@ What went right:
   loaded and the kernel started.
 
 What went wrong: black screen after the logo, then the device **disappeared from USB
-entirely** — checked by USB product name across the whole bus on the flash host, not just
-for a "Nothing Phone" entry — and RNDIS `172.16.42.1` never answered. Still absent as of
+entirely** -- checked by USB product name across the whole bus on the flash host, not just
+for a "Nothing Phone" entry -- and RNDIS `172.16.42.1` never answered. Still absent as of
 2026-08-26 20:40Z. In that state there is no remote route to the device at all: it cannot
 be read, rebooted or rolled back until it enumerates again.
 
 **Leading hypothesis: the skipped resize.** That is the one documented step that was not
-performed, and it is now fixed rather than worked around — see the static binaries above.
+performed, and it is now fixed rather than worked around -- see the static binaries above.
 Retry the full sequence *including* the resize before concluding the build is bad.
 
 **To get the device back:** hold Power ~10s to force it off, then Power + Volume Down for
 fastboot. The bootloader is unlocked and no partition layout was changed, so fastboot is
 always reachable by key combo.
 
-### 2026-08-26 (second attempt) — resize performed, still no boot, but the failure MOVED
+### 2026-08-26 (second attempt) -- resize performed, still no boot, but the failure MOVED
 
 Retried without re-flashing anything and without re-pushing the rootfs, so the **only
 variable changed was the resize**. Findings, all verified on-device rather than assumed:
@@ -137,7 +137,7 @@ variable changed was the resize**. Findings, all verified on-device rather than 
   Combined with the binary being absent from the tarball, this means *nobody* following
   `Flash_on_Linux.sh` unmodified has ever had the resize succeed. The tarball contains
   exactly five files: the two flash scripts, `boot.img`, `vendor_boot.img`, `rootfs.img`.
-- **The static aarch64 binaries run natively in Android recovery** — both report
+- **The static aarch64 binaries run natively in Android recovery** -- both report
   `1.47.2` when executed there. This is what the static linking was for.
 - **The rootfs had been mounted and written to, then cut off uncleanly**: the pre-resize
   `e2fsck` found and fixed an inode on the corrupted orphan list. Together with
@@ -150,14 +150,14 @@ variable changed was the resize**. Findings, all verified on-device rather than 
   modifications, usage down to 21%.
 
 **Result: it is a REBOOT LOOP** (observed directly on the device). During the loop the
-phone brings up **no USB whatsoever** — 90 seconds of cleared `dmesg` on a Linux USB host
-recorded zero USB events — so there is no channel to read the journal through while it
+phone brings up **no USB whatsoever** -- 90 seconds of cleared `dmesg` on a Linux USB host
+recorded zero USB events -- so there is no channel to read the journal through while it
 loops. Earlier readings of "USB appears then dies" were the loop cycling, not a gadget
 failing.
 
 Do not leave it looping: `spacewar` is A/B, and a slot that keeps failing eventually gets
-marked unbootable by the bootloader. That is not unrecoverable — fastboot is always
-reachable by key combo — but there is nothing to gain. Force it off with a ~10s Power
+marked unbootable by the bootloader. That is not unrecoverable -- fastboot is always
+reachable by key combo -- but there is nothing to gain. Force it off with a ~10s Power
 hold, then Power + Volume Down.
 
 **The failure did change shape.** After the first attempt the device exposed *no USB whatsoever*.
@@ -173,11 +173,11 @@ authorisation prompt cannot be accepted on a device whose display never comes up
 > `gadget`. On this flash host a "UVC+UAC_MICROPHONE Composite Gadget" matches and reads
 > as a false positive. Match on `A063`, on the serial, or on vendor `0x18D1`.
 
-## Diagnostic hosts — read before trusting any "no RNDIS" result
+## Diagnostic hosts -- read before trusting any "no RNDIS" result
 
 **macOS cannot speak RNDIS.** It ships no RNDIS driver at all (`kextstat | grep -c rndis`
 returns 0 on the flash host). Droidian's primary debug channel is SSH over USB at
-`172.16.42.1`, carried by an RNDIS gadget — so **every "RNDIS does not answer" check run
+`172.16.42.1`, carried by an RNDIS gadget -- so **every "RNDIS does not answer" check run
 from the Mac Mini was meaningless**, including the ones that were recorded as evidence
 that the device was dead. A Droidian that booted perfectly would look identical from macOS.
 
@@ -204,7 +204,7 @@ its USB serial, so the taOSusb Pi's NCM gadget is never caught), and
 default route and no DNS. `pmos/host/test_handset_usb_host.py` holds the rule, the profile
 and the presence check to one name and one subnet.
 
-### Ask `scripts/check-device-presence.sh` — do not reassemble the check by hand
+### Ask `scripts/check-device-presence.sh` -- do not reassemble the check by hand
 
 Run it **on the Linux USB host** (omarchy since 2026-10, the Pi before) after any reboot or flash. It is one name that
 replaces a pipeline that was being rewritten from memory every session, and it exits on a
@@ -219,7 +219,7 @@ scripts/check-device-presence.sh
 #  5 EDL          -- 05c6:9008, emergency download mode. Stop.
 ```
 
-**Why it exists — `tsk-wtc2zn`.** A freshness pass checked presence with
+**Why it exists -- `tsk-wtc2zn`.** A freshness pass checked presence with
 `ip -o link | grep -ci "usb\|rndis"` and got **3**. All three were false: `ptusb0` (the
 Pi's own USB gadget) and the Incus bridges `incusbr0` / `incusbr-999`, every one
 NO-CARRIER and state DOWN. An RNDIS link up on this host is the strongest evidence there
@@ -229,7 +229,7 @@ fastboot=0 / adb=0 / lsusb=0.
 
 So the script matches interface names **exactly** (`usb0`, `usb1`, `rndis0`, `rndis1`),
 requires a **carrier**, and requires `ping 172.16.42.1` to **answer** before it will say
-the phone is present — the link is the medium, not the device. It keeps fastboot, adb and
+the phone is present -- the link is the medium, not the device. It keeps fastboot, adb and
 lsusb as cross-checks and reports **disagreement** loudly instead of picking a winner:
 `lsusb` seeing a device that `fastboot` cannot is the udev-permissions case, and it must
 never read as "the phone is not plugged in".
@@ -237,7 +237,7 @@ never read as "the phone is not plugged in".
 A missing instrument yields **INCOMPLETE, never ABSENT**. Reporting an absent phone
 because `fastboot` is not installed is the same defect one level up.
 
-Two things it deliberately does not do. It does not run `fastboot` under `sudo` — that
+Two things it deliberately does not do. It does not run `fastboot` under `sudo` -- that
 would make it unrunnable non-interactively, and the permissions case surfaces as a
 disagreement anyway. And its `lsusb` id list (`18d1:`, `2d95:`) is **unverified against
 the real device**, so no ABSENT verdict rests on it; confirm those ids the first time
@@ -251,7 +251,7 @@ scripts/selftest-device-presence-mutants.py  # 12 defects, each must turn a stat
 ```
 
 The harness seals `PATH` to a directory of stubs, so it can reach the states hardware
-cannot be made to produce on demand — including the PRESENT case, the EDL case and every
+cannot be made to produce on demand -- including the PRESENT case, the EDL case and every
 disagreement. Its absent fixture is the **real** `ip -o link` from the Pi, and it asserts
 that the original `grep -ci "usb\|rndis"` still returns 3 against that fixture, so the
 regression is provably still being tested rather than quietly drifting honest.
@@ -263,19 +263,19 @@ Also note, from the same session:
   route. Do not reach for it expecting a shell.
 - Stock recovery lands on the AOSP "No command" screen. Press and hold Power, then tap
   Volume Up, to reach the menu. Its `adb` is in the `unauthorized` state, and neither the
-  Mac's March key nor a freshly generated Pi key changes that — both were tried and both
+  Mac's March key nor a freshly generated Pi key changes that -- both were tried and both
   stay `unauthorized`, so this is not a stale-key problem.
   **Correction (2026-08-26 late):** the earlier claim that "the authorisation prompt
   cannot be accepted on a device whose display never comes up" was wrong, and it was
-  self-refuting — the "No command" screen was itself *read off that display*. The dead
+  self-refuting -- the "No command" screen was itself *read off that display*. The dead
   display is a **Droidian boot** symptom; stock recovery renders its own UI perfectly.
   The prompt therefore can be accepted, but it needs someone at the device.
 
-## Recovery lives in the SLOT, not in a partition — this is why recovery "broke"
+## Recovery lives in the SLOT, not in a partition -- this is why recovery "broke"
 
 `spacewar` has **no `recovery` partition at all**. The full partition list from
 `fastboot getvar all` contains `boot_a/_b`, `vendor_boot_a/_b`, `dtbo_a/_b`,
-`vbmeta_a/_b`, `vbmeta_system_a/_b` and a single un-slotted `userdata` — and no
+`vbmeta_a/_b`, `vbmeta_system_a/_b` and a single un-slotted `userdata` -- and no
 `recovery`. This is a GKI Android 11 layout: recovery is the generic ramdisk in
 `boot` plus a recovery fragment in `vendor_boot`, so **`fastboot reboot recovery`
 boots whatever is in the ACTIVE slot.**
@@ -283,10 +283,10 @@ boots whatever is in the ACTIVE slot.**
 Consequences, verified on-device 2026-08-26:
 
 - Slot **B is still stock** (`slot-successful:b: yes`, never flashed). `set_active b`
-  then `fastboot reboot recovery` reaches **stock Android recovery** — confirmed, the
+  then `fastboot reboot recovery` reaches **stock Android recovery** -- confirmed, the
   device came up as `adb ... recovery` within 20s.
 - Slot **A holds our Droidian images**, whose ramdisk has no recovery mode. On slot A,
-  `fastboot reboot recovery` simply returns to the bootloader — confirmed, reproduced.
+  `fastboot reboot recovery` simply returns to the bootloader -- confirmed, reproduced.
 
 **So `fastboot reboot recovery` failing after our flash was caused by `set_active a`,
 not by our `vbmeta.img`.** The checkpoint's suspicion that the 4096-byte vbmeta was
@@ -299,7 +299,7 @@ Practical rule: **do the `/data` work from slot B, boot the system from slot A.*
 Always `fastboot set_active a` before rebooting to system, or the phone boots stock
 Android and will treat the Droidian `/data` as a corrupt Android `/data`.
 
-### And it is not the boot path either — our vbmeta already disables verification
+### And it is not the boot path either -- our vbmeta already disables verification
 
 The one variable the recovery finding left untested was whether our `vbmeta.img` could
 still be breaking the **boot** path. It cannot. Decoding the AVB header of the staged
@@ -324,8 +324,8 @@ Two things follow, and they close the question:
   Those flags set exactly bits 0 and 1 of this field, which are already set. The result
   would be byte-identical.
 - **"Skip vbmeta like the porter does" is not available and would not help.** The
-  porter's bundle ships **no vbmeta at all** — `beta/Flash_on_Linux.sh` flashes only
-  `vendor_boot.img` and `boot.img` — and no stock vbmeta dump exists on any host here,
+  porter's bundle ships **no vbmeta at all** -- `beta/Flash_on_Linux.sh` flashes only
+  `vendor_boot.img` and `boot.img` -- and no stock vbmeta dump exists on any host here,
   so there is nothing to restore. The porter's procedure works *because* the bootloader
   is unlocked, which is the same permissive state our flags give us.
 
@@ -333,7 +333,7 @@ So the RESUME checkpoint's "one remaining untried variable" is spent. If the pre
 `/data` flash still reboot-loops, vbmeta is not the reason to keep going, and
 `tsk-q3rkpx` (LineageOS / Android Device Owner) is the answer Jay pre-authorised.
 
-## Slots — check them before and after every flash
+## Slots -- check them before and after every flash
 
 `spacewar` is A/B and the bootloader will quietly move the goalposts under you.
 
@@ -364,10 +364,10 @@ fastboot set_active a
 fastboot getvar current-slot     # confirm it really moved
 ```
 
-Check these variables again after any boot failure — a loop that "just fails" may in fact
+Check these variables again after any boot failure -- a loop that "just fails" may in fact
 have moved you to the other slot partway through.
 
-## Prebuilt `/data` route — no on-device shell at all (2026-08-26)
+## Prebuilt `/data` route -- no on-device shell at all (2026-08-26)
 
 **Why this exists.** Stock recovery on `spacewar` shows **no adb authorisation prompt**.
 Confirmed at the device: recovery was reached, `adb` sat at `unauthorized`, both the
@@ -407,7 +407,7 @@ What the script does, and why each part matters:
   The check that proves the stop fires is `scripts/check-image-release.sh`.
 - **Builds a 40G filesystem into a 226GiB partition** (`partition-size:userdata` is
   `0x388D5D3000` = 226.21 GiB). That is deliberate: it keeps the write small and fast.
-  `/data` must be grown to fill the partition after first boot — carded, do not forget it.
+  `/data` must be grown to fill the partition after first boot -- carded, do not forget it.
 
 `max-download-size` is `0x30000000` (768 MiB), so fastboot chunks the image by itself; no
 `img2simg` is required.
@@ -431,7 +431,7 @@ fastboot flash vendor_boot <UT vendor_boot.img>
 
 | Build | What | Use |
 |---|---|---|
-| **Nonta72 `Droidian-beta`** | The porter's own, Oct 2025. `boot.img` + `vendor_boot.img` + 7.5GB ext4 `rootfs.img`. | **Flash first** — proves the device runs Droidian and gives a known-good baseline. |
+| **Nonta72 `Droidian-beta`** | The porter's own, Oct 2025. `boot.img` + `vendor_boot.img` + 7.5GB ext4 `rootfs.img`. | **Flash first** -- proves the device runs Droidian and gives a known-good baseline. |
 | **Ours** | Our built kernel (`boot.img`/`vendor_boot`/`vbmeta`/`recovery`, Halium 11) + Droidian generic api30 rootfs. | Swap in on top of a working baseline, so a failure is diagnosable. |
 
 Flashing the reference first is deliberate: if our build fails to boot, we would not

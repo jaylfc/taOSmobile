@@ -25,11 +25,11 @@ and runs as the session user (no `User=` line).
 
 The unit inherits the Plasma session environment, which must provide:
 
-* `XDG_RUNTIME_DIR` — the pidfile and input stamp live under it
-* `WAYLAND_DISPLAY` — the KWin/Wayland display the daemon talks to
-* the user D-Bus bus (`busctl --user`) — lock state via
+* `XDG_RUNTIME_DIR` -- the pidfile and input stamp live under it
+* `WAYLAND_DISPLAY` -- the KWin/Wayland display the daemon talks to
+* the user D-Bus bus (`busctl --user`) -- lock state via
   `org.freedesktop.ScreenSaver.GetActive`
-* `graphical-session.target` — the target that imports the above and starts the unit
+* `graphical-session.target` -- the target that imports the above and starts the unit
 
 It is not a system service: do not put it in `/etc/systemd/system` or enable it with
 the system `systemctl`.

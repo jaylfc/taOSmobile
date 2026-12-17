@@ -125,7 +125,7 @@ python3 scripts/check_doc_gate.py diff-gate --staged  # Layer B, pre-commit
 bash scripts/install-git-hooks.sh                     # wire it to pre-commit
 ```
 
-- **Layer A0 (liveness)** — refuses to let the gate pass by measuring nothing.
+- **Layer A0 (liveness)** -- refuses to let the gate pass by measuring nothing.
   Config that names a tree, a doc or a rule target this repo does not have is
   an error, not coverage: the token regex would match nothing and Layer A would
   be green forever. A gate that cannot fail is worse than no gate, because it
@@ -133,15 +133,15 @@ bash scripts/install-git-hooks.sh                     # wire it to pre-commit
   `.md` in the repo must be named in `referenced_paths_scan` or declared in
   `unscanned_paths`, because Layer A's coverage is a hand-maintained list and
   without this it shrank silently every time someone added a doc and forgot.
-- **Layer A (invariants)** — every `scripts/`, `docs/`, `droidian/`, `kiosk/`, `pmos/`
+- **Layer A (invariants)** -- every `scripts/`, `docs/`, `droidian/`, `kiosk/`, `pmos/`
   or `bridge/` path named in the doc set must exist on disk. This is what
   catches a procedure doc still pointing at a renamed script.
-- **Layer B (diff-gate)** — path→doc rules. A rule fires only on a *structural*
+- **Layer B (diff-gate)** -- path→doc rules. A rule fires only on a *structural*
   change (a file added or deleted, never a plain edit), because a noisy gate
   gets switched off. Satisfy it by editing one of the docs the rule names, or
   by explaining yourself in a `Docs-Reviewed: <why>` commit trailer.
 
-Rules live in `docs/doc-gate.toml` and are data — cover a new area by adding a
+Rules live in `docs/doc-gate.toml` and are data -- cover a new area by adding a
 `[[rules]]` entry, not by editing the script. CI
 (`.github/workflows/doc-gate.yml`) is authoritative on push and PR, so
 `git commit --no-verify` skips the hook but not the gate.
@@ -150,18 +150,18 @@ Rules live in `docs/doc-gate.toml` and are data — cover a new area by adding a
 
 Found while bringing taOS up on the device:
 
-- [taOS#2080](https://github.com/jaylfc/taOS/issues/2080) — installed package
+- [taOS#2080](https://github.com/jaylfc/taOS/issues/2080) -- installed package
   cannot serve the SPA; `static/` is not shipped as package data.
-- [taOS#2081](https://github.com/jaylfc/taOS/issues/2081) — login is impossible
+- [taOS#2081](https://github.com/jaylfc/taOS/issues/2081) -- login is impossible
   once a session cookie exists: a server-rendered form cannot send
   `X-CSRF-Token`.
-- [taOS#2082](https://github.com/jaylfc/taOS/issues/2082) — SPA renders blank in
+- [taOS#2082](https://github.com/jaylfc/taOS/issues/2082) -- SPA renders blank in
   system webviews; the bundle calls `Object.hasOwn`/`structuredClone`
   (Chromium 93/98).
 
 ## Hardware notes
 
-Findings from the device are in `docs/device-notes.md` — including that
+Findings from the device are in `docs/device-notes.md` -- including that
 `/home/phablet` ships world-writable and root-owned, which makes sshd's
 `StrictModes` silently reject every key.
 
@@ -170,7 +170,7 @@ is already solved upstream in an open draft PR against the same kernel fork this
 device runs; the speakers need two properties per amp (`sound-name-prefix` and
 `sound-channel`), testable by editing the dtb on `/boot` and rebooting rather
 than by flashing anything. The microphone is genuinely open. There is no
-headphone jack — Bluetooth audio already works.
+headphone jack -- Bluetooth audio already works.
 
 Reflashable checkpoint images of the phone (what `fastboot flash userdata`
 actually covers, how to take one, how to restore) are in

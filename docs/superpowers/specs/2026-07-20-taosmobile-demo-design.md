@@ -1,4 +1,4 @@
-# taOSmobile demo — design
+# taOSmobile demo -- design
 
 **Status:** Approved 2026-07-20.
 **Device:** Nothing Phone (1) (SM7325, 12GB RAM) running Ubuntu Touch (Halium-based).
@@ -31,7 +31,7 @@ Turn the Ubuntu Touch phone into a first-class taOS surface and cluster node for
 
 ## Components
 
-### 1. Shell app — `shell/` (this repo)
+### 1. Shell app -- `shell/` (this repo)
 
 Ubuntu Touch Click package built with `clickable`.
 
@@ -41,18 +41,18 @@ Ubuntu Touch Click package built with `clickable`.
 - AppArmor: `unconfined` template; sideload only (`clickable install` / adb). Not OpenStore-eligible and not intended to be.
 - UT lock screen, notifications, and incoming-call UI are untouched because this is an ordinary foreground app.
 
-### 2. Hardware bridge — `bridge/` (this repo)
+### 2. Hardware bridge -- `bridge/` (this repo)
 
 Rust daemon (`taosd-bridge`), running on the UT host (not Libertine) as a `phablet` systemd user service.
 
 - **Stack:** `tokio`, `zbus`, `tokio-tungstenite`, `serde`, TOML config at `~/.config/taosd-bridge/config.toml` (`controller_url`, `device_token`).
-- **System bus:** oFono — enumerate modems via `org.ofono.Manager.GetModems` (do not hardcode `/ril_0`); subscribe to `MessageManager.IncomingMessage`; send via `MessageManager.SendMessage`. UPower — battery percent/charging from the display device.
-- **Session bus:** dial via UT telephony-service. Exact interface to be confirmed by on-device introspection (see Validation). Fallback if unusable: `url-dispatcher` with a `tel:` URI (opens UT dialer pre-filled; one extra confirm tap — acceptable for the demo).
+- **System bus:** oFono -- enumerate modems via `org.ofono.Manager.GetModems` (do not hardcode `/ril_0`); subscribe to `MessageManager.IncomingMessage`; send via `MessageManager.SendMessage`. UPower -- battery percent/charging from the display device.
+- **Session bus:** dial via UT telephony-service. Exact interface to be confirmed by on-device introspection (see Validation). Fallback if unusable: `url-dispatcher` with a `tel:` URI (opens UT dialer pre-filled; one extra confirm tap -- acceptable for the demo).
 - **Backend abstraction:** telephony access sits behind a provider trait (`OfonoTelephony` now; `ModemManagerTelephony` slot for future mainline devices).
 - **Uplink:** one outbound WebSocket to the controller, `Authorization: Bearer <device_token>` on the handshake. Registers as a worker, then speaks the message protocol below. Reconnect with exponential backoff (1s → 60s cap); re-register on reconnect.
 - **Build:** cross-compiled `aarch64-unknown-linux-gnu` compatible with the UT base's glibc (Focal = 2.31). Deployed to `~/bin`, unit file `taosd-bridge.service` (`WantedBy=default.target`).
 
-### 3. Server side — tinyagentos repo (taOS-dev work package)
+### 3. Server side -- tinyagentos repo (taOS-dev work package)
 
 1. Accept capability strings `sms`, `dial`, `battery` in worker registration; surface them in the fleet view.
 2. **SMS channel type** in taOS talk: one channel per peer E.164 number, auto-created on first inbound message, titled with the number (contact names out of scope). Outbound messages on an `sms` channel route to a connected worker advertising `sms`. If none is connected: queue, and mark the channel "phone unreachable".
@@ -69,7 +69,7 @@ The Python inference worker keeps running in Libertine and registers separately.
 
 This section is the handoff brief for taOS-dev. Transport and registration reuse the existing worker protocol; only the payloads below are new.
 
-**Registration** — standard `WorkerInfo` with:
+**Registration** -- standard `WorkerInfo` with:
 
 ```json
 {
@@ -87,7 +87,7 @@ This section is the handoff brief for taOS-dev. Transport and registration reuse
 | `sms.incoming` | `{ "from": "<E.164>", "body": "<text>", "received_at": "<ISO8601>" }` |
 | `sms.send_result` | `{ "client_ref": "<uuid>", "ok": true \| false, "error": "<string?>" }` |
 | `call.dial_result` | `{ "client_ref": "<uuid>", "ok": true \| false, "error": "<string?>" }` |
-| `battery.status` | `{ "percent": 0-100, "charging": true \| false }` — on change and every 60s |
+| `battery.status` | `{ "percent": 0-100, "charging": true \| false }` -- on change and every 60s |
 
 **Controller → bridge messages:**
 
@@ -116,7 +116,7 @@ Every controller→bridge request carries a `client_ref`; the bridge always answ
 
 The single biggest unknown is the exact DBus shape on this specific UT image. Before writing bridge code against it, run an on-device introspection pass over SSH and record results in `docs/device-notes.md`:
 
-1. `busctl list` (system + `--user`) — confirm oFono, UPower, telephony-service names.
+1. `busctl list` (system + `--user`) -- confirm oFono, UPower, telephony-service names.
 2. Introspect the oFono modem object; confirm `MessageManager` exists and `IncomingMessage` fires on a real inbound SMS (`dbus-monitor`).
 3. Confirm `SendMessage` sends a real SMS.
 4. Introspect telephony-service; attempt a dial. If unusable → adopt the `url-dispatcher tel:` fallback and record it.
@@ -124,7 +124,7 @@ The single biggest unknown is the exact DBus shape on this specific UT image. Be
 
 ## Development workflow
 
-All on-device work happens over SSH (Wi-Fi) — no USB/adb required. One-time setup on the phone: add the dev machine's public key to `~/.ssh/authorized_keys` and enable SSH (`android-gadget-service enable ssh` or UT Tweak Tool). Then: bridge binary + unit file deploy via `scp`; the Click app deploys via `clickable install --ssh`; validation and Libertine setup run in SSH sessions. During dev sessions keep the phone plugged in with suspend disabled (or hold `powerd-cli active`) — UT suspend drops Wi-Fi and kills SSH. The phone is addressed only by a `taosphone` alias in `~/.ssh/config`; no device IPs in the repo.
+All on-device work happens over SSH (Wi-Fi) -- no USB/adb required. One-time setup on the phone: add the dev machine's public key to `~/.ssh/authorized_keys` and enable SSH (`android-gadget-service enable ssh` or UT Tweak Tool). Then: bridge binary + unit file deploy via `scp`; the Click app deploys via `clickable install --ssh`; validation and Libertine setup run in SSH sessions. During dev sessions keep the phone plugged in with suspend disabled (or hold `powerd-cli active`) -- UT suspend drops Wi-Fi and kills SSH. The phone is addressed only by a `taosphone` alias in `~/.ssh/config`; no device IPs in the repo.
 
 ## Testing
 
@@ -134,14 +134,14 @@ All on-device work happens over SSH (Wi-Fi) — no USB/adb required. One-time se
 
 ## Out of scope (demo)
 
-Answering calls inside taOS (native UT UI handles inbound), MMS, contacts/name resolution, native call-history import, cellular-data sharing (file as a follow-up tinyagentos issue — the capability framing already covers it), push/wake when the shell app is closed, Click confinement, OpenStore distribution, merging bridge+worker node identity, dynamic auth (#737 proper).
+Answering calls inside taOS (native UT UI handles inbound), MMS, contacts/name resolution, native call-history import, cellular-data sharing (file as a follow-up tinyagentos issue -- the capability framing already covers it), push/wake when the shell app is closed, Click confinement, OpenStore distribution, merging bridge+worker node identity, dynamic auth (#737 proper).
 
 ## Risks
 
-- **telephony-service DBus is undocumented** — mitigated by the validation pass and the `url-dispatcher tel:` fallback.
-- **oFono object paths vary by device** — mitigated by `GetModems` enumeration.
-- **Screen blanking / suspend during demo** — UT may kill the Libertine worker or blank mid-demo; run plugged in with display timeout maxed. (#797 open question 2 tracks the real fix.)
-- **glibc mismatch on the bridge binary** — build against ≤ 2.31; verify with `ldd` on device before demo day.
+- **telephony-service DBus is undocumented** -- mitigated by the validation pass and the `url-dispatcher tel:` fallback.
+- **oFono object paths vary by device** -- mitigated by `GetModems` enumeration.
+- **Screen blanking / suspend during demo** -- UT may kill the Libertine worker or blank mid-demo; run plugged in with display timeout maxed. (#797 open question 2 tracks the real fix.)
+- **glibc mismatch on the bridge binary** -- build against ≤ 2.31; verify with `ldd` on device before demo day.
 
 ## Repo layout
 

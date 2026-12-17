@@ -3,10 +3,10 @@
 Droidian device adaptation for the Nothing Phone (1) (spacewar, SM7325).
 
 Two packages:
-- `adaptation-nothing-spacewar` — metapackage; depends on
+- `adaptation-nothing-spacewar` -- metapackage; depends on
   `linux-bootimage-nothing-spacewar`, `adaptation-hybris-api30-phone`
   (Halium 11 = api30), and the configs package.
-- `adaptation-nothing-spacewar-configs` — device-node udev rules
+- `adaptation-nothing-spacewar-configs` -- device-node udev rules
   (`etc/udev/rules.d/70-spacewar.rules`, Qualcomm pattern) and hostname.
 
 **Minimum-viable-to-boot tier.** Enough to reach a shell with correct /dev
