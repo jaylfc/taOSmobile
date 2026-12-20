@@ -22,6 +22,7 @@
 set -eu
 src=${1:?usage: build-bundle.sh <src> <stage>}
 stage=${2:?usage: build-bundle.sh <src> <stage>}
+here=$(dirname "$(readlink -f "$0")")
 P=/opt/taos/phone
 T=$stage$P
 apps="taos-messages taos-decisions taos-projects taos-agents taos-notifications taos-dashboard taos-settings taos-store taos-task"
@@ -112,6 +113,6 @@ if [ -d "$src/native/apps/icons" ]; then
 fi
 
 # 7. manifest
-sh "$(dirname "$0")/write-version.sh" "$src" "$T/VERSION"
+sh "$here/write-version.sh" "$src" "$T/VERSION"
 ( cd "$stage" && find . -type f | sort ) > "$T/MANIFEST"
 echo "bundle: $(du -sh "$T" | cut -f1) in $T, $(wc -l < "$T/MANIFEST") files"
