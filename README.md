@@ -148,6 +148,11 @@ Rules live in `docs/doc-gate.toml` and are data -- cover a new area by adding a
 (`.github/workflows/doc-gate.yml`) is authoritative on push and PR, so
 `git commit --no-verify` skips the hook but not the gate.
 
+## Changelog
+
+Every PR that changes something a user or operator can see adds an entry under
+[Unreleased] in [CHANGELOG.md](CHANGELOG.md).
+
 ## Upstream issues filed
 
 Found while bringing taOS up on the device:
