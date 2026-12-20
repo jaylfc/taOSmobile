@@ -6,13 +6,14 @@ Run: python3 -m pytest -q -p no:cacheprovider pmos/native-apps
 from __future__ import annotations
 
 import os
-import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "pmos" / "native-apps" / "write-version.sh"
 BUNDLE = ROOT / "pmos" / "native-apps" / "build-bundle.sh"
+INSTALL = ROOT / "pmos" / "native-apps" / "install-bundle.sh"
 
 # No inherited GIT_* (a git hook exports GIT_DIR): fixtures must touch only their own repo.
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -130,21 +131,66 @@ def test_two_qt_files_ambiguous(tmp_path: Path) -> None:
     assert out.read_text() == f"taos_native_sha={sha}\nqt=ambiguous\nmesa=unknown\n"
 
 
-def test_manifest_trap_version_is_a_bundle_path() -> None:
-    # build-bundle.sh must write VERSION ($T/VERSION) before MANIFEST so the
-    # manifest lists VERSION as a normal bundle path; install-bundle.sh reads
-    # MANIFEST line by line and every line must be a file path.
+def step7_lines() -> list[str]:
+    """The real build-bundle.sh text that writes VERSION and MANIFEST: the here=, P= and T= lines,
+    then everything from '# 7. manifest' up to the final echo."""
     lines = BUNDLE.read_text().splitlines()
-    invocations = [
-        (i, line)
-        for i, line in enumerate(lines)
-        if line.strip() and not line.lstrip().startswith("#") and "write-version.sh" in line
-    ]
-    assert len(invocations) == 1, invocations
-    idx, line = invocations[0]
-    argv = shlex.split(line, posix=False)
-    assert argv[-2:] == ['"$src"', '"$T/VERSION"'], argv
-    # VERSION is inside the tree MANIFEST walks only because T is under stage.
-    assert 'T=$stage$P' in [l.strip() for l in lines], "T must be $stage$P"
-    manifest_idx = next(i for i, l in enumerate(lines) if '> "$T/MANIFEST"' in l)
-    assert idx < manifest_idx, (idx, manifest_idx)
+
+    def index_of(prefix: str) -> int:
+        found = [i for i, l in enumerate(lines) if l.startswith(prefix)]
+        assert len(found) == 1, f"build-bundle.sh: expected one line starting {prefix!r}, got {len(found)}"
+        return found[0]
+
+    picked = [lines[index_of(p)] for p in ("here=", "P=", "T=")]
+    return picked + lines[index_of("# 7. manifest"):index_of('echo "bundle:')]
+
+
+def run_step7(tmp_path: Path, through_symlink: bool = False) -> tuple[Path, list[str]]:
+    """Run step 7 beside a copy of write-version.sh; return the stage and the MANIFEST lines."""
+    real = tmp_path / "real"
+    real.mkdir()
+    script = real / "step7.sh"
+    script.write_text("\n".join(["set -eu", "src=$1", "stage=$2", *step7_lines()]) + "\n")
+    shutil.copy2(SCRIPT, real / "write-version.sh")
+    if through_symlink:
+        link = tmp_path / "elsewhere" / "step7.sh"
+        link.parent.mkdir()
+        link.symlink_to(script)
+        script = link
+    src = tmp_path / "src"
+    make_git_repo(src)
+    stage = tmp_path / "stage"
+    (stage / "opt" / "taos" / "phone").mkdir(parents=True)
+    res = subprocess.run(["sh", str(script), str(src), str(stage)], capture_output=True, text=True, env=CLEAN_ENV)
+    assert res.returncode == 0, res.stderr
+    return stage, (stage / "opt" / "taos" / "phone" / "MANIFEST").read_text().splitlines()
+
+
+def test_version_is_written_and_listed_in_the_manifest(tmp_path: Path) -> None:
+    stage, manifest = run_step7(tmp_path)
+    assert (stage / "opt/taos/phone/VERSION").is_file()
+    assert "./opt/taos/phone/VERSION" in manifest
+
+
+def test_build_bundle_finds_write_version_through_a_symlink(tmp_path: Path) -> None:
+    stage, manifest = run_step7(tmp_path, through_symlink=True)
+    assert (stage / "opt/taos/phone/VERSION").is_file()
+    assert "./opt/taos/phone/VERSION" in manifest
+
+
+def test_every_manifest_line_names_a_file_in_the_stage(tmp_path: Path) -> None:
+    # install-bundle.sh reads MANIFEST line by line, so a line that is not a path breaks it.
+    stage, manifest = run_step7(tmp_path)
+    assert manifest
+    for line in manifest:
+        assert line.startswith("./") and (stage / line).is_file(), line
+
+
+def test_install_bundle_never_treats_version_as_a_system_file(tmp_path: Path) -> None:
+    # install-bundle.sh copies or removes what is left after this filter, outside the bundle directory.
+    pattern = r"^\./opt/taos/phone/"
+    assert f'grep -v "{pattern}"' in INSTALL.read_text()
+    _, manifest = run_step7(tmp_path)
+    wrapper = "./usr/local/bin/taos-example"
+    res = subprocess.run(["grep", "-v", pattern], input="\n".join([*manifest, wrapper]) + "\n", capture_output=True, text=True)
+    assert res.stdout.splitlines() == [wrapper]
