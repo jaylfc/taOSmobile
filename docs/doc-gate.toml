@@ -94,6 +94,8 @@ unscanned_paths = [
   # domain), sherpa-onnx and espeak-ng names on-device paths, upstream URLs and
   # upstream repos' files (sherpa-onnx's cmake/), none of which are in this repo.
   "pmos/voice/NOTICE-TTS.md",
+  # CHANGELOG.md is history and may name files that were later removed.
+  "CHANGELOG.md",
 ]
 
 # Build outputs that are gitignored, so they are absent from a fresh clone and
