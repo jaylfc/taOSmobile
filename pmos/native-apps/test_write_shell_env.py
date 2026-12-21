@@ -10,6 +10,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = ROOT / "pmos" / "native-apps" / "write-shell-env.sh"
 INSTALL = ROOT / "pmos" / "native-apps" / "install-bundle.sh"
@@ -23,9 +25,9 @@ HEADER = (
 URL_GOOD = "https://controller.example:6969"
 
 
-def run_env(file: Path, *extra: str) -> subprocess.CompletedProcess:
+def run_env(file: Path, *extra: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     args = [str(SCRIPT), str(file), *extra]
-    return subprocess.run(args, capture_output=True, text=True)
+    return subprocess.run(args, capture_output=True, text=True, env=env)
 
 
 def test_missing_file_no_flag_warns_and_writes_phone_chrome(tmp_path: Path) -> None:
@@ -43,7 +45,7 @@ def test_missing_parent_directory_is_created(tmp_path: Path) -> None:
     file = tmp_path / "does-not-exist" / "shell.env"
     res = run_env(file, "--controller-url", URL_GOOD)
     assert res.returncode == 0, res.stderr
-    assert file.read_text() == HEADER + "TAOS_PHONE_CHROME=1\n" f"TAOS_URL={URL_GOOD}\n"
+    assert file.read_text() == HEADER + "TAOS_PHONE_CHROME=1\n" + f"TAOS_URL={URL_GOOD}\n"
 
 
 def test_handset_12_16_fixture_keeps_the_two_keys_drops_comments(tmp_path: Path) -> None:
@@ -148,6 +150,24 @@ def test_idempotent_mode_0644_no_temp_left(tmp_path: Path) -> None:
     assert not leftovers, leftovers
 
 
+def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "mv"
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    file = tmp_path / "shell.env"
+    file.write_text("TAOS_URL=https://keeper.example\n")
+    before = file.read_bytes()
+    env = dict(os.environ)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    res = run_env(file, "--controller-url", "https://controller.example", env=env)
+    assert res.returncode != 0, res
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".write-shell-env.")]
+    assert not leftovers, leftovers
+    assert file.read_bytes() == before
+
+
 def run_install(stage: Path, *extra: str) -> subprocess.CompletedProcess:
     args = [str(INSTALL), str(stage), *extra]
     return subprocess.run(args, capture_output=True, text=True)
@@ -161,6 +181,7 @@ def test_install_bundle_uninstall_branch_touches_no_shell_env(tmp_path: Path) ->
     m = re.search(r"\n[ \t]*fi\b", text[start:])
     assert m, "uninstall branch is not closed by a fi line"
     fi = start + m.start() + 1  # index of the closing fi
+    assert "exit 0" in text[start:fi], "uninstall branch has no exit 0 before fi"
     end = text.rindex("exit 0", start, fi)
     assert end > start
     branch = text[start:end]
@@ -188,12 +209,12 @@ def test_install_bundle_write_env_before_copy(tmp_path: Path) -> None:
     text = INSTALL.read_text()
     assert "write-shell-env.sh" in text
     assert 'rm -rf "$P.new"' in text
-    write_idx = text.index("write-shell-env.sh")
+    write_idx = text.index('$here/write-shell-env.sh')
     copy_idx = text.index('rm -rf "$P.new"')
     assert write_idx < copy_idx, ("write-shell-env.sh", 'rm -rf "$P.new"')
 
 
-def test_write_shell_env_single_taos_url_with_flag(tmp_path: Path) -> None:
+def test_write_shell_env_two_taos_urls_with_flag_leave_one(tmp_path: Path) -> None:
     file = tmp_path / "shell.env"
     file.write_text(
         "TAOS_URL=https://first.example\nTAOS_URL=https://second.example\nTAOS_PHONE_CHROME=1\n"
@@ -205,6 +226,7 @@ def test_write_shell_env_single_taos_url_with_flag(tmp_path: Path) -> None:
     assert text.startswith(HEADER + f"TAOS_URL={URL_GOOD}\n"), text
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores 0555")
 def test_write_shell_env_readonly_directory_no_temp_left(tmp_path: Path) -> None:
     directory = tmp_path / "ro"
     directory.mkdir()
