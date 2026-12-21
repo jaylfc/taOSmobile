@@ -1,12 +1,14 @@
 #!/bin/sh
 # install-bundle.sh: install or remove the self-contained native taOS apps on the phone.
 #
-#   install-bundle.sh <staging root>     install (run as root on the handset)
-#   install-bundle.sh --uninstall        remove everything this installs: the ONE-COMMAND ROLLBACK
+#   install-bundle.sh <staging root> [--controller-url URL]  install (run as root on the handset)
+#   install-bundle.sh --uninstall                            remove everything this installs: the ONE-COMMAND ROLLBACK
 #
 # The staging root is what build-bundle.sh produced. Everything lands in /opt/taos/phone plus the
 # wrappers, .desktop files and icons under /usr/local listed in /opt/taos/phone/MANIFEST, so the
 # rollback removes exactly that list and touches nothing else (no system package, no Qt, no Mesa).
+# /etc/taos/shell.env is written on install and left in place on uninstall: taOS's desktop shell
+# (taos-shell-session) sources it too, so removing it here would break more than this bundle.
 set -eu
 P=/opt/taos/phone
 
@@ -22,7 +24,17 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-stage=${1:?usage: install-bundle.sh <staging root> | --uninstall}
+stage=${1:?usage: install-bundle.sh <staging root> [--controller-url URL] | --uninstall}
+shift
+controller_url=
+if [ "${1:-}" = "--controller-url" ]; then
+    shift
+    if [ $# -eq 0 ]; then
+        echo "install-bundle.sh: --controller-url needs a URL" >&2
+        exit 2
+    fi
+    controller_url=$1
+fi
 [ -r "$stage$P/MANIFEST" ] || { echo "no bundle at $stage$P" >&2; exit 1; }
 # refuse to overwrite anything under /usr/local that this bundle does not own (collected first:
 # an exit inside the while-pipeline would only leave its subshell)
@@ -41,4 +53,10 @@ mv "$P.new" "$P"
 grep -v "^\./opt/taos/phone/" "$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
     install -D -m "$(stat -c %a "$stage$f")" "$stage$f" "$f"
 done
+here=$(dirname "$(readlink -f "$0")")
+if [ -n "$controller_url" ]; then
+    "$here/write-shell-env.sh" /etc/taos/shell.env --controller-url "$controller_url" || exit $?
+else
+    "$here/write-shell-env.sh" /etc/taos/shell.env || exit $?
+fi
 echo "installed $P ($(du -sh "$P" | cut -f1)); rollback: $0 --uninstall"
