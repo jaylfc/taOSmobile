@@ -153,8 +153,11 @@ def test_idempotent_mode_0644_no_temp_left(tmp_path: Path) -> None:
 def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    mv_log = tmp_path / "mv.log"
     stub = bindir / "mv"
-    stub.write_text("#!/bin/sh\nexit 1\n")
+    # The stub records that it ran: a non-zero exit and no leftover temp are also
+    # what an exit before mktemp gives, so they alone never prove mv was reached.
+    stub.write_text('#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%s"\nexit 1\n' % mv_log)
     stub.chmod(0o755)
     file = tmp_path / "shell.env"
     file.write_text("TAOS_URL=https://keeper.example\n")
@@ -163,6 +166,10 @@ def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
     res = run_env(file, "--controller-url", "https://controller.example", env=env)
     assert res.returncode != 0, res
+    assert mv_log.exists(), ("the stub mv never ran", res)
+    calls = mv_log.read_text().splitlines()
+    assert len(calls) == 1, calls
+    assert calls[0].split()[0].startswith(str(tmp_path / ".write-shell-env.")), calls
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".write-shell-env.")]
     assert not leftovers, leftovers
     assert file.read_bytes() == before
