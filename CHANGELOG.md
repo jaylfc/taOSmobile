@@ -39,6 +39,7 @@ entry describes the state when its PR merged.
 - The taOS controller can now record the owner's model licence acceptance: the installer's sudoers adds `/usr/local/sbin/taos-llm accept --by *` beside `start` and `stop`, and `taos-llm accept` takes exactly `--by NAME` (a plain account name) as the real gate, validated with `visudo -c` before install. Not run on a device. (#72)
 - The model json now carries `size_bytes` (1049615680), `partial_path` (`/var/cache/taos-llm/dl/LFM3-1.7B-QAD-Q4_0.gguf.part`) and `model_path` (`$MODELS_DIR/<file>`), so taOS can show "Downloading the model... N%" during the first start after acceptance and tell a first start from a later one. Nothing run on a device. (#73)
 
+- `test_write_shell_env_failed_mv_leaves_no_temp` now proves the failing `mv` was reached: the `mv` stub appends its arguments to `mv.log`, and the test asserts that log holds exactly one line whose first word is the temp file the script created (`.write-shell-env.*`), so an early exit no longer passes as if a failed move had happened. `write-shell-env.sh` is unchanged. (#83)
 ### Fixed
 - write-version.sh now falls back to reading `$src/NATIVE_REV` when the source is not a git checkout, fixing the case where `/opt/taos/phone/VERSION` reads `taos_native_sha=unknown` on handsets built from tarball-unpacked sources. (#84)
 - The switch installer now creates `/usr/local/sbin` (mode 0755) before installing `taos-switch-os`, so the install completes on a fresh postmarketOS where that directory does not exist. (#38)

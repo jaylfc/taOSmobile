@@ -154,7 +154,11 @@ def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     stub = bindir / "mv"
-    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> '" + str(tmp_path / "mv.log") + "'\n"
+        "exit 1\n"
+    )
     stub.chmod(0o755)
     file = tmp_path / "shell.env"
     file.write_text("TAOS_URL=https://keeper.example\n")
@@ -166,6 +170,11 @@ def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".write-shell-env.")]
     assert not leftovers, leftovers
     assert file.read_bytes() == before
+    mvlog = tmp_path / "mv.log"
+    assert mvlog.exists(), "mv.log missing: the failing mv was never reached"
+    lines = mvlog.read_text().splitlines()
+    assert len(lines) == 1, lines
+    assert lines[0].split()[0].startswith(str(tmp_path / ".write-shell-env.")), lines
 
 
 def run_install(stage: Path, *extra: str) -> subprocess.CompletedProcess:
