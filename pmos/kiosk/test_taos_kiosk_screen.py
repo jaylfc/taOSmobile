@@ -195,7 +195,11 @@ def test_power_goes_off_only_after_the_screen_is_black(tmp_path):
     assert probes.count("grim black") == 1   # it stopped looking at the first black
     assert "grim bright" in before          # it did look while the screen was lit
     assert any(l.startswith("curl") and "lock-screen-off" in l for l in before)
-    assert took >= 1.0 and err == ""
+    # No wall-clock lower bound: `took` is Python time around the whole run, while the
+    # stub decides black from `date` against the start file, and CI measured 0.986 s
+    # for a run that did wait for black. The looks above carry the property: a bright
+    # look, then exactly one black look, and only then the power off.
+    assert err == ""
     # Touch is gated before the power goes, and after the wait.
     gate = [k for k, l in enumerate(lines) if "events disabled" in l]
     assert gate and before.index("grim black") < gate[0] < i
@@ -256,7 +260,7 @@ def test_one_remaining_line_is_not_black(tmp_path):
     i = power_off_index(lines)
     probes = [l for l in lines[:i] if l.startswith("grim")]
     assert "grim bright" in probes and probes[-1] == "grim black", probes
-    assert took >= 0.9 and err == ""
+    assert err == ""  # no wall-clock lower bound, see test_power_goes_off_only_after_the_screen_is_black
     # Control: the same run with a truly black strip from the start is quick.
     lines, err, took = run(tmp_path, bright_for_s=0.0, bright=ONE_ROW)
     assert took < 1.0
