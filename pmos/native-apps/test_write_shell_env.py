@@ -156,7 +156,9 @@ def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     stub = bindir / "mv"
     stub.write_text(
         "#!/bin/sh\n"
-        "printf '%s\\n' \"$*\" >> '" + str(tmp_path / "mv.log") + "'\n"
+        "for a in \"$@\"; do\n"
+        "    printf '%s\\0' \"$a\" >> '" + str(tmp_path / "mv.log") + "'\n"
+        "done\n"
         "exit 1\n"
     )
     stub.chmod(0o755)
@@ -172,9 +174,14 @@ def test_write_shell_env_failed_mv_leaves_no_temp(tmp_path: Path) -> None:
     assert file.read_bytes() == before
     mvlog = tmp_path / "mv.log"
     assert mvlog.exists(), "mv.log missing: the failing mv was never reached"
-    lines = mvlog.read_text().splitlines()
-    assert len(lines) == 1, lines
-    assert lines[0].split()[0].startswith(str(tmp_path / ".write-shell-env.")), lines
+    raw = mvlog.read_bytes()
+    assert raw.endswith(b"\0"), raw
+    argv_lines = raw.split(b"\0")[:-1]
+    # log each argv element NUL-separated so a path with a space cannot split
+    assert len(argv_lines) == 2, raw
+    src, dst = (part.decode() for part in argv_lines)
+    assert src.startswith(str(tmp_path / ".write-shell-env.")), raw
+    assert dst == str(file), raw
 
 
 def run_install(stage: Path, *extra: str) -> subprocess.CompletedProcess:
