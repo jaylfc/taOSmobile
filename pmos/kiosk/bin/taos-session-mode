@@ -1,13 +1,13 @@
 #!/bin/sh
-# Switch the phone between the taOS kiosk and Plasma Mobile.
+# Switch the phone between the taOS kiosk, the native taOS session and Plasma Mobile.
 #
-# Both directions are ONE systemd job: the units Conflict with each other, so
+# Every direction is ONE systemd job: the units Conflict with each other, so
 # starting one stops the other. Privilege comes from the polkit rule in
 # 50-taos-session.rules (an active local session, or the taos service user) —
 # deliberately NOT sudo, so the grant is narrow and auditable.
 set -eu
 
-usage() { echo "usage: taos-session-mode {kiosk|plasma|status}" >&2; exit 2; }
+usage() { echo "usage: taos-session-mode {kiosk|native|plasma|status}" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 # systemctl talks to polkit when not root; as root it just works.
@@ -20,12 +20,17 @@ case "$1" in
         run start taos-kiosk.service
         echo "taOS kiosk starting (Plasma Mobile stopped)."
         ;;
+    native)
+        run start taos-mobile.service
+        echo "taOS native session starting (the kiosk comes back if it fails)."
+        ;;
     plasma)
         run start plasma-mobile.service
         echo "Plasma Mobile starting (taOS kiosk stopped)."
         ;;
     status)
         printf 'taos-kiosk:    %s\n' "$(systemctl is-active taos-kiosk.service 2>/dev/null || echo unknown)"
+        printf 'taos-mobile:   %s\n' "$(systemctl is-active taos-mobile.service 2>/dev/null || echo unknown)"
         printf 'plasma-mobile: %s\n' "$(systemctl is-active plasma-mobile.service 2>/dev/null || echo unknown)"
         ;;
     *) usage ;;

@@ -1,0 +1,26 @@
+#!/bin/sh
+# taos-mobile-pin-check <uid>: may the phone session start for this account? (root, from taos-mobile.service)
+# Refuses an account with no password (anyone could unlock) or a locked one (nobody could), and refuses when the
+# lock screen's two PIN-less login services are not switched off.
+# Env for tests: TAOS_ETC (default /etc).
+set -eu
+ETC=${TAOS_ETC:-/etc}
+no() { echo "taos-mobile: not starting: $*" >&2; exit 1; }
+uid=${1:?usage: taos-mobile-pin-check <uid>}
+name=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$ETC/passwd")
+[ -n "$name" ] || no "no account has the id $uid"
+[ -r "$ETC/shadow" ] || no "cannot read $ETC/shadow"
+# "+" marks a field that was found: an empty password and a missing account must not look the same.
+field=$(awk -F: -v n="$name" '$1 == n { print "+" $2; exit }' "$ETC/shadow")
+case $field in
+    '') no "$name is not in $ETC/shadow" ;;
+    +) no "$name has no PIN" ;;
+    +!*|+\**) no "$name's password is locked, the PIN could not unlock" ;;
+    +\$*) ;;
+    *) no "$name has a password this check does not know" ;;
+esac
+for svc in kde-fingerprint kde-smartcard; do
+    # Without its own file PAM falls back to "other"; with a stock one it could let someone in without the PIN.
+    rules=$(grep -v '^[[:space:]]*\(#\|$\)' "$ETC/pam.d/$svc" 2>/dev/null || true)
+    [ "$(printf '%s\n' "$rules" | tr -s ' \t' ' ')" = "auth required pam_deny.so" ] || no "$ETC/pam.d/$svc must hold only: auth required pam_deny.so"
+done

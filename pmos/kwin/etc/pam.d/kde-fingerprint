@@ -1,0 +1,2 @@
+# taOS phone: the lock takes the PIN only. Never delete this file: without it PAM falls back to another service.
+auth required pam_deny.so
