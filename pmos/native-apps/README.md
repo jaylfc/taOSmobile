@@ -23,7 +23,9 @@ outside `/opt/taos/phone` (only fonts and zoneinfo), and the sign-in form render
 1. A build root on the handset: an Alpine edge aarch64 chroot at `/home/jay/n1/root` (the live system's
    packages are never touched), with the taOS `native` sources in `root/src`, built the way
    `.github/workflows/native.yml` builds them (`native/qt`, `native/apps`, `native/apps/activity`,
-   `native/apps/settings`). It needs `native` with taOS PR #4854 (musl include fix).
+   `native/apps/settings`). When the sources are not a git checkout, the build root records the
+   native source revision in `/src/NATIVE_REV`, which `write-version.sh` reads. It needs `native`
+   with taOS PR #4854 (musl include fix).
 2. `build-bundle.sh /src /stage` inside the build root: packs `/stage/opt/taos/phone` plus the wrappers,
    `.desktop` files and icons under `/stage/usr/local`, and fails if any ELF in it resolves outside it.
 3. `install-bundle.sh <build root>/stage` as root on the handset.

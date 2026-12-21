@@ -5,7 +5,7 @@
 #
 # Writes exactly three key=value lines, in this order, atomically (temp file
 # in the same dir as out, then mv):
-#   taos_native_sha=<git -C <src> rev-parse HEAD, or 'unknown'>
+#   taos_native_sha=<git -C <src> rev-parse HEAD; else the first line of <src>/NATIVE_REV if it is 7-40 hex; else 'unknown'>
 #   qt=<x.y.z from <root>/usr/lib/libQt6Core.so.6.*.*, or 'unknown'/'ambiguous'>
 #   mesa=<x.y.z from <root>/usr/lib/libgallium-*.so, or 'unknown'/'ambiguous'>
 # 'ambiguous' when more than one real file matches (symlinks never count).
@@ -19,6 +19,13 @@ root=${3:-/}
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
 if sha=$(git -C "$src" rev-parse HEAD 2>/dev/null); then
     :
+elif [ -r "$src/NATIVE_REV" ]; then
+    sha=$(head -n 1 "$src/NATIVE_REV" | tr -d '\r')
+    if printf '%s' "$sha" | grep -qE '^[0-9a-f]{7,40}$'; then
+        :
+    else
+        sha=unknown
+    fi
 else
     sha=unknown
 fi

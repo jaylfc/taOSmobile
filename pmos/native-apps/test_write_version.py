@@ -92,6 +92,42 @@ def test_no_git_repo_sha_unknown_exit_zero(tmp_path: Path) -> None:
     assert out.read_text() == "taos_native_sha=unknown\nqt=6.12.1\nmesa=26.3.2\n"
 
 
+def test_no_git_native_rev_valid(tmp_path: Path) -> None:
+    # No git repo, but NATIVE_REV file with a valid sha: should be used.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "NATIVE_REV").write_text("67aa3c8ee\n")
+    root = make_root(tmp_path, qt="6.12.1", mesa=["26.3.2"])
+    out = tmp_path / "VERSION"
+    res = run_script(src, out, root)
+    assert res.returncode == 0, res.stderr
+    assert out.read_text() == "taos_native_sha=67aa3c8ee\nqt=6.12.1\nmesa=26.3.2\n"
+
+
+def test_no_git_native_rev_junk(tmp_path: Path) -> None:
+    # No git repo, NATIVE_REV with junk content: should fall back to unknown.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "NATIVE_REV").write_text("not a sha\n")
+    root = make_root(tmp_path, qt="6.12.1", mesa=["26.3.2"])
+    out = tmp_path / "VERSION"
+    res = run_script(src, out, root)
+    assert res.returncode == 0, res.stderr
+    assert out.read_text() == "taos_native_sha=unknown\nqt=6.12.1\nmesa=26.3.2\n"
+
+
+def test_git_and_native_rev_different_sha_wins(tmp_path: Path) -> None:
+    # Git repo exists AND NATIVE_REV has a different sha: git HEAD wins.
+    src = tmp_path / "src"
+    sha = make_git_repo(src)
+    (src / "NATIVE_REV").write_text("deadbeef1234\n")
+    root = make_root(tmp_path, qt="6.12.1", mesa=["26.3.2"])
+    out = tmp_path / "VERSION"
+    res = run_script(src, out, root)
+    assert res.returncode == 0, res.stderr
+    assert out.read_text() == f"taos_native_sha={sha}\nqt=6.12.1\nmesa=26.3.2\n"
+
+
 def test_no_qt_file_unknown(tmp_path: Path) -> None:
     src = tmp_path / "src"
     sha = make_git_repo(src)
