@@ -128,7 +128,7 @@ def test_retry_and_logs(monkeypatch, tmp_path, capsys):
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
-        calls["n"] += 1
+        calls["n"] += argv[0] == mod.KSCREEN_DOCTOR
         return subprocess.CompletedProcess(argv, 1, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
@@ -147,7 +147,7 @@ def test_no_retry_on_success(monkeypatch, tmp_path):
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
-        calls["n"] += 1
+        calls["n"] += argv[0] == mod.KSCREEN_DOCTOR
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
@@ -337,7 +337,7 @@ def test_turn_off_fails_three_times(monkeypatch, tmp_path, capsys):
     calls = {"n": 0}
 
     def fake_run(argv, **kw):
-        calls["n"] += 1
+        calls["n"] += argv[0] == mod.KSCREEN_DOCTOR
         return subprocess.CompletedProcess(argv, 1, "", "fail")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
@@ -347,6 +347,41 @@ def test_turn_off_fails_three_times(monkeypatch, tmp_path, capsys):
     assert rc == 1
     assert calls["n"] == 3, f"expected 3 calls, got {calls['n']!r}"
     assert err.count("failed") >= 3, f"expected 3 log lines, got {err!r}"
+
+
+# e3. A locked phone is asked to lock again just before the panel goes off: the
+# lock screen drops half-typed PIN digits then. Not when unlocked, and the panel
+# goes off whatever the lock request does.
+def _lock_calls(monkeypatch, tmp_path, active, lock_result):
+    mod = _load(_base_env(tmp_path))
+    _dpms(tmp_path).write_text("On\n")
+    order = []
+
+    def fake_run(argv, **kw):
+        if argv[-1] == "GetActive":
+            return subprocess.CompletedProcess(argv, 0, "b %s\n" % active, "")
+        if argv[-1] == "Lock":
+            order.append("lock")
+            if isinstance(lock_result, Exception):
+                raise lock_result
+            return subprocess.CompletedProcess(argv, lock_result, "", "")
+        assert argv == [mod.KSCREEN_DOCTOR, "--dpms", "off"]
+        order.append("off")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.turn_off() == 0
+    return order
+
+
+@pytest.mark.parametrize("lock_result", [
+    0, 1, subprocess.TimeoutExpired("busctl", 5), FileNotFoundError("busctl")])
+def test_turn_off_relocks_a_locked_phone_first(monkeypatch, tmp_path, lock_result):
+    assert _lock_calls(monkeypatch, tmp_path, "true", lock_result) == ["lock", "off"]
+
+
+def test_turn_off_does_not_lock_an_unlocked_phone(monkeypatch, tmp_path):
+    assert _lock_calls(monkeypatch, tmp_path, "false", 0) == ["off"]
 
 
 # f. turn_on() returns kscreen-doctor's exit code (non-zero on failure).
