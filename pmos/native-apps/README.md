@@ -30,6 +30,12 @@ outside `/opt/taos/phone` (only fonts and zoneinfo), and the sign-in form render
 4. Rollback, one command: `install-bundle.sh --uninstall`. It removes `/opt/taos/phone` and exactly the
    `/usr/local` files listed in its `MANIFEST`, nothing else.
 
+`install-bundle.sh` also writes `/etc/taos/shell.env` on the handset. It holds `KEY=value` lines that
+the `/usr/local/bin/taos-*` app wrappers source (and taos-shell-session sources too when the taOS
+desktop shell is installed), under a fixed comment header written by `install-bundle.sh`. Reinstalling
+keeps every existing value line byte for byte; pass `--controller-url https://controller.example:6969`
+to set or replace `TAOS_URL`. `--uninstall` deliberately does not remove `/etc/taos/shell.env`.
+
 The file `/opt/taos/phone/VERSION` inside the installed bundle records what it was built from: the taOS
 native source SHA and the Qt and Mesa versions it was packaged against, one `key=value` per line. Read it
 on the handset without a screen, over ssh: `cat /opt/taos/phone/VERSION`.
