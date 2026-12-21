@@ -40,6 +40,7 @@ entry describes the state when its PR merged.
 - The model json now carries `size_bytes` (1049615680), `partial_path` (`/var/cache/taos-llm/dl/LFM3-1.7B-QAD-Q4_0.gguf.part`) and `model_path` (`$MODELS_DIR/<file>`), so taOS can show "Downloading the model... N%" during the first start after acceptance and tell a first start from a later one. Nothing run on a device. (#73)
 
 ### Fixed
+- The kiosk screen tests no longer fail on CI timing: the power-off-after-black tests dropped their wall-clock lower bound (Python time around the run, while the stub decides black from `date`; CI measured 0.986 s for a run that did wait), and keep the look order that proves the wait. (tsk-t3qp6j)
 - `test_write_shell_env_failed_mv_leaves_no_temp` now proves the failing `mv` was reached: the stub `mv` logs its call, and the test asserts one call on the script's own temp file, so an exit before `mktemp` no longer passes it. (tsk-e63odl)
 - write-version.sh now falls back to reading `$src/NATIVE_REV` when the source is not a git checkout, fixing the case where `/opt/taos/phone/VERSION` reads `taos_native_sha=unknown` on handsets built from tarball-unpacked sources. (#84)
 - The switch installer now creates `/usr/local/sbin` (mode 0755) before installing `taos-switch-os`, so the install completes on a fresh postmarketOS where that directory does not exist. (#38)
