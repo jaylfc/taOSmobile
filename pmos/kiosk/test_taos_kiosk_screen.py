@@ -79,8 +79,8 @@ def run(tmp_path, bright_for_s, cap_ms=None, grim_ok=True, lit=True, grim_hangs=
             ': > "%s/probed"\n'
             'now=$(date +%%s%%N); t0=$(cat "%s")\n'
             'if [ $(( (now - t0) / 1000000 )) -lt %d ]; then echo "grim bright" >> "%s"; cat "%s/bright.ppm"\n'
-            'else echo "grim black" >> "%s"; cat "%s/black.ppm"; fi\n'
-            % (tmp_path, start, int(bright_for_s * 1000), log, tmp_path, log, tmp_path))
+            'else echo "grim black" >> "%s"; cat "%s/black.ppm"; [ -e "%s/black_ms" ] || echo $(( (now - t0) / 1000000 )) > "%s/black_ms"; fi\n'
+            % (tmp_path, start, int(bright_for_s * 1000), log, tmp_path, log, tmp_path, tmp_path, tmp_path))
     else:
         (bindir / "grim").write_text('#!/bin/sh\necho "grim failed" >> "%s"\nexit 1\n' % log)
     power = tmp_path / "power"
@@ -195,7 +195,8 @@ def test_power_goes_off_only_after_the_screen_is_black(tmp_path):
     assert probes.count("grim black") == 1   # it stopped looking at the first black
     assert "grim bright" in before          # it did look while the screen was lit
     assert any(l.startswith("curl") and "lock-screen-off" in l for l in before)
-    assert took >= 1.0 and err == ""
+    black_ms = tmp_path / "black_ms"
+    assert black_ms.is_file() and int(black_ms.read_text()) >= 1000 and err == ""
     # Touch is gated before the power goes, and after the wait.
     gate = [k for k, l in enumerate(lines) if "events disabled" in l]
     assert gate and before.index("grim black") < gate[0] < i
@@ -256,7 +257,8 @@ def test_one_remaining_line_is_not_black(tmp_path):
     i = power_off_index(lines)
     probes = [l for l in lines[:i] if l.startswith("grim")]
     assert "grim bright" in probes and probes[-1] == "grim black", probes
-    assert took >= 0.9 and err == ""
+    black_ms = tmp_path / "black_ms"
+    assert black_ms.is_file() and int(black_ms.read_text()) >= 900 and err == ""
     # Control: the same run with a truly black strip from the start is quick.
     lines, err, took = run(tmp_path, bright_for_s=0.0, bright=ONE_ROW)
     assert took < 1.0
