@@ -74,12 +74,14 @@ if [ -r "$file" ]; then
                         kept="${kept}TAOS_PHONE_CHROME=1${nl}"
                     fi
                 elif [ "$key" = "TAOS_URL" ]; then
-                    url_seen=1
-                    if [ -n "$controller_url" ]; then
-                        kept="${kept}TAOS_URL=${controller_url}${nl}"
+                    if [ $controller_url_given -eq 1 ]; then
+                        if [ $url_seen -eq 0 ]; then
+                            kept="${kept}TAOS_URL=${controller_url}${nl}"
+                        fi
                     else
                         kept="${kept}${line}${nl}"
                     fi
+                    url_seen=1
                 else
                     kept="${kept}${line}${nl}"
                 fi
@@ -101,6 +103,8 @@ fi
 
 dir=$(dirname "$file")
 mkdir -p "$dir" || exit 1
+tmp=
+trap 'rm -f "$tmp"' EXIT
 tmp=$(mktemp "$dir/.write-shell-env.XXXXXX") || exit 1
 {
     printf '# /etc/taos/shell.env: written by taOSmobile pmos/native-apps/install-bundle.sh.\n'
@@ -110,3 +114,5 @@ tmp=$(mktemp "$dir/.write-shell-env.XXXXXX") || exit 1
 } > "$tmp"
 chmod 0644 "$tmp"
 mv "$tmp" "$file"
+tmp=
+trap - EXIT

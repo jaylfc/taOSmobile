@@ -6,6 +6,7 @@ Run: python3 -m pytest -q -p no:cacheprovider pmos/native-apps
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -147,11 +148,73 @@ def test_idempotent_mode_0644_no_temp_left(tmp_path: Path) -> None:
     assert not leftovers, leftovers
 
 
-def test_install_bundle_calls_writer_and_uninstall_leaves_shell_env(tmp_path: Path) -> None:
+def run_install(stage: Path, *extra: str) -> subprocess.CompletedProcess:
+    args = [str(INSTALL), str(stage), *extra]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def test_install_bundle_uninstall_branch_touches_no_shell_env(tmp_path: Path) -> None:
+    text = INSTALL.read_text()
+    start_marker = 'if [ "${1:-}" = "--uninstall" ]; then'
+    assert start_marker in text, start_marker
+    start = text.index(start_marker)
+    m = re.search(r"\n[ \t]*fi\b", text[start:])
+    assert m, "uninstall branch is not closed by a fi line"
+    fi = start + m.start() + 1  # index of the closing fi
+    end = text.rindex("exit 0", start, fi)
+    assert end > start
+    branch = text[start:end]
+    for line in branch.splitlines():
+        stripped = line.lstrip()
+        if stripped and not stripped.startswith("#"):
+            assert "shell.env" not in line, line
+
+
+def test_install_bundle_bad_args_exit_two_before_bundle_check(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()  # no bundle: [ -r "$stage$P/MANIFEST" ] would exit 1
+    cases = [
+        ("--controller-url", ""),
+        ("--controller-url=https://controller.example",),
+        ("--bogus",),
+    ]
+    for extra in cases:
+        res = run_install(stage, *extra)
+        assert res.returncode == 2, (extra, res.returncode, res.stderr)
+        assert res.stderr, extra
+
+
+def test_install_bundle_write_env_before_copy(tmp_path: Path) -> None:
     text = INSTALL.read_text()
     assert "write-shell-env.sh" in text
-    assert "readlink -f" in text
-    assert "/etc/taos/shell.env" in text
-    for line in text.splitlines():
-        if line.startswith("rm"):
-            assert "shell.env" not in line, line
+    assert 'rm -rf "$P.new"' in text
+    write_idx = text.index("write-shell-env.sh")
+    copy_idx = text.index('rm -rf "$P.new"')
+    assert write_idx < copy_idx, ("write-shell-env.sh", 'rm -rf "$P.new"')
+
+
+def test_write_shell_env_single_taos_url_with_flag(tmp_path: Path) -> None:
+    file = tmp_path / "shell.env"
+    file.write_text(
+        "TAOS_URL=https://first.example\nTAOS_URL=https://second.example\nTAOS_PHONE_CHROME=1\n"
+    )
+    res = run_env(file, "--controller-url", URL_GOOD)
+    assert res.returncode == 0, res.stderr
+    text = file.read_text()
+    assert text.count("TAOS_URL=") == 1, text
+    assert text.startswith(HEADER + f"TAOS_URL={URL_GOOD}\n"), text
+
+
+def test_write_shell_env_readonly_directory_no_temp_left(tmp_path: Path) -> None:
+    directory = tmp_path / "ro"
+    directory.mkdir()
+    file = directory / "shell.env"
+    file.write_text("TAOS_URL=https://keeper.example\nTAOS_PHONE_CHROME=1\n")
+    directory.chmod(0o555)
+    try:
+        res = run_env(file, "--controller-url", URL_GOOD)
+        assert res.returncode != 0, res
+        leftovers = [p for p in directory.iterdir() if p.name.startswith(".write-shell-env.")]
+        assert not leftovers, leftovers
+    finally:
+        directory.chmod(0o755)
