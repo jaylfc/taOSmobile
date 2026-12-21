@@ -159,10 +159,29 @@ def udc_configured():
     return False
 
 
+def relock():
+    """Ask a locked session to lock again: the lock screen drops typed digits.
+
+    Best effort: the panel goes off whatever happens here.
+    """
+    if not get_lock_state():
+        return
+    try:
+        res = subprocess.run(
+            [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
+             "org.freedesktop.ScreenSaver", "Lock"],
+            capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            log("lock request before panel off failed: rc %d" % res.returncode)
+    except Exception as exc:
+        log("lock request before panel off failed: %s" % exc)
+
+
 def turn_off():
     """Turn the panel off. No-op (rc 0, no kscreen-doctor call) when already off."""
     if not panel_on():
         return 0
+    relock()
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "off"],
