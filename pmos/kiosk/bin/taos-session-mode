@@ -22,7 +22,7 @@ case "$1" in
         ;;
     native)
         run start taos-mobile.service
-        echo "taOS native session starting (the kiosk comes back if it fails)."
+        echo "taOS native session starting (the kiosk comes back if it does not come up)."
         ;;
     plasma)
         run start plasma-mobile.service

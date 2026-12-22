@@ -4,6 +4,7 @@ from __future__ import annotations
 import configparser
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -60,7 +61,7 @@ def test_ready_check_brings_the_kiosk_back_but_not_on_top_of_a_switch():
 
 
 # ---- the PIN check --------------------------------------------------------------------------------------------
-def pin_check(tmp_path, shadow, pam=(DENY, DENY), uid="10000", kde="auth include base-auth\n"):
+def pin_check(tmp_path, shadow, pam=(DENY, DENY), uid="10000", kde="auth include base-auth\n", path=os.environ["PATH"]):
     etc = tmp_path / "etc"
     (etc / "pam.d").mkdir(parents=True)
     (etc / "passwd").write_text("root:x:0:0::/root:/bin/sh\njay:x:10000:10000::/nowhere:/bin/sh\n")
@@ -69,7 +70,7 @@ def pin_check(tmp_path, shadow, pam=(DENY, DENY), uid="10000", kde="auth include
         if text is not None:
             (etc / "pam.d" / name).write_text(text)
     return subprocess.run([str(KWIN / "bin" / "taos-mobile-pin-check"), uid], capture_output=True, text=True,
-                          env={**os.environ, "TAOS_ETC": str(etc)})
+                          env={**os.environ, "TAOS_ETC": str(etc), "PATH": path})
 
 
 @pytest.mark.parametrize("shadow, why", [
@@ -101,6 +102,19 @@ def test_pin_check_refuses_when_the_pin_could_not_unlock(tmp_path, kde):
 
 def test_pin_check_refuses_an_unknown_account(tmp_path):
     assert pin_check(tmp_path, "jay:%s:1::::::\n" % HASH, uid="4242").returncode == 1
+
+
+@pytest.mark.parametrize("unreadable", ["passwd", "shadow"])
+def test_pin_check_says_which_file_it_could_not_read(tmp_path, unreadable):
+    good = "jay:%s:19000:0:::::\n" % HASH
+    (tmp_path / "control").mkdir()
+    assert pin_check(tmp_path / "control", good).returncode == 0
+    stub = tmp_path / "bin" / "awk"
+    stub.parent.mkdir()
+    stub.write_text('#!/bin/sh\ncase "$*" in *etc/%s) exit 2 ;; esac\nexec %s "$@"\n' % (unreadable, shutil.which("awk")))
+    stub.chmod(0o755)
+    r = pin_check(tmp_path, good, path="%s:%s" % (stub.parent, os.environ["PATH"]))
+    assert r.returncode == 1 and "not starting: cannot read" in r.stderr and "etc/" + unreadable in r.stderr, r.stderr
 
 
 def test_pin_check_accepts_a_pin_and_the_shipped_pam_files(tmp_path):

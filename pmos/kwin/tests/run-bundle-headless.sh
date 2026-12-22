@@ -6,9 +6,10 @@ set -eu
 bundle=${1:?} shots=${2:?}
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$shots"
-! ls /usr/lib/libQt6Core.so* 2>/dev/null || { echo "this container has Qt: the test would prove nothing" >&2; exit 1; }
+[ -z "$(find /usr/lib -maxdepth 1 \( -name 'libQt6*' -o -name qt6 \))" ] || { echo "this container has Qt: the test would prove nothing" >&2; exit 1; }
 
 R=/tmp/root S=/tmp/stubs
+# Stand-ins, only as much as the installer and its PIN check look at: a password that is set (no real hash) and a login rule.
 mkdir -p $R/etc/pam.d $R/etc/polkit-1/rules.d $R/etc/systemd/system $R/etc/systemd/user $R/usr/local/bin $R/var/lib $R/home/jay $S
 echo 'ID="postmarketos"' >$R/etc/os-release
 echo 'jay:x:10000:10000::/home/jay:/bin/sh' >$R/etc/passwd
@@ -19,13 +20,19 @@ cat >$S/systemctl <<'EOF'
 case "$*" in
 "is-enabled taos-kiosk.service") echo enabled ;;
 "is-enabled taos-mobile.service") echo static ;;
-"is-active "*) echo inactive ;;
+"is-active taos-mobile.service") echo inactive ;;
+daemon-reload) ;;
+*) echo "systemctl $*: not expected" >&2; exit 1 ;;
 esac
 EOF
 chmod +x $S/systemctl
 find $R | sort >/tmp/before
 PATH=$S:$PATH sh "$here/install-native-session.sh" --bundle "$bundle" --root $R
 [ -x $R/opt/taos/kwin/bin/taos-kwin-session ]
+# What is installed is what was built, file by file.
+grep -E '^[0-9a-f]{64} [ *](\./)?(bin|lib|plugins|qml)/' "$bundle/MANIFEST" >/tmp/shell.sums
+(cd $R/opt/taos/shell && sha256sum -c /tmp/shell.sums >/tmp/shell.check 2>&1) || { grep -v ': OK$' /tmp/shell.check >&2; exit 1; }
+[ "$(find $R/opt/taos/shell -type f ! -name MANIFEST | wc -l)" = "$(wc -l </tmp/shell.sums)" ] || { echo "files installed that the MANIFEST does not list" >&2; exit 1; }
 mkdir -p /opt/taos
 cp -a $R/opt/taos/shell /opt/taos/shell
 PATH=$S:$PATH sh "$here/install-native-session.sh" --uninstall --root $R
