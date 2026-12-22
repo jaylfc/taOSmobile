@@ -372,7 +372,10 @@ def daemon():
             _note_input(now)
             log("input")
 
-        panel_now = panel_on()
+        # A moment without a reading keeps the last known state: taking it for "off" would make the next good reading
+        # look like a wake and start the cap again.
+        state = panel_state()
+        panel_now = last_panel_on if state is None else state == "on"
         if not last_panel_on and panel_now:
             # Off->On wake (KWin or power key): re-anchor the cap so the next
             # off is a full cap window after the wake, not right after it.
@@ -390,7 +393,7 @@ def daemon():
                 # stays true, so the next tick re-offs, which is the safer path
                 # (PR #66 blocker 1: forcing Off would also re-anchor and leave
                 # the panel lit a further full cap).
-                last_panel_on = panel_on()
+                last_panel_on = panel_state() != "off"
 
         state = panel_state()
         if state is None:

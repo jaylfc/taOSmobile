@@ -822,3 +822,26 @@ def test_health_is_written_before_the_first_slow_call(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         mod.daemon()
     assert seen == [True]
+
+
+# --- A moment in which no panel state can be read must not start the cap again ---
+
+def _unreadable(*ticks):
+    at = {}
+    for t in ticks:
+        at[t] = lambda dpms: dpms.write_text("\n")
+        at[t + 1] = lambda dpms: dpms.write_text("On\n")
+    return at
+
+
+@pytest.mark.parametrize("ticks", [(200, 400, 600, 800), (299,), (300,), (301,)])
+def test_unreadable_moments_do_not_restart_the_cap(monkeypatch, tmp_path, ticks):
+    offs, _, _ = _screen(monkeypatch, tmp_path, 900, off_works=False, at=_unreadable(*ticks))
+    assert offs, "the panel stayed lit for 900 s and was never turned off"
+    assert offs[0] <= 1000.0 + 302, offs[0]
+
+
+def test_real_wake_still_restarts_the_cap(monkeypatch, tmp_path):
+    at = {100: lambda dpms: dpms.write_text("Off\n"), 200: lambda dpms: dpms.write_text("On\n")}
+    offs, _, _ = _screen(monkeypatch, tmp_path, 600, at=at)
+    assert offs and 1000.0 + 495 <= offs[0] <= 1000.0 + 505, offs
