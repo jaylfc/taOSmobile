@@ -110,11 +110,19 @@ def _base_env(tmp_path):
     }
 
 
-def _dpms(tmp_path):
-    d = tmp_path / "drm" / "card0"
+def _connector(tmp_path, name, dpms, status):
+    d = tmp_path / "drm" / name
     d.mkdir(parents=True, exist_ok=True)
-    f = d / "dpms"
-    return f
+    (d / "status").write_text(status + "\n")
+    (d / "enabled").write_text("disabled\n")
+    (d / "dpms").write_text(dpms + "\n")
+    return d / "dpms"
+
+
+def _dpms(tmp_path):
+    """The handset's own layout, read on the phone: the panel, plus a Writeback node that always reads On."""
+    _connector(tmp_path, "card0-Writeback-1", "On", "unknown")
+    return _connector(tmp_path, "card0-DSI-1", "Off", "connected")
 
 
 def test_module_loads():
@@ -707,3 +715,110 @@ def test_resume_reanchors_cap(monkeypatch, tmp_path):
 def test_time_monotonic_unchanged():
     assert time.monotonic is _REAL_MONOTONIC
     assert time.monotonic() > 0
+
+
+# --- Which connector is the panel, and what the health file says ---
+
+def _screen(monkeypatch, tmp_path, ticks, off_works=True, at=None, env=None):
+    """Run the daemon on the handset's layout. Returns (off times, [(time, health line)], dpms file).
+
+    at: {tick: function(dpms file)}, run after that tick.
+    """
+    mod = _load({**_base_env(tmp_path), **(env or {})})
+    clock = FakeClock(1000.0)
+    dpms_file = _dpms(tmp_path)
+    dpms_file.write_text("On\n")
+    offs, health, n = [], [], {"n": 0}
+
+    def fake_run(argv, **kw):
+        if argv[0] == mod.BUSCTL:
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        if argv[0] == mod.KSCREEN_DOCTOR and "off" in argv:
+            offs.append(clock.monotonic())
+            if off_works:
+                dpms_file.write_text("Off\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def step(secs):
+        health.append((clock.monotonic(), Path(mod.HEALTH_FILE).read_text().split()))
+        clock.sleep(secs)
+        n["n"] += 1
+        (at or {}).get(n["n"], lambda f: None)(dpms_file)
+        if n["n"] >= ticks:
+            raise SystemExit(0)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _fake_swayidle())
+    _inject_clock(monkeypatch, mod, clock.monotonic, step)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    return offs, health, dpms_file
+
+
+def test_writeback_does_not_repeat_the_off_or_undo_a_wake(monkeypatch, tmp_path):
+    offs, health, _ = _screen(monkeypatch, tmp_path, 750, at={400: lambda f: f.write_text("On\n")})
+    assert offs[0] == 1300 and len(offs) == 2, offs
+    assert 1700 <= offs[1] <= 1702, offs
+    assert {h[2] for _, h in health} == {"ok"}
+
+
+@pytest.mark.parametrize("connectors, state", [
+    ([("card0-DSI-1", "On", "connected")], "on"),
+    ([("card0-DSI-1", "Off", "connected"), ("card0-Writeback-1", "On", "unknown")], "off"),
+    ([("card0-DSI-1", "On", "connected"), ("card0-Writeback-1", "On", "unknown")], "on"),
+    ([("card0-DSI-1", "Off", "connected"), ("card0-DP-1", "On", "connected")], "on"),
+    ([("card0-DSI-1", "Off", "connected"), ("card0-DP-1", "On", "disconnected")], "off"),
+    ([("card0-Writeback-1", "On", "unknown")], None),
+    ([("card0-DSI-1", "", "connected")], None),
+    ([], None),
+])
+def test_panel_state(tmp_path, connectors, state):
+    mod = _load(_base_env(tmp_path))
+    for name, dpms, status in connectors:
+        _connector(tmp_path, name, dpms, status)
+    assert mod.panel_state() == state
+
+
+def test_turn_off_still_tries_when_the_panel_cannot_be_read(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    calls = []
+    monkeypatch.setattr(mod.subprocess, "run",
+                        lambda argv, **kw: calls.append(argv[0]) or subprocess.CompletedProcess(argv, 0, "", ""))
+    mod.turn_off()
+    assert mod.KSCREEN_DOCTOR in calls
+
+
+def test_health_moves_on_every_tick(monkeypatch, tmp_path):
+    _, health, _ = _screen(monkeypatch, tmp_path, 50)
+    counts = [int(h[1]) for _, h in health]
+    assert counts == sorted(set(counts)) and len(counts) == 50
+    assert {h[0] for _, h in health} == {str(os.getpid())}
+
+
+def test_health_says_lit_when_the_off_does_not_work(monkeypatch, tmp_path):
+    offs, health, _ = _screen(monkeypatch, tmp_path, 330, off_works=False)
+    assert len(offs) > 1
+    for t, h in health:
+        assert h[2] == ("lit" if t >= 1300 else "ok"), (t, h)
+
+
+def test_health_says_blind_when_the_panel_disappears(monkeypatch, tmp_path):
+    _, health, _ = _screen(monkeypatch, tmp_path, 40, at={20: lambda f: f.unlink()})
+    assert [h[2] for _, h in health] == ["ok"] * 20 + ["blind"] * 20
+
+
+def test_health_is_written_before_the_first_slow_call(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    _dpms(tmp_path)
+
+    seen = []
+
+    def first_call(argv, **kw):
+        # Only noted here: the daemon catches whatever a call raises, except SystemExit.
+        seen.append(os.path.exists(tmp_path / "taos-screen-guard.health"))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(mod.subprocess, "run", first_call)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    assert seen == [True]
