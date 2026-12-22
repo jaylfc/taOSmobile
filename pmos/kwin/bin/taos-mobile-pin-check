@@ -7,11 +7,11 @@ set -eu
 ETC=${TAOS_ETC:-/etc}
 no() { echo "taos-mobile: not starting: $*" >&2; exit 1; }
 uid=${1:?usage: taos-mobile-pin-check <uid>}
-name=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$ETC/passwd")
+name=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$ETC/passwd") || no "cannot read $ETC/passwd"
 [ -n "$name" ] || no "no account has the id $uid"
 [ -r "$ETC/shadow" ] || no "cannot read $ETC/shadow"
 # "+" marks a field that was found: an empty password and a missing account must not look the same.
-field=$(awk -F: -v n="$name" '$1 == n { print "+" $2; exit }' "$ETC/shadow")
+field=$(awk -F: -v n="$name" '$1 == n { print "+" $2; exit }' "$ETC/shadow") || no "cannot read $ETC/shadow"
 case $field in
     '') no "$name is not in $ETC/shadow" ;;
     +) no "$name has no PIN" ;;

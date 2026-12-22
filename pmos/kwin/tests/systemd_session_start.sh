@@ -3,7 +3,8 @@
 # It installs units and an account, so it runs only on a throwaway machine (the CI runner, a VM): as root, with
 # TAOS_THROWAWAY=1. Exit 1 when any check fails.
 #   1. STARTS starts in a row (20): each time the SESSION holds the login on tty1, and the ready check holds none.
-#   2. a session that never gets ready, and one that ends "cleanly" while starting: the kiosk comes back.
+#   2. a session that never gets ready, and one that ends while it starts, at once or two seconds into the ready check,
+#      "cleanly" or with an error: the kiosk comes back.
 #   3. switching to Plasma Mobile, or stopping the session, while the ready check still waits: no kiosk on top.
 set -u
 STARTS=${STARTS:-20}
@@ -40,7 +41,11 @@ mkdir -p /opt/taos/kwin/bin
 cat >/opt/taos/kwin/bin/taos-kwin-session <<'S'
 #!/bin/sh
 echo "MAIN session=${XDG_SESSION_ID:-none} vt=${XDG_VTNR:-none} rt=${XDG_RUNTIME_DIR:-none}" >>/run/taos-start-test
-[ "$(cat /run/taos-start-test.mode)" != ends ] || exit 0
+case $(cat /run/taos-start-test.mode) in
+ends) exit 0 ;;
+ends-later) sleep 2; echo "MAIN ends" >>/run/taos-start-test; exit 0 ;;
+fails-later) sleep 2; echo "MAIN ends" >>/run/taos-start-test; exit 1 ;;
+esac
 for s in HUP TERM; do trap "echo 'MAIN got SIG$s' >>/run/taos-start-test; exit 0" $s; done
 while :; do sleep 1 & wait $!; done
 S
@@ -78,12 +83,15 @@ while [ "$i" -lt "$STARTS" ]; do
 done
 
 # ---- 2: the way back ------------------------------------------------------------------------------------------
-for m in hangs ends; do
+for m in hangs ends ends-later fails-later; do
     mode "$m"; reset
     systemctl start --no-block taos-mobile.service
     wait_for 25 taos-kiosk active || fail "$m: the kiosk did not come back (session $(state taos-mobile))"
     sleep 1
     [ "$(state taos-mobile)" != active ] || fail "$m: the session still runs under the kiosk"
+    # Both of them really were in the ready check when the session ended.
+    case $m in *-later) [ "$(sed 's/ .*//' "$LOG" | sort | tr '\n' ' ')" = "MAIN MAIN READY " ] && tail -n 1 "$LOG" | grep -qx 'MAIN ends' ||
+        fail "$m: the session did not end during the ready check: $(tr '\n' ';' <"$LOG")" ;; esac
     echo "$m: kiosk=$(state taos-kiosk) session=$(state taos-mobile)"
 done
 
