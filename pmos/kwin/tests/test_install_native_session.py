@@ -143,6 +143,7 @@ def test_good_install(rig):
     r = rig.install()
     assert r.returncode == 0, r.stderr
     for src, dst in [("systemd/taos-mobile.service", "etc/systemd/system/taos-mobile.service"),
+                     ("systemd/taos-mobile-ready.service", "etc/systemd/system/taos-mobile-ready.service"),
                      ("systemd/taos-screen-guard.service", "etc/systemd/user/taos-screen-guard.service"),
                      ("bin/taos-mobile-pin-check", "usr/local/bin/taos-mobile-pin-check"),
                      ("bin/taos-mobile-ready", "usr/local/bin/taos-mobile-ready"),
@@ -403,7 +404,8 @@ def test_a_later_install_does_not_claim_a_strangers_file(rig):
 SHARED = ["etc/pam.d/kde-fingerprint", "etc/pam.d/kde-smartcard", "usr/local/bin/taos-session-mode",
           "etc/polkit-1/rules.d/50-taos-session.rules", "usr/local/bin/taos-screen-guard",
           "etc/systemd/user/taos-screen-guard.service", "usr/local/bin/taos-mobile-pin-check",
-          "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile.service"]
+          "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile-ready.service",
+          "etc/systemd/system/taos-mobile.service"]
 
 
 @pytest.mark.parametrize("shared", SHARED)

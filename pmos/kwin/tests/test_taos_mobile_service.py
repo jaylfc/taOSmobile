@@ -18,10 +18,10 @@ DENY = "# comment\nauth required pam_deny.so\n"
 
 
 # ---- the unit -------------------------------------------------------------------------------------------------
-def unit():
+def unit(name="taos-mobile"):
     c = configparser.ConfigParser(strict=False, interpolation=None)
     c.optionxform = str
-    c.read(KWIN / "systemd" / "taos-mobile.service")
+    c.read(KWIN / "systemd" / (name + ".service"))
     return c
 
 
@@ -36,8 +36,26 @@ def test_unit_gives_the_kiosk_back_and_never_starts_at_boot():
 def test_unit_runs_both_checks_and_the_mobile_profile():
     s = unit()["Service"]
     assert s["ExecStartPre"] == "+/usr/local/bin/taos-mobile-pin-check " + s["User"]
-    assert s["ExecStartPost"] == "/usr/local/bin/taos-mobile-ready"
+    assert unit()["Unit"]["Requires"] == "taos-mobile-ready.service"
     assert s["ExecStart"].endswith("/taos-kwin-session --profile mobile")
+
+
+def test_only_the_session_opens_a_login():
+    # ExecStartPost runs beside the session with the same PAMName and TTYPath, and either could get the login on tty1.
+    assert not [k for k in unit()["Service"] if k in ("ExecStartPost", "ExecCondition")]
+    ready = unit("taos-mobile-ready")["Service"]
+    assert not [k for k in ready if k.startswith(("PAM", "TTY", "Standard", "Utmp"))]
+
+
+def test_ready_check_brings_the_kiosk_back_but_not_on_top_of_a_switch():
+    u, s = unit("taos-mobile-ready"), unit("taos-mobile-ready")["Service"]
+    assert u["Unit"]["OnFailure"] == "taos-kiosk.service"
+    assert u["Unit"]["After"] == u["Unit"]["PartOf"] == "taos-mobile.service"
+    assert u["Unit"]["Conflicts"] == unit()["Unit"]["Conflicts"]
+    assert u["Unit"]["StartLimitIntervalSec"] == "0"
+    assert not u.has_section("Install")
+    assert (s["Type"], s["User"], s["SuccessExitStatus"]) == ("oneshot", unit()["Service"]["User"], "SIGTERM")
+    assert s["ExecStart"] == "/usr/local/bin/taos-mobile-ready"
     assert int(s["TimeoutStartSec"]) > 30  # longer than the ready check, which has the better message
 
 

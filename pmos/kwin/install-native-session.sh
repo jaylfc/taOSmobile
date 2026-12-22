@@ -399,6 +399,7 @@ put "$HERE/etc/pam.d/kde-fingerprint" /etc/pam.d/kde-fingerprint 644
 put "$HERE/etc/pam.d/kde-smartcard" /etc/pam.d/kde-smartcard 644
 put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-session.rules 644
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
+put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
 
 # set_aside <path> <what>: move something of the account's that would win over ours out of the way, and keep it
