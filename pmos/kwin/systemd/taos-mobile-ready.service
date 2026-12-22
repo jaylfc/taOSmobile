@@ -5,7 +5,7 @@ Documentation=https://github.com/jaylfc/taOSmobile
 # Pulled in by every start of taos-mobile.service. A unit of its own, not an ExecStartPost there: that would run at the
 # same moment as the session, with the same PAMName and TTYPath, and whichever came first got the login on tty1.
 After=taos-mobile.service
-PartOf=taos-mobile.service
+BindsTo=taos-mobile.service
 
 # Not up in time: the kiosk returns, and its Conflicts stops the session. Also when the session ended "cleanly" (told to
 # stop, or its terminal was hung up), which OnFailure in its own unit does not see.
