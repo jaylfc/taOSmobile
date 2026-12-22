@@ -1,7 +1,8 @@
 # pmos/kwin: taos-screen-guard
 
 OLED safety for the Plasma Mobile KWin session: turns the panel off after an
-idle/cap window and re-anchors on wake. See `bin/taos-screen-guard`.
+idle/cap window and re-anchors on wake. A panel whose state cannot be read may be lit,
+so it is turned off after the cap too, then at most once per cap. See `bin/taos-screen-guard`.
 
 ## Install
 
@@ -63,7 +64,12 @@ the kiosk, and `taos-session-mode native` starts this by hand (`taos-session-mod
   unless `/etc/pam.d/kde-fingerprint` and `kde-smartcard` (in `etc/pam.d/`) hold only `auth required pam_deny.so`.
   Never delete those two files: without them PAM falls back to another service.
 * **`taos-mobile-ready`** gives the session 30 s to have its Wayland socket, KWin on the session bus and the lock on.
-  KWin can open its socket and then never draw, so the socket alone is not enough.
+  KWin can open its socket and then never draw, so the socket alone is not enough. It runs in its own unit,
+  `taos-mobile-ready.service`, which every start of the session requires. Not ready in time starts the kiosk. It is not an
+  `ExecStartPost=` of the session: systemd runs that at the same moment as the session, and it could take the login on tty1.
+
+`tests/systemd_session_start.sh` starts these units on a real systemd (CI does it on every pull request, never run it on
+a phone or a desktop).
 
 ## Installing it beside the kiosk
 
@@ -99,7 +105,7 @@ The installer does not check that they load.
 | `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
 | a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
-| `taos-mobile.service`, `taos-screen-guard.service` (user unit) | `/etc/systemd/system`, `/etc/systemd/user` |
+| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit) | `/etc/systemd/system`, `/etc/systemd/user` |
 | the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
 
 * Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes

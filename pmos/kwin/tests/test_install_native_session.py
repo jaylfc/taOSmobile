@@ -143,6 +143,7 @@ def test_good_install(rig):
     r = rig.install()
     assert r.returncode == 0, r.stderr
     for src, dst in [("systemd/taos-mobile.service", "etc/systemd/system/taos-mobile.service"),
+                     ("systemd/taos-mobile-ready.service", "etc/systemd/system/taos-mobile-ready.service"),
                      ("systemd/taos-screen-guard.service", "etc/systemd/user/taos-screen-guard.service"),
                      ("bin/taos-mobile-pin-check", "usr/local/bin/taos-mobile-pin-check"),
                      ("bin/taos-mobile-ready", "usr/local/bin/taos-mobile-ready"),
@@ -403,7 +404,8 @@ def test_a_later_install_does_not_claim_a_strangers_file(rig):
 SHARED = ["etc/pam.d/kde-fingerprint", "etc/pam.d/kde-smartcard", "usr/local/bin/taos-session-mode",
           "etc/polkit-1/rules.d/50-taos-session.rules", "usr/local/bin/taos-screen-guard",
           "etc/systemd/user/taos-screen-guard.service", "usr/local/bin/taos-mobile-pin-check",
-          "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile.service"]
+          "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile-ready.service",
+          "etc/systemd/system/taos-mobile.service"]
 
 
 @pytest.mark.parametrize("shared", SHARED)
@@ -607,3 +609,42 @@ def test_it_installs_the_guard_that_writes_the_health_file(rig):
     """The native session ends itself after a minute without it."""
     assert rig.install().returncode == 0
     assert "taos-screen-guard.health" in rig.read("usr/local/bin/taos-screen-guard")
+
+
+# ---- an uninstall that cannot copy an original back ------------------------------------------------------------
+def full_disk(rig, what):
+    """cp and a mv to another file system: the first one that writes `what` leaves an empty file and fails."""
+    body = """for last; do :; done
+last=$(printf '%%%%s' "$last" | sed 's|/\\./|/|g')
+case "$last" in *%s|*%s.taos-new) if [ ! -e "%s/full" ]; then touch "%s/full"; rm -rf "$last"; : >"$last"; echo "no space left" >&2; exit 1; fi ;; esac
+exec /bin/%%s "$@\"""" % (what, what, rig.stubs, rig.stubs)
+    for tool in ("cp", "mv"):
+        rig.stub(tool, body % tool)
+
+
+@pytest.mark.parametrize("what", ["opt/taos/shell/only-old", "opt/taos/shell/bin/taos-bar", "opt/taos/shell.previous/older",
+                                  "etc/pam.d/kde-fingerprint", OWN])
+def test_an_uninstall_on_a_full_disk_loses_nothing(rig, what):
+    used_phone(rig)
+    pristine = rig.snapshot()
+    assert rig.install().returncode == 0
+    full_disk(rig, what)
+    r = rig.run("--uninstall")
+    assert (rig.stubs / "full").exists()
+    assert r.returncode != 0 and "removed the native session" not in r.stdout, r.stdout
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert rig.snapshot() == pristine
+
+
+def test_an_original_that_was_replaced_since_is_kept(rig):
+    """The person wrote their own file where an original belongs: theirs stays, and so does the original."""
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    write(rig.root / "opt/taos/shell/only-old", "mine\n")
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert rig.read("opt/taos/shell/only-old") == "mine\n"
+    kept = [p for p in (rig.root / "var/lib/taos-native-session/moved").rglob("*only-old*") if p.is_file()]
+    assert [p.read_text() for p in kept] == ["x\n"]
+    assert "only-old" in r.stderr and str(kept[0].relative_to(rig.root)) in r.stderr

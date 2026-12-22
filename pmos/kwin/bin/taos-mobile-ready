@@ -1,5 +1,5 @@
 #!/bin/sh
-# taos-mobile-ready: waits until the phone session is really up, or fails (taos-mobile.service then brings the kiosk back).
+# taos-mobile-ready: waits until the phone session is really up, or fails (taos-mobile-ready.service then brings the kiosk back).
 # Up means: KWin's Wayland socket, KWin on the session bus, and the lock on. All three, because KWin opens its socket
 # and can then sit there without ever drawing.
 # Env: TAOS_MOBILE_READY_SECS (30), TAOS_MOBILE_SOCKET (wayland-1).

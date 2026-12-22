@@ -1,0 +1,27 @@
+[Unit]
+Description=Check that the taOS phone session came up
+Documentation=https://github.com/jaylfc/taOSmobile
+
+# Pulled in by every start of taos-mobile.service. A unit of its own, not an ExecStartPost there: that would run at the
+# same moment as the session, with the same PAMName and TTYPath, and whichever came first got the login on tty1.
+After=taos-mobile.service
+PartOf=taos-mobile.service
+
+# Not up in time: the kiosk returns, and its Conflicts stops the session. Also when the session ended "cleanly" (told to
+# stop, or its terminal was hung up), which OnFailure in its own unit does not see.
+OnFailure=taos-kiosk.service
+# Leaving on purpose ends the wait, so the kiosk does not come back on top of the shell that was chosen.
+Conflicts=taos-kiosk.service plasma-mobile.service getty@tty1.service
+# Never refused for being started often: no check would mean no way back.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# The session's account, for its Wayland socket and its bus. No PAMName and no TTYPath: this must not open a login.
+User=10000
+Group=10000
+ExecStart=/usr/local/bin/taos-mobile-ready
+# Longer than the check's own 30 s, which has the better message.
+TimeoutStartSec=60
+# Stopped while it waits: not a failure.
+SuccessExitStatus=SIGTERM

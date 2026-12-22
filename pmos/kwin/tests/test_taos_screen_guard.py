@@ -822,3 +822,105 @@ def test_health_is_written_before_the_first_slow_call(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         mod.daemon()
     assert seen == [True]
+
+
+# --- A moment in which no panel state can be read must not start the cap again ---
+
+def _unreadable(*ticks):
+    at = {}
+    for t in ticks:
+        at[t] = lambda dpms: dpms.write_text("\n")
+        at[t + 1] = lambda dpms: dpms.write_text("On\n")
+    return at
+
+
+@pytest.mark.parametrize("ticks", [(200, 400, 600, 800), (299,), (300,), (301,)])
+def test_unreadable_moments_do_not_restart_the_cap(monkeypatch, tmp_path, ticks):
+    offs, _, _ = _screen(monkeypatch, tmp_path, 900, off_works=False, at=_unreadable(*ticks))
+    assert offs, "the panel stayed lit for 900 s and was never turned off"
+    assert offs[0] <= 1000.0 + 302, offs[0]
+
+
+def test_real_wake_still_restarts_the_cap(monkeypatch, tmp_path):
+    at = {100: lambda dpms: dpms.write_text("Off\n"), 200: lambda dpms: dpms.write_text("On\n")}
+    offs, _, _ = _screen(monkeypatch, tmp_path, 600, at=at)
+    assert offs and 1000.0 + 495 <= offs[0] <= 1000.0 + 505, offs
+
+
+# --- Readings that stay away for good: the panel may be lit, so an off is still due, but not on every tick ---
+
+def _blind(dpms):
+    dpms.write_text("\n")
+
+
+def _touch(tmp_path):
+    """What swayidle's resume (--input) leaves behind."""
+    return lambda dpms: (tmp_path / "taos-screen-guard.input").write_text("wake %d" % time.monotonic_ns())
+
+
+def _blind_screen(monkeypatch, tmp_path, ticks, at, start="On"):
+    """Like _screen, but once the reading is gone an off does not bring it back."""
+    mod = _load(_base_env(tmp_path))
+    clock = FakeClock(1000.0)
+    dpms_file = _dpms(tmp_path)
+    dpms_file.write_text(start + "\n")
+    offs, n = [], {"n": 0}
+
+    def fake_run(argv, **kw):
+        if argv[0] == mod.KSCREEN_DOCTOR and "off" in argv:
+            offs.append(clock.monotonic() - 1000.0)
+            if dpms_file.read_text().strip():
+                dpms_file.write_text("Off\n")
+        return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+
+    def step(secs):
+        clock.sleep(secs)
+        n["n"] += 1
+        at.get(n["n"], lambda f: None)(dpms_file)
+        if n["n"] >= ticks:
+            raise SystemExit(0)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _fake_swayidle())
+    _inject_clock(monkeypatch, mod, clock.monotonic, step)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    return offs
+
+
+def test_unreadable_from_the_start_still_gets_an_off(monkeypatch, tmp_path):
+    offs = _blind_screen(monkeypatch, tmp_path, 900, {}, start="")
+    assert offs and offs[0] <= 302, offs
+
+
+def test_wake_while_unreadable_gets_its_five_minutes_and_then_an_off(monkeypatch, tmp_path):
+    at = {100: lambda dpms: dpms.write_text("Off\n"), 110: _blind, 450: _touch(tmp_path)}
+    offs = [t for t in _blind_screen(monkeypatch, tmp_path, 1200, at) if t >= 450]
+    assert offs, "woken at 450 with no readings and never turned off"
+    assert 748 <= offs[0] <= 752, offs
+
+
+def test_wake_nobody_reported_while_unreadable_still_ends(monkeypatch, tmp_path):
+    # Idle held off by a video: swayidle reports no resume, so nothing tells the guard about the wake at 450.
+    at = {100: lambda dpms: dpms.write_text("Off\n"), 110: _blind}
+    offs = [t for t in _blind_screen(monkeypatch, tmp_path, 1200, at) if t >= 450]
+    assert offs and offs[0] <= 752, offs
+
+
+def test_unreadable_offs_are_a_cap_apart(monkeypatch, tmp_path):
+    offs = _blind_screen(monkeypatch, tmp_path, 900, {100: _blind})
+    assert offs and offs[0] <= 302, offs
+    assert len(offs) == 2 and offs[1] - offs[0] >= 300, (len(offs), offs[:5])
+
+
+def test_own_wake_counts_as_input(monkeypatch, tmp_path):
+    mod = _load(_base_env(tmp_path))
+    rc = {"on": 0}
+    monkeypatch.setattr(mod.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, rc["on"], "", ""))
+    stamp = Path(mod.INPUT_FILE)
+    rc["on"] = 1
+    assert mod.main(["--on"]) == 1
+    assert not stamp.exists(), "a wake that failed is no wake"
+    rc["on"] = 0
+    assert mod.main(["--on"]) == 0
+    assert stamp.exists()

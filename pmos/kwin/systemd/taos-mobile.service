@@ -6,6 +6,9 @@ Documentation=https://github.com/jaylfc/taOSmobile
 Conflicts=taos-kiosk.service plasma-mobile.service getty@tty1.service
 After=taos-kiosk.service plasma-mobile.service getty@tty1.service systemd-user-sessions.service dbus.socket
 Wants=dbus.socket
+# KWin can hang without exiting while it starts. This unit checks that, and brings the kiosk back. Required: a session
+# without its check must not start.
+Requires=taos-mobile-ready.service
 
 # The way back: when this unit fails, the kiosk returns. The unit cannot see a KWin that hangs later or a panel that
 # stays lit: taos-kwin-session watches both and then ends as a failure. No WatchdogSec here, because the login moves
@@ -37,8 +40,7 @@ Environment=XDG_SEAT=seat0
 # As root: no PIN, or a login method that never asks for it, means no session.
 ExecStartPre=+/usr/local/bin/taos-mobile-pin-check 10000
 ExecStart=/opt/taos/kwin/bin/taos-kwin-session --profile mobile
-# KWin can hang without exiting while it starts. Not up in time is a failure, so the kiosk returns.
-ExecStartPost=/usr/local/bin/taos-mobile-ready
+# No ExecStartPost here: it would race the session for the login on tty1 (see taos-mobile-ready.service).
 TimeoutStartSec=60
 # taos-kwin-session kills a hung KWin itself after 10 s.
 TimeoutStopSec=20
