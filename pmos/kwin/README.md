@@ -1,7 +1,8 @@
 # pmos/kwin: taos-screen-guard
 
 OLED safety for the Plasma Mobile KWin session: turns the panel off after an
-idle/cap window and re-anchors on wake. See `bin/taos-screen-guard`.
+idle/cap window and re-anchors on wake. A panel whose state cannot be read may be lit,
+so it is turned off after the cap too, then at most once per cap. See `bin/taos-screen-guard`.
 
 ## Install
 

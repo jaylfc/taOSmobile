@@ -10,11 +10,12 @@ inhibitors) turns the panel off after TAOS_SCREEN_GUARD_CAP seconds measured
 from the latest of: daemon start, lock activation, panel Off->On transition,
 or --input stamp.
 
-Panel state is read from the DRM dpms sysfs node (panel_on), not from a
+Panel state is read from the DRM dpms sysfs node (panel_state), not from a
 daemon-side flag, so a wake that flips the panel back on (KWin or power key)
 is always seen and re-anchors the cap. Writeback connectors (memory capture,
 their dpms always reads On) and disconnected ones are not panels. A panel that
-cannot be read is unknown, which is never treated as off.
+cannot be read is unknown, which is never treated as off: the cap still ends in
+an off, repeated at most once per cap, so a wake is not undone on every tick.
 
 The daemon writes HEALTH_FILE on every tick, one line: "<pid> <counter> <word>".
   ok     the panel is off, or lit within its time
@@ -123,11 +124,6 @@ def panel_state():
         if value:
             state = "off"
     return state
-
-
-def panel_on():
-    """True when a panel is known to be lit."""
-    return panel_state() == "on"
 
 
 def write_health(word):
@@ -334,7 +330,8 @@ def daemon():
     sway_proc = None
     current_threshold = None
     last_locked = None
-    last_panel_on = panel_on()
+    last_panel_on = panel_state() != "off"
+    last_off = None
     # Before the first busctl call, which can take seconds.
     write_health("ok" if panel_state() else "blind")
     while True:
@@ -375,17 +372,21 @@ def daemon():
         # A moment without a reading keeps the last known state: taking it for "off" would make the next good reading
         # look like a wake and start the cap again.
         state = panel_state()
-        panel_now = last_panel_on if state is None else state == "on"
-        if not last_panel_on and panel_now:
-            # Off->On wake (KWin or power key): re-anchor the cap so the next
-            # off is a full cap window after the wake, not right after it.
-            CAP_ANCHOR = now
-        last_panel_on = panel_now
+        if state is not None:
+            if not last_panel_on and state == "on":
+                # Off->On wake (KWin or power key): re-anchor the cap so the next
+                # off is a full cap window after the wake, not right after it.
+                CAP_ANCHOR = now
+            last_panel_on = state == "on"
 
         cap_for = now - CAP_ANCHOR
-        if cap_enabled and panel_now and cap_for >= CAP_SECONDS:
+        # No reading: the panel may be lit, whatever was read last (a wake need not reach us as input). The off is due,
+        # but nothing shows that it worked, so it is repeated once per cap and not on every tick.
+        due = state == "on" or (state is None and (last_off is None or now - last_off >= CAP_SECONDS))
+        if cap_enabled and due and cap_for >= CAP_SECONDS:
             rc = turn_off()
             if rc == 0:
+                last_off = now
                 # Re-read after the off. If the panel reads Off, remember it so
                 # a later wake is detected as an Off->On change and re-anchors.
                 # If it still reads On (kscreen-doctor said 0 but the panel
@@ -393,7 +394,9 @@ def daemon():
                 # stays true, so the next tick re-offs, which is the safer path
                 # (PR #66 blocker 1: forcing Off would also re-anchor and leave
                 # the panel lit a further full cap).
-                last_panel_on = panel_state() != "off"
+                after = panel_state()
+                if after is not None:
+                    last_panel_on = after == "on"
 
         state = panel_state()
         if state is None:
@@ -418,7 +421,10 @@ def main(argv=None):
     if a == "--off":
         return turn_off()
     if a == "--on":
-        return turn_on()
+        rc = turn_on()
+        if rc == 0:
+            record_input()   # a wake of our own gets its full cap, also when the panel cannot be read
+        return rc
     if a == "--input":
         return record_input()
     if a in ("-h", "--help"):
