@@ -104,11 +104,15 @@ The installer does not check that they load.
 * Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes
   those and puts the originals back, including every shared file (PAM, polkit, `taos-session-mode`, the screen guard
   and its unit). A file added later by hand is left alone by uninstall; one added inside `/opt/taos/shell` moves to
-  `shell.previous` at the next install and is dropped by the one after. A run that fails, or is killed and run again,
-  is undone first.
+  `shell.previous` at the next install and is dropped by the one after.
+* A run that fails is undone. One that was killed or lost power is undone by the next run, install or uninstall. If
+  something cannot be put back, it says what, keeps the saved originals in `/var/lib/taos-native-session/txn`, and the
+  next run tries again. An interrupted uninstall is finished the same way.
+* Only one install or uninstall runs at a time, and neither runs while `taos-mobile.service` is up.
 * A copy of `org.taos.mobileshell` in the account's `~/.local/share/plasma/shells` would win over `/opt`: it is moved to
   `/var/lib/taos-native-session/moved/`.
 * It warns, and carries on, when the PIN check fails or `~/.config/taos/sway.d/20-display.conf` saves a scale of 1.
 * The account must have uid 10000, the one `taos-mobile.service` runs as.
-* A user manager that is already running sees the new guard unit after its own `daemon-reload` or a reboot. A
-  `taos-screen-guard.service` in `~/.config/systemd/user` still wins over the installed one.
+* A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
+  `~/.config/systemd/user` would win over the installed one: the same unit stays, a different one is moved to
+  `/var/lib/taos-native-session/moved/` and comes back with `--uninstall`.

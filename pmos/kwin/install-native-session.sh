@@ -8,7 +8,8 @@
 # The bundle layout and what is installed where: README.md next to this file.
 # --root prefixes every path on the target, for tests. --user names the account of taos-mobile.service.
 #
-# Every change is noted in an undo journal before it is made, so a failed (or killed) run puts back what was there.
+# Every change is noted in an undo journal, on the disk, before it is made, so a run that failed, was killed or lost
+# power puts back what was there. One run at a time, and never under a running native session.
 # installed.list is the running total of all good runs, and is what --uninstall works from.
 set -eu
 umask 022
@@ -18,6 +19,8 @@ STATE=/var/lib/taos-native-session
 HOLD=$STATE/txn
 TREES="/opt/taos/shell /opt/taos/shell.previous /opt/taos/kwin"
 TAB=$(printf '\t')
+NL='
+'
 BUNDLE= ROOT= USER_NAME= UNINSTALL=0 OPEN=0
 
 die() { echo "install-native-session: $*" >&2; exit 1; }
@@ -44,38 +47,67 @@ fi
 grep -q '^ID="\{0,1\}postmarketos"\{0,1\}$' "$ROOT/etc/os-release" 2>/dev/null || die "this is not a postmarketOS system"
 [ "$(uname -m)" = aarch64 ] || die "this machine is not aarch64"
 
+# One run at a time: a second one would take the first one's journal for a dead run's and undo it. The lock is on a
+# directory that is always there, so a refused run leaves nothing behind.
+exec 9<"$ROOT/etc"
+flock -n 9 || die "another install or uninstall is running"
+case $(systemctl is-active taos-mobile.service 2>/dev/null || true) in
+    active|activating|reloading|deactivating) die "the native session is running: go back first (taos-session-mode kiosk)" ;;
+esac
+unit_uid=$(sed -n 's/^User=//p' "$HERE/systemd/taos-mobile.service")
+
 # ---- the journal ----------------------------------------------------------------------------------------------
 present() { [ -e "$1" ] || [ -L "$1" ]; }
-journal() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$ROOT$HOLD/undo"; }
+# The "." marks a whole line: one cut short by a power loss is skipped, its change was never made. The sync puts the
+# line, and the copy a "back" line points to, on the disk before the change itself.
+journal() { printf '%s\t%s\t%s\t.\n' "$1" "$2" "${3:-}" >>"$ROOT$HOLD/undo"; sync; }
 record() { printf '%s\t%s%s\n' "$1" "$2" "${3:+$TAB$3}" >>"$ROOT$HOLD/list.add"; }
 listed() { [ -f "$ROOT$STATE/installed.list" ] && awk -F'\t' -v p="$1" '($1 == "F" || $1 == "B") && $2 == p { f = 1 } END { exit !f }' "$ROOT$STATE/installed.list"; }
 
-# Undo the unfinished run: newest entry first, then the directories it made.
+# Undo the unfinished run, newest entry first. Each entry is cut from the journal once it is undone, so a rollback that
+# is itself interrupted goes on where it stopped. Needs no free space: a full disk is a likely reason to be here.
+# If something cannot be put back it stops and returns 1, and keeps the journal and the saved originals.
 rollback() {
     set +e
-    dirs=
-    if [ -f "$ROOT$HOLD/undo" ]; then
-        sed -n '1!G;h;$p' "$ROOT$HOLD/undo" >"$ROOT$HOLD/undo.rev"
-        while IFS="$TAB" read -r op a b; do
-            case $op in
-                gone) rm -rf "$ROOT$a" ;;
-                back) if present "$ROOT$a"; then rm -rf "$ROOT$b"; mv "$ROOT$a" "$ROOT$b"; fi ;;
-                dir) dirs="$dirs $a" ;;
-            esac
-        done <"$ROOT$HOLD/undo.rev"
+    undo=$ROOT$HOLD/undo dirs= entries= failed=
+    [ ! -f "$undo" ] || entries=$(LC_ALL=C awk -F'\t' '
+        { at[NR] = n + 0; line[NR] = $4 == "." ? $1 "\t" $2 "\t" $3 : ""; n += length($0) + 1 }
+        END { for (i = NR; i > 0; i--) if (line[i] != "") print at[i] "\t" line[i] }' "$undo") || failed="the journal"
+    set -f; IFS=$NL
+    for e in $entries; do
+        at=${e%%"$TAB"*}; e=${e#*"$TAB"}
+        op=${e%%"$TAB"*}; e=${e#*"$TAB"}
+        a=${e%%"$TAB"*}; b=${e#*"$TAB"}
+        case $op in
+            gone) rm -rf "$ROOT$a" || failed=$a ;;
+            back) ! present "$ROOT$a" || { rm -rf "$ROOT$b" && mv "$ROOT$a" "$ROOT$b"; } || failed=$b ;;
+            # The state directory still holds the journal: its turn comes at the end.
+            dir) rmdir "$ROOT$a" 2>/dev/null || dirs="$dirs$NL$a"; continue ;;
+        esac
+        [ -z "$failed" ] || break
+        truncate -s "$at" "$undo"
+        sync
+    done
+    if [ -z "$failed" ]; then
+        rm -rf "$ROOT$HOLD"
+        for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null; done
     fi
-    rm -rf "$ROOT$HOLD"
-    for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null; done
+    unset IFS; set +f
     set -e
+    [ -z "$failed" ] || { warn "could not put back $failed; the saved originals are kept in $HOLD, run this again"; return 1; }
 }
 
 on_exit() {
     rc=$?
+    trap '' INT TERM HUP
     if [ "$OPEN" = 1 ] && [ ! -f "$ROOT$HOLD/done" ]; then
-        rollback
-        systemctl daemon-reload || warn "systemctl daemon-reload failed"
-        echo "install-native-session: failed: what was there before has been put back" >&2
         [ "$rc" -ne 0 ] || rc=1
+        if rollback; then
+            echo "install-native-session: failed: what was there before has been put back" >&2
+        else
+            echo "install-native-session: failed, and NOT everything was put back" >&2
+        fi
+        systemctl daemon-reload || warn "systemctl daemon-reload failed"
     fi
     exit "$rc"
 }
@@ -87,21 +119,45 @@ finish() { rm -rf "$ROOT/opt/taos/shell.previous.taos-old" "$ROOT/opt/taos/kwin.
 
 # A run that was killed (power loss, kill -9) left its journal behind: finish it, one way or the other.
 recover() {
+    if [ -f "$ROOT$STATE/installed.list.removing" ]; then
+        echo "finishing an earlier uninstall"
+        forget
+    fi
     present "$ROOT$HOLD" || return 0
     if [ -f "$ROOT$HOLD/done" ]; then
         finish
     else
         echo "undoing an earlier run that did not finish"
-        rollback
+        rollback || die "an earlier run could not be undone; nothing else was changed"
     fi
 }
 
 # ---- uninstall ------------------------------------------------------------------------------------------------
+# The running user manager (if there is one) learns about the changed guard unit. Best effort: a reboot does it too.
+reload_user() {
+    [ -S "$ROOT/run/user/$unit_uid/systemd/private" ] || return 0
+    name=$(awk -F: -v u="$unit_uid" '$3 == u { print $1; exit }' "$ROOT/etc/passwd")
+    runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$unit_uid" systemctl --user daemon-reload ||
+        warn "the user manager of $name did not reload its units; it will after a reboot"
+}
+
+# The second half of an uninstall: everything is restored, now drop the backups. Only what the list names: each backup
+# by its path, then the directories that are left empty. Can be run again after an interruption.
+forget() {
+    list=$ROOT$STATE/installed.list.removing
+    dirs=$(awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r)
+    awk -F'\t' '$1 == "B" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$STATE/backup$p"; done
+    awk -F'\t' '$1 == "T" { print $2 }' "$list" | while IFS= read -r p; do rm -rf "$ROOT$STATE/backup$p"; done
+    [ ! -d "$ROOT$STATE/backup" ] || find "$ROOT$STATE/backup" -depth -type d -exec rmdir {} \; 2>/dev/null || true
+    rm -f "$list"
+    for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null || true; done
+}
+
 uninstall() {
     recover
     list=$ROOT$STATE/installed.list
     [ -f "$list" ] || { echo "nothing installed ($STATE/installed.list is missing)"; return 0; }
-    awk -F'\t' '$1 == "F" || $1 == "B" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$p"; done
+    awk -F'\t' '$1 == "F" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$p"; done
     awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r | while IFS= read -r p; do rmdir "$ROOT$p" 2>/dev/null || true; done
     # The trees as they were: directories with their modes, and every file that is now missing. A file that is there
     # now was not written by us, and stays.
@@ -118,7 +174,9 @@ uninstall() {
     done
     awk -F'\t' '$1 == "B" { print $2 }' "$list" | while IFS= read -r p; do
         mkdir -p "$(dirname "$ROOT$p")"
-        cp -a "$ROOT$STATE/backup$p" "$ROOT$p"
+        # By rename: a login file or the switch back to the kiosk is never missing, not even for a moment.
+        cp -a "$ROOT$STATE/backup$p" "$ROOT$p.taos-new"
+        mv -f "$ROOT$p.taos-new" "$ROOT$p"
     done
     # Oldest first: that is the copy that was there before us. A later one stays where it is, never deleted.
     awk -F'\t' '$1 == "M"' "$list" | while IFS="$TAB" read -r _ orig saved; do
@@ -128,16 +186,14 @@ uninstall() {
             mv "$ROOT$saved" "$ROOT$orig"
         fi
     done
-    dirs=$(awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r)
-    # Only what the list names: each backup by its path, then the directories that are left empty. The list is renamed
-    # first, so a second go after an interruption does not remove what was just restored.
+    # The restored files are on the disk before the backups go. The list is renamed first, so a second go after an
+    # interruption does not remove what was just restored.
+    sync
     mv "$list" "$list.removing"
-    awk -F'\t' '$1 == "B" { print $2 }' "$list.removing" | while IFS= read -r p; do rm -f "$ROOT$STATE/backup$p"; done
-    awk -F'\t' '$1 == "T" { print $2 }' "$list.removing" | while IFS= read -r p; do rm -rf "$ROOT$STATE/backup$p"; done
-    [ ! -d "$ROOT$STATE/backup" ] || find "$ROOT$STATE/backup" -depth -type d -exec rmdir {} \; 2>/dev/null || true
-    rm -f "$list.removing"
-    for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null || true; done
+    sync
+    forget
     systemctl daemon-reload
+    reload_user
     echo "removed the native session; the kiosk was not touched"
 }
 
@@ -175,7 +231,6 @@ for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher; do
 done
 [ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
 
-unit_uid=$(sed -n 's/^User=//p' "$HERE/systemd/taos-mobile.service")
 [ -n "$USER_NAME" ] || USER_NAME=$(awk -F: -v u="$unit_uid" '$3 == u { print $1; exit }' "$ROOT/etc/passwd")
 account=$(awk -F: -v n="$USER_NAME" '$1 == n { print $3 ":" $6; exit }' "$ROOT/etc/passwd")
 [ -n "$USER_NAME" ] && [ -n "$account" ] || die "no such account: ${USER_NAME:-uid $unit_uid}"
@@ -318,17 +373,25 @@ put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-ses
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
 
+# set_aside <path> <what>: move something of the account's that would win over ours out of the way, and keep it
+set_aside() {
+    mkd "$STATE/moved"
+    saved=$STATE/moved/${1##*/}.$(date +%Y%m%d-%H%M%S).$$
+    journal gone "$saved"
+    cp -a "$ROOT$1" "$ROOT$saved"
+    journal back "$saved" "$1"
+    rm -rf "$ROOT$1"
+    record M "$1" "$saved"
+    echo "moved $2 $1 to $saved"
+}
+
 # A copy of our lock package in the account's own data directory wins over /opt: move it out of Plasma's sight.
 own=$home/.local/share/plasma/shells/org.taos.mobileshell
-if present "$ROOT$own"; then
-    mkd "$STATE/moved"
-    saved=$STATE/moved/org.taos.mobileshell.$(date +%Y%m%d-%H%M%S).$$
-    journal gone "$saved"
-    cp -a "$ROOT$own" "$ROOT$saved"
-    journal back "$saved" "$own"
-    rm -rf "$ROOT$own"
-    record M "$own" "$saved"
-    echo "moved the old lock screen copy $own to $saved"
+! present "$ROOT$own" || set_aside "$own" "the old lock screen copy"
+# So does a guard unit in the account's own unit directory. The same unit there does no harm and stays.
+own=$home/.config/systemd/user/taos-screen-guard.service
+if present "$ROOT$own" && ! diff "$ROOT$own" "$HERE/systemd/taos-screen-guard.service" >/dev/null 2>&1; then
+    set_aside "$own" "a different screen guard unit"
 fi
 
 systemctl daemon-reload
@@ -364,9 +427,12 @@ if [ -s "$ROOT$STATE/installed.list" ]; then
     journal back "$HOLD/list.old" "$STATE/installed.list"
 fi
 mv -f "$ROOT$HOLD/list.new" "$ROOT$STATE/installed.list"
+sync
 mv "$ROOT$HOLD/undo" "$ROOT$HOLD/done"
 OPEN=0
+sync
 finish
+reload_user
 
 # ---- reports: the install stands whatever they say ------------------------------------------------------------
 if verdict=$(TAOS_ETC="$ROOT/etc" "$ROOT/usr/local/bin/taos-mobile-pin-check" "$uid" 2>&1); then

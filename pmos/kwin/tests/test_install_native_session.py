@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import socket
 import stat
 import subprocess
 from pathlib import Path
@@ -54,6 +55,7 @@ class Rig:
             "etc/os-release": 'ID="postmarketos"\n',
             "etc/passwd": "root:x:0:0::/root:/bin/sh\njay:x:10000:10000::/home/jay:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n",
             "etc/shadow": "jay:%s:19000:0:::::\n" % HASH,
+            "etc/pam.d/kde": "auth include base-auth\n",
         }.items():
             write(self.root / name, text)
         for d in ("etc/pam.d", "etc/polkit-1/rules.d", "etc/systemd/system", "etc/systemd/user", "usr/local/bin",
@@ -69,18 +71,21 @@ class Rig:
         self.stub("id", "echo 0")
         self.stub("uname", "echo aarch64")
         self.stub("chown", "exit 0")
+        self.stub("sync", "exit 0")
+        self.stub("runuser", 'echo "runuser $*" >>"%s"' % self.log)
         self.systemctl()
 
     def stub(self, name, body):
         write(self.stubs / name, "#!/bin/sh\n%s\n" % body, 0o755)
 
-    def systemctl(self, mobile="static", kiosk="enabled", reload="exit 0"):
+    def systemctl(self, mobile="static", kiosk="enabled", reload="exit 0", active="inactive"):
         self.stub("systemctl", """echo "$*" >>"%s"
 case "$*" in
 "is-enabled taos-kiosk.service") echo %s ;;
 "is-enabled taos-mobile.service") echo %s ;;
+"is-active taos-mobile.service") echo %s ;;
 daemon-reload) %s ;;
-esac""" % (self.log, kiosk, mobile, reload))
+esac""" % (self.log, kiosk, mobile, active, reload))
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -165,11 +170,12 @@ def test_good_install(rig):
     assert leftovers == []
 
 
-def test_only_reload_and_is_enabled_are_ever_asked_of_systemctl(rig):
+def test_only_reload_and_questions_are_ever_asked_of_systemctl(rig):
     assert rig.install().returncode == 0
     assert rig.run("--uninstall").returncode == 0
-    assert rig.calls() == ["is-enabled taos-kiosk.service", "daemon-reload", "is-enabled taos-mobile.service",
-                           "is-enabled taos-kiosk.service", "daemon-reload"]
+    assert rig.calls() == ["is-active taos-mobile.service", "is-enabled taos-kiosk.service", "daemon-reload",
+                           "is-enabled taos-mobile.service", "is-enabled taos-kiosk.service",
+                           "is-active taos-mobile.service", "daemon-reload"]
 
 
 def test_the_old_lock_copy_is_moved_and_kept(rig):
@@ -441,3 +447,163 @@ def test_a_second_run_killed_at_the_commit_keeps_the_first_list(rig):
     rig.systemctl(kiosk="disabled")  # recovers, then refuses
     assert rig.install().returncode == 1
     assert rig.snapshot() == first
+
+
+UNIT = "home/jay/.config/systemd/user/taos-screen-guard.service"
+
+
+@pytest.mark.parametrize("state", ["active", "activating", "deactivating"])
+@pytest.mark.parametrize("args", ["install", "uninstall"])
+def test_nothing_is_changed_under_a_running_native_session(rig, state, args):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    rig.systemctl(active=state)
+    before = rig.snapshot()
+    r = rig.install() if args == "install" else rig.run("--uninstall")
+    assert r.returncode == 1 and "native session is running" in r.stderr
+    assert rig.snapshot() == before
+
+
+@pytest.mark.parametrize("args", ["install", "uninstall"])
+def test_a_second_run_at_the_same_time_is_refused(rig, args):
+    """The second run must not take the first one's journal for a dead one."""
+    used_phone(rig)
+    inner = "--uninstall" if args == "uninstall" else '--bundle "%s"' % rig.bundle
+    rig.systemctl(reload='[ ! -e "{1}/before" ] || exit 0; find "{0}" >"{1}/before"; sh "{2}" {3} --root "{0}" >"{1}/second" 2>&1; echo "rc $?" >>"{1}/second"; '
+                         'find "{0}" >"{1}/after"'.format(rig.root, rig.stubs, SCRIPT, inner))
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    second = (rig.stubs / "second").read_text()
+    assert "another install or uninstall is running" in second and second.endswith("rc 1\n")
+    assert (rig.stubs / "before").read_text() == (rig.stubs / "after").read_text()
+
+
+def test_a_rollback_that_fails_keeps_the_originals_and_says_so(rig):
+    used_phone(rig)
+    pristine = rig.snapshot()
+    rig.systemctl(mobile="enabled")
+    rig.stub("mv", 'case "$*" in *txn/old/etc/pam.d/kde-smartcard*) echo "mv: no space" >&2; exit 1 ;; esac\nexec /bin/mv "$@"')
+    r = rig.install()
+    assert r.returncode == 1 and "has been put back" not in r.stderr
+    assert "could not put back /etc/pam.d/kde-smartcard" in r.stderr and "NOT everything" in r.stderr
+    assert rig.read("var/lib/taos-native-session/txn/old/etc/pam.d/kde-smartcard") == "auth include stock2\n"
+    r = rig.run("--uninstall")  # still broken: refuses, and still keeps them
+    assert r.returncode == 1 and "could not be undone" in r.stderr
+    assert rig.read("var/lib/taos-native-session/txn/old/etc/pam.d/kde-smartcard") == "auth include stock2\n"
+    (rig.stubs / "mv").unlink()
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.snapshot() == pristine
+
+
+def test_a_rollback_needs_no_free_space(rig):
+    """No tool may write a new file while undoing: on a full disk it would come out empty."""
+    used_phone(rig)
+    pristine = rig.snapshot()
+    rig.systemctl(mobile="enabled", reload='cd "%s/var/lib/taos-native-session/txn" && ls >"%s/held" && chmod 500 .' % (rig.root, rig.stubs))
+    rig.stub("rm", 'chmod 700 "%s/var/lib/taos-native-session/txn" 2>/dev/null; exec /bin/rm "$@"' % rig.root)
+    rig.stub("mv", 'case "$*" in *txn/old*) chmod 700 "%s/var/lib/taos-native-session/txn" ;; esac\nexec /bin/mv "$@"' % rig.root)
+    r = rig.install()
+    assert r.returncode == 1 and "has been put back" in r.stderr, r.stderr
+    assert "undo.rev" not in r.stderr
+    assert rig.snapshot() == pristine
+
+
+@pytest.mark.parametrize("at", ["shell.previous.taos-old", "txn/old/usr/local/bin/taos-session-mode"])
+def test_a_rollback_that_is_killed_goes_on_where_it_stopped(rig, at):
+    """Killed just after it renamed `at` back: a second rollback must not start again from the newest entry."""
+    used_phone(rig)
+    pristine = rig.snapshot()
+    rig.systemctl(mobile="enabled")
+    rig.stub("mv", '/bin/mv "$@" || exit 1\ncase "$1" in *%s) kill -9 $PPID ;; esac' % at)
+    assert rig.install().returncode == -9
+    (rig.stubs / "mv").unlink()
+    rig.systemctl()
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert rig.snapshot() == pristine
+
+
+def test_a_journal_line_cut_short_is_skipped(rig):
+    used_phone(rig)
+    pristine = rig.snapshot()
+    rig.systemctl(reload="kill -9 $PPID")
+    assert rig.install().returncode == -9
+    with open(rig.root / "var/lib/taos-native-session/txn/undo", "a") as f:
+        f.write("gone\t/etc")
+    rig.systemctl()
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.snapshot() == pristine
+
+
+def test_every_journal_line_is_on_the_disk_before_its_change(rig):
+    used_phone(rig)
+    rig.stub("sync", 'u="%s/var/lib/taos-native-session/txn/undo"; [ ! -f "$u" ] || cp "$u" "%s/synced"' % (rig.root, rig.stubs))
+    rig.stub("mv", 'u="%s/var/lib/taos-native-session/txn/undo"; [ ! -f "$u" ] || cmp -s "$u" "%s/synced" || touch "%s/unsynced"\n'
+                   'exec /bin/mv "$@"' % (rig.root, rig.stubs, rig.stubs))
+    assert rig.install().returncode == 0
+    assert (rig.stubs / "synced").exists() and not (rig.stubs / "unsynced").exists()
+
+
+@pytest.mark.parametrize("then", ["uninstall", "install"])
+def test_an_uninstall_killed_while_dropping_backups_is_finished(rig, then):
+    used_phone(rig)
+    pristine = rig.snapshot()
+    assert rig.install().returncode == 0
+    rig.stub("rm", 'case "$*" in *backup/etc/pam.d/kde-fingerprint*) kill -9 $PPID; exit 0 ;; esac\nexec /bin/rm "$@"')
+    rig.run("--uninstall")
+    (rig.stubs / "rm").unlink()
+    assert (rig.root / "var/lib/taos-native-session/installed.list.removing").exists()
+    if then == "install":
+        r = rig.install()
+        assert r.returncode == 0 and "finishing an earlier uninstall" in r.stdout, r.stderr
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.snapshot() == pristine
+
+
+def test_uninstall_never_leaves_a_login_file_missing(rig):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    gone = rig.stubs / "gone"
+    watch = 'for f in etc/pam.d/kde-fingerprint etc/pam.d/kde-smartcard usr/local/bin/taos-session-mode; do [ -e "%s/$f" ] || touch "%s"; done\n' % (rig.root, gone)
+    for tool in ("cp", "mv", "rm"):
+        rig.stub(tool, watch + 'exec /bin/%s "$@"' % tool)
+    assert rig.run("--uninstall").returncode == 0
+    assert not gone.exists()
+    assert rig.read("etc/pam.d/kde-fingerprint") == "auth include stock\n"
+
+
+def test_a_different_guard_unit_of_the_account_is_moved_and_put_back(rig):
+    write(rig.root / UNIT, "[Service]\nExecStart=/old/guard\n")
+    pristine = rig.snapshot()
+    r = rig.install()
+    assert r.returncode == 0 and "a different screen guard unit" in r.stdout, r.stderr
+    assert not (rig.root / UNIT).exists()
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.snapshot() == pristine
+
+
+def test_the_same_guard_unit_of_the_account_stays(rig):
+    write(rig.root / UNIT, (KWIN / "systemd/taos-screen-guard.service").read_text())
+    assert rig.install().returncode == 0
+    assert (rig.root / UNIT).exists()
+
+
+def test_a_running_user_manager_is_reloaded(rig, monkeypatch):
+    want = "runuser -u jay -- env XDG_RUNTIME_DIR=/run/user/10000 systemctl --user daemon-reload"
+    assert rig.install().returncode == 0
+    assert want not in rig.calls()  # no user manager, nothing to reload
+    private = rig.root / "run/user/10000/systemd"
+    private.mkdir(parents=True)
+    monkeypatch.chdir(private)  # a unix socket path has a length limit
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind("private")
+        assert rig.install().returncode == 0
+        assert rig.calls().count(want) == 1
+        assert rig.run("--uninstall").returncode == 0
+        assert rig.calls().count(want) == 2
+
+
+def test_it_installs_the_guard_that_writes_the_health_file(rig):
+    """The native session ends itself after a minute without it."""
+    assert rig.install().returncode == 0
+    assert "taos-screen-guard.health" in rig.read("usr/local/bin/taos-screen-guard")
