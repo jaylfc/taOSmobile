@@ -7,7 +7,7 @@ so it is turned off after the cap too, then at most once per cap. See `bin/taos-
 ## Install
 
 `taos-screen-guard.service` is a systemd **user** unit (graphical-session.target),
-so install it into the per-user unit dir and enable it with `--user`:
+so to use it under Plasma Mobile, install it into the per-user unit dir and enable it with `--user`:
 
 ```sh
 install -D -m 0644 pmos/kwin/systemd/taos-screen-guard.service \
@@ -71,4 +71,54 @@ the kiosk, and `taos-session-mode native` starts this by hand (`taos-session-mod
 `tests/systemd_session_start.sh` starts these units on a real systemd (CI does it on every pull request, never run it on
 a phone or a desktop).
 
-Not installed by any script yet. It needs the native shell in `/opt/taos` and `taos-screen-guard` in place.
+## Installing it beside the kiosk
+
+```sh
+sudo pmos/kwin/install-native-session.sh --bundle <dir> [--user <name>]
+sudo pmos/kwin/install-native-session.sh --uninstall
+```
+
+Run it on the phone from a checkout that has `pmos/kwin` and `pmos/kiosk`. It refuses anything that is not
+postmarketOS on aarch64 with `taos-kiosk.service` enabled. It never enables or starts a unit (`daemon-reload` only), and
+exits non-zero if `taos-mobile.service` ends up enabled or the kiosk does not.
+
+The bundle is made elsewhere. Plain files only (copy with `cp -L`), no links:
+
+```
+MANIFEST            sha256sum lines for every other file in the bundle, paths relative to it
+bin/                taos-shell-session (script), taos-bar, taos-launcher (required), taos-overview and the rest
+bin/qt.conf         optional, not linked
+lib/                the bundle's own Qt and LayerShellQt libraries
+plugins/            platforms/libqwayland.so and wayland-shell-integration/liblayer-shell.so (required), others
+qml/                optional
+kwin/               the taOS native/kwin source tree, with its install.sh
+```
+
+Every ELF must be aarch64. The session unsets `LD_LIBRARY_PATH` and `QT_PLUGIN_PATH`, so the binaries must find their
+Qt by themselves from `/opt/taos/shell` (RUNPATH `$ORIGIN/../lib`, and `bin/qt.conf` or a matching built-in prefix).
+The installer does not check that they load.
+
+| What | Where |
+|---|---|
+| `bin/`, `lib/`, `plugins/`, `qml/`, `MANIFEST` | `/opt/taos/shell` (the old one stays in `shell.previous`) |
+| `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
+| a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
+| `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
+| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit) | `/etc/systemd/system`, `/etc/systemd/user` |
+| the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
+
+* Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes
+  those and puts the originals back, including every shared file (PAM, polkit, `taos-session-mode`, the screen guard
+  and its unit). A file added later by hand is left alone by uninstall; one added inside `/opt/taos/shell` moves to
+  `shell.previous` at the next install and is dropped by the one after.
+* A run that fails is undone. One that was killed or lost power is undone by the next run, install or uninstall. If
+  something cannot be put back, it says what, keeps the saved originals in `/var/lib/taos-native-session/txn`, and the
+  next run tries again. An interrupted uninstall is finished the same way.
+* Only one install or uninstall runs at a time, and neither runs while `taos-mobile.service` is up.
+* A copy of `org.taos.mobileshell` in the account's `~/.local/share/plasma/shells` would win over `/opt`: it is moved to
+  `/var/lib/taos-native-session/moved/`.
+* It warns, and carries on, when the PIN check fails or `~/.config/taos/sway.d/20-display.conf` saves a scale of 1.
+* The account must have uid 10000, the one `taos-mobile.service` runs as.
+* A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
+  `~/.config/systemd/user` would win over the installed one: the same unit stays, a different one is moved to
+  `/var/lib/taos-native-session/moved/` and comes back with `--uninstall`.
