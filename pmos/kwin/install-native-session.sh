@@ -153,6 +153,26 @@ forget() {
     for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null || true; done
 }
 
+# Files and links alike.
+same() {
+    if [ -L "$1" ] || [ -L "$2" ]; then
+        [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]
+    else
+        diff "$1" "$2" >/dev/null 2>&1
+    fi
+}
+
+# put_back <copy> <path>: by rename, and only once the new file is whole. A copy cut short by a full disk must never
+# stand in the original's place: the next run would take it for the original. A login file is never missing either.
+put_back() {
+    rm -f "$2.taos-new"
+    if ! cp -a "$1" "$2.taos-new" || ! same "$1" "$2.taos-new"; then
+        rm -f "$2.taos-new"
+        die "could not put back ${2#"$ROOT"}; the original is kept in ${1#"$ROOT"}, run this again"
+    fi
+    mv -f "$2.taos-new" "$2"
+}
+
 uninstall() {
     recover
     list=$ROOT$STATE/installed.list
@@ -160,7 +180,7 @@ uninstall() {
     awk -F'\t' '$1 == "F" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$p"; done
     awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r | while IFS= read -r p; do rmdir "$ROOT$p" 2>/dev/null || true; done
     # The trees as they were: directories with their modes, and every file that is now missing. A file that is there
-    # now was not written by us, and stays.
+    # now was not written by us, and stays. If it differs from the original, the original is kept too.
     awk -F'\t' '$1 == "T" { print $2 }' "$list" | while IFS= read -r t; do
         old=$ROOT$STATE/backup$t
         (cd "$old" && find . -type d) | while IFS= read -r p; do
@@ -169,21 +189,29 @@ uninstall() {
             chown "$(stat -c %u:%g "$old/$p")" "$ROOT$t/$p"
         done
         (cd "$old" && find . ! -type d) | while IFS= read -r p; do
-            present "$ROOT$t/$p" || cp -a "$old/$p" "$ROOT$t/$p"
+            if ! present "$ROOT$t/$p"; then
+                put_back "$old/$p" "$ROOT$t/$p"
+            elif ! same "$old/$p" "$ROOT$t/$p"; then
+                saved=$STATE/moved/originals.$(date +%Y%m%d-%H%M%S).$$$t/${p#./}
+                mkdir -p "$(dirname "$ROOT$saved")"
+                mv "$old/$p" "$ROOT$saved"
+                warn "$t/${p#./} is not the original; it stays, and the original is in $saved"
+            fi
         done
     done
     awk -F'\t' '$1 == "B" { print $2 }' "$list" | while IFS= read -r p; do
         mkdir -p "$(dirname "$ROOT$p")"
-        # By rename: a login file or the switch back to the kiosk is never missing, not even for a moment.
-        cp -a "$ROOT$STATE/backup$p" "$ROOT$p.taos-new"
-        mv -f "$ROOT$p.taos-new" "$ROOT$p"
+        put_back "$ROOT$STATE/backup$p" "$ROOT$p"
     done
     # Oldest first: that is the copy that was there before us. A later one stays where it is, never deleted.
     awk -F'\t' '$1 == "M"' "$list" | while IFS="$TAB" read -r _ orig saved; do
         if present "$ROOT$orig"; then
             warn "$orig exists again; the copy moved away earlier stays in $saved"
         elif present "$ROOT$saved"; then
-            mv "$ROOT$saved" "$ROOT$orig"
+            # Another file system is possible, and there mv copies: the last step is a rename here too.
+            rm -rf "$ROOT$orig.taos-new"
+            mv "$ROOT$saved" "$ROOT$orig.taos-new" || { rm -rf "$ROOT$orig.taos-new"; die "could not put back $orig; it is kept in $saved, run this again"; }
+            mv "$ROOT$orig.taos-new" "$ROOT$orig"
         fi
     done
     # The restored files are on the disk before the backups go. The list is renamed first, so a second go after an
