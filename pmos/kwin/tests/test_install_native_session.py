@@ -613,6 +613,7 @@ def test_it_installs_the_guard_that_writes_the_health_file(rig):
 def full_disk(rig, what):
     """cp and a mv to another file system: the first one that writes `what` leaves an empty file and fails."""
     body = """for last; do :; done
+last=$(printf '%%%%s' "$last" | sed 's|/\\./|/|g')
 case "$last" in *%s|*%s.taos-new) if [ ! -e "%s/full" ]; then touch "%s/full"; rm -rf "$last"; : >"$last"; echo "no space left" >&2; exit 1; fi ;; esac
 exec /bin/%%s "$@\"""" % (what, what, rig.stubs, rig.stubs)
     for tool in ("cp", "mv"):
