@@ -1,0 +1,61 @@
+name: Phone shell bundle
+
+# Builds the native shell for the phone (aarch64, musl) from the taOS commit in pmos/kwin/shell-bundle.ref and starts it
+# in a container that has no Qt. The artifact is what install-native-session.sh takes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pmos/kwin/shell-bundle.ref"
+      - "pmos/kwin/build-shell-bundle.sh"
+      - "pmos/kwin/install-native-session.sh"
+      - "pmos/kwin/tests/run-bundle-headless.sh"
+      - ".github/workflows/shell-bundle.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - id: ref
+        run: |
+          ref=$(cat pmos/kwin/shell-bundle.ref)
+          [[ $ref =~ ^[0-9a-f]{40}$ ]] || { echo "shell-bundle.ref is not a full commit"; exit 1; }
+          echo "sha=$ref" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: jaylfc/taOS
+          ref: ${{ steps.ref.outputs.sha }}
+          path: taos
+      # docker run, not `container:`: JavaScript actions cannot run inside an Alpine container on arm64.
+      - name: Build in alpine:edge
+        run: |
+          mkdir out
+          docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
+            apk add --no-cache build-base cmake samurai pkgconf rust cargo patchelf linux-headers git coreutils \
+              qt6-qtbase-dev qt6-qtdeclarative-dev qt6-qtshadertools-dev qt6-qtsvg-dev qt6-qtwayland-dev \
+              layer-shell-qt-dev extra-cmake-modules wayland-dev wayland-protocols pulseaudio-dev zlib-dev mesa-egl mesa-gles mesa-dri-gallium
+            sh pmos/kwin/build-shell-bundle.sh taos out/bundle'
+      - name: Install and start it without Qt
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
+            apk add --no-cache sway grim dbus flock font-dejavu
+            sh pmos/kwin/tests/run-bundle-headless.sh /w/out/bundle /w/out/shots'
+      # A tar, because an artifact loses the executable bits.
+      - name: Pack
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" out
+          [ ! -f out/bundle/MANIFEST ] || tar -C out -czf out/taos-shell-bundle-aarch64.tar.gz bundle
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taos-shell-bundle-aarch64
+          path: |
+            out/taos-shell-bundle-aarch64.tar.gz
+            out/shots
+          if-no-files-found: warn

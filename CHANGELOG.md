@@ -7,6 +7,7 @@ entry describes the state when its PR merged.
 ## [Unreleased]
 
 ### Added
+- `pmos/kwin/build-shell-bundle.sh` and the `Phone shell bundle` CI job build the native shell for the phone (aarch64, musl) from the taOS commit in `pmos/kwin/shell-bundle.ref`, with its own Qt, Mesa and loader, and start it in a container without Qt. Not run on the handset (tsk-vnrlsx).
 - `pmos/kwin/install-native-session.sh` installs the native session and its shell bundle beside the kiosk, without enabling or starting anything, and `--uninstall` puts the phone back as it was. Tested against a fake root only, not run on the handset (tsk-vnrlsx).
 - `taos-mobile.service` and `taos-session-mode native`: the native taOS session on KWin. Not enabled; it refuses an account with no PIN, and any failure brings the kiosk back. `taos-mobile-ready.service` checks each start from outside the session (tsk-vnrlsx).
 - Adds the kernel crash-trace config as a real Kconfig fragment, `pmos/kernel/config-r9-crash-trace.fragment` (six `=y` options, plain Kconfig not a diff), plus a well-formed ramoops DTS patch for the handset (`0004-arm64-dts-qcom-sm7325-nothing-spacewar-ramoops.patch`) that applies cleanly against the committed DTS fixture. `pmos/kernel/README.md` documents the fragment, the mandatory `/proc/iomem` System RAM check before flash, and both application methods (pmbootstrap kconfig edit, or append with checksum); applying it is pmaports work outside this repo. (#67)

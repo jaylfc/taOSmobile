@@ -1,0 +1,62 @@
+#!/bin/sh
+# run-bundle-headless.sh <bundle> <shots dir>: CI only, in an aarch64 Alpine container WITHOUT Qt, like a phone whose own
+# Qt does not fit. Installs the bundle with the real installer into a fake root, moves the shell to its real place and
+# starts the bar and the home screen on a headless phone-size screen.
+set -eu
+bundle=${1:?} shots=${2:?}
+here=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$shots"
+! ls /usr/lib/libQt6Core.so* 2>/dev/null || { echo "this container has Qt: the test would prove nothing" >&2; exit 1; }
+
+R=/tmp/root S=/tmp/stubs
+mkdir -p $R/etc/pam.d $R/etc/polkit-1/rules.d $R/etc/systemd/system $R/etc/systemd/user $R/usr/local/bin $R/var/lib $R/home/jay $S
+echo 'ID="postmarketos"' >$R/etc/os-release
+echo 'jay:x:10000:10000::/home/jay:/bin/sh' >$R/etc/passwd
+echo 'jay:$6$salt$hash:19000:0:::::' >$R/etc/shadow
+echo 'auth include base-auth' >$R/etc/pam.d/kde
+cat >$S/systemctl <<'EOF'
+#!/bin/sh
+case "$*" in
+"is-enabled taos-kiosk.service") echo enabled ;;
+"is-enabled taos-mobile.service") echo static ;;
+"is-active "*) echo inactive ;;
+esac
+EOF
+chmod +x $S/systemctl
+find $R | sort >/tmp/before
+PATH=$S:$PATH sh "$here/install-native-session.sh" --bundle "$bundle" --root $R
+[ -x $R/opt/taos/kwin/bin/taos-kwin-session ]
+mkdir -p /opt/taos
+cp -a $R/opt/taos/shell /opt/taos/shell
+PATH=$S:$PATH sh "$here/install-native-session.sh" --uninstall --root $R
+find $R | sort | diff /tmp/before -
+
+export PATH=/opt/taos/shell/bin:$PATH XDG_RUNTIME_DIR=/tmp/rt HOME=/tmp/home
+mkdir -p $XDG_RUNTIME_DIR $HOME
+chmod 700 $XDG_RUNTIME_DIR
+taos-bar --version
+taos-launcher --version
+printf 'output HEADLESS-1 mode 1080x2400 scale 2.5\noutput HEADLESS-1 bg #203040 solid_color\n' >/tmp/sway.conf
+# A copy: the packaged file has a capability (sys_nice) that a container may not grant, and then it cannot start.
+cp /usr/bin/sway /tmp/sway
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 dbus-run-session -- /tmp/sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
+n=0
+until [ -S $XDG_RUNTIME_DIR/wayland-1 ]; do n=$((n + 1)); [ $n -lt 40 ] || { cat /tmp/sway.log; exit 1; }; sleep 0.5; done
+export WAYLAND_DISPLAY=wayland-1
+sleep 1
+grim "$shots/empty.png"
+rc=0
+for gl in software egl; do
+    [ $gl = egl ] || export QT_QUICK_BACKEND=software
+    taos-launcher daemon --home >/tmp/launcher-$gl.log 2>&1 & l=$!
+    taos-bar >/tmp/bar-$gl.log 2>&1 & b=$!
+    sleep 8
+    for p in $l $b; do kill -0 $p 2>/dev/null || { echo "$gl: a program ended by itself" >&2; rc=1; }; done
+    grim "$shots/shell-$gl.png" || rc=1
+    cmp -s "$shots/empty.png" "$shots/shell-$gl.png" && { echo "$gl: nothing was drawn" >&2; rc=1; }
+    kill $l $b 2>/dev/null || true
+    wait $l $b 2>/dev/null || true
+    unset QT_QUICK_BACKEND
+    echo "== $gl"; tail -n 20 /tmp/launcher-$gl.log /tmp/bar-$gl.log
+done
+exit $rc
