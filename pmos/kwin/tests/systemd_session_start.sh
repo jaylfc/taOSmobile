@@ -92,7 +92,10 @@ for m in hangs ends ends-later fails-later; do
     # Both of them really were in the ready check when the session ended.
     case $m in *-later) [ "$(sed 's/ .*//' "$LOG" | sort | tr '\n' ' ')" = "MAIN MAIN READY " ] && tail -n 1 "$LOG" | grep -qx 'MAIN ends' ||
         fail "$m: the session did not end during the ready check: $(tr '\n' ';' <"$LOG")" ;; esac
-    echo "$m: kiosk=$(state taos-kiosk) session=$(state taos-mobile)"
+    # An error brings the kiosk back by the session's own OnFailure, at once. The ready check would do it too, seconds later,
+    # and hide a broken OnFailure: then it is "failed". Stopped by the kiosk's start it is "inactive".
+    [ "$m" != fails-later ] || [ "$(state taos-mobile-ready)" = inactive ] || fail "$m: only the ready check brought the kiosk back"
+    echo "$m: kiosk=$(state taos-kiosk) session=$(state taos-mobile) check=$(state taos-mobile-ready)"
 done
 
 # ---- 3: leaving on purpose ------------------------------------------------------------------------------------
