@@ -76,7 +76,8 @@ Run it on the phone from a checkout that has `pmos/kwin` and `pmos/kiosk`. It re
 postmarketOS on aarch64 with `taos-kiosk.service` enabled. It never enables or starts a unit (`daemon-reload` only), and
 exits non-zero if `taos-mobile.service` ends up enabled or the kiosk does not.
 
-The bundle is made elsewhere. Plain files only (copy with `cp -L`), no links:
+The bundle is made by the `Phone shell bundle` CI job (`build-shell-bundle.sh`, from the taOS commit in
+`shell-bundle.ref`): unpack its `taos-shell-bundle-aarch64.tar.gz` as root. Plain files only (copy with `cp -L`), no links:
 
 ```
 MANIFEST            sha256sum lines for every other file in the bundle, paths relative to it
