@@ -40,8 +40,10 @@ the system `systemctl`.
 The native taOS shell on KWin, as a system unit for the phone's own account. It is never enabled: the phone boots into
 the kiosk, and `taos-session-mode native` starts this by hand (`taos-session-mode kiosk` goes back).
 
-* **The way back:** any failure starts `taos-kiosk.service` (`OnFailure=`, `Restart=no`).
-* **`taos-mobile-pin-check`** runs first, as root. It refuses an account with no PIN or a locked password, and refuses
+* **The way back:** any failure of the unit starts `taos-kiosk.service` (`OnFailure=`, `Restart=no`). After the start,
+  `taos-kwin-session` (taOS) watches the panel, the screen guard and KWin, and ends as a failure when one of them is stuck.
+* **`taos-mobile-pin-check`** runs first, as root. It refuses an account with no PIN or a locked password, refuses when
+  `/etc/pam.d/kde` (which takes the PIN) has no login rule, and refuses
   unless `/etc/pam.d/kde-fingerprint` and `kde-smartcard` (in `etc/pam.d/`) hold only `auth required pam_deny.so`.
   Never delete those two files: without them PAM falls back to another service.
 * **`taos-mobile-ready`** gives the session 30 s to have its Wayland socket, KWin on the session bus and the lock on.

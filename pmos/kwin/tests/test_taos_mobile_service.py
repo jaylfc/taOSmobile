@@ -42,12 +42,12 @@ def test_unit_runs_both_checks_and_the_mobile_profile():
 
 
 # ---- the PIN check --------------------------------------------------------------------------------------------
-def pin_check(tmp_path, shadow, pam=(DENY, DENY), uid="10000"):
+def pin_check(tmp_path, shadow, pam=(DENY, DENY), uid="10000", kde="auth include base-auth\n"):
     etc = tmp_path / "etc"
     (etc / "pam.d").mkdir(parents=True)
-    (etc / "passwd").write_text("root:x:0:0::/root:/bin/sh\njay:x:10000:10000::/home/jay:/bin/sh\n")
+    (etc / "passwd").write_text("root:x:0:0::/root:/bin/sh\njay:x:10000:10000::/nowhere:/bin/sh\n")
     (etc / "shadow").write_text(shadow)
-    for name, text in zip(("kde-fingerprint", "kde-smartcard"), pam):
+    for name, text in zip(("kde-fingerprint", "kde-smartcard", "kde"), (*pam, kde)):
         if text is not None:
             (etc / "pam.d" / name).write_text(text)
     return subprocess.run([str(KWIN / "bin" / "taos-mobile-pin-check"), uid], capture_output=True, text=True,
@@ -73,6 +73,12 @@ def test_pin_check_refuses_an_account_without_a_pin(tmp_path, shadow, why):
 def test_pin_check_refuses_a_way_in_without_the_pin(tmp_path, pam):
     r = pin_check(tmp_path, "jay:%s:19000:0:::::\n" % HASH, pam)
     assert r.returncode == 1 and "pam_deny.so" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("kde", [None, "", "# auth include base-auth\n", "account include base-account\n"])
+def test_pin_check_refuses_when_the_pin_could_not_unlock(tmp_path, kde):
+    r = pin_check(tmp_path, "jay:%s:19000:0:::::\n" % HASH, kde=kde)
+    assert r.returncode == 1 and "pam.d/kde has no login rule" in r.stderr, r.stderr
 
 
 def test_pin_check_refuses_an_unknown_account(tmp_path):
