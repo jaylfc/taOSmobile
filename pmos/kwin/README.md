@@ -21,6 +21,22 @@ systemctl --user start taos-screen-guard.service
 The unit is pulled in by `graphical-session.target` (`WantedBy=graphical-session.target`)
 and runs as the session user (no `User=` line).
 
+## Health file
+
+The daemon writes `$XDG_RUNTIME_DIR/taos-screen-guard.health` on every tick, one line
+`<pid> <counter> <word>`:
+
+| word | meaning |
+|---|---|
+| `ok` | the panel is off, or lit within its time |
+| `lit` | an off was due and the panel is still on |
+| `blind` | no panel state could be read |
+
+The counter moves with every write (one tick can take up to about 55 s when KWin does not
+answer). A reader must treat a missing file, a counter that stands still and any word but `ok`
+as a fault: "the service is active" does not mean the panel went off. taOS's phone session
+(`native/kwin/session/taos-kwin-session`) reads it and ends itself, so the kiosk returns.
+
 ## Environment it relies on
 
 The unit inherits the Plasma session environment, which must provide:

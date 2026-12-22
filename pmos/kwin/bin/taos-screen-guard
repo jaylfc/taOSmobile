@@ -12,7 +12,17 @@ or --input stamp.
 
 Panel state is read from the DRM dpms sysfs node (panel_on), not from a
 daemon-side flag, so a wake that flips the panel back on (KWin or power key)
-is always seen and re-anchors the cap.
+is always seen and re-anchors the cap. Writeback connectors (memory capture,
+their dpms always reads On) and disconnected ones are not panels. A panel that
+cannot be read is unknown, which is never treated as off.
+
+The daemon writes HEALTH_FILE on every tick, one line: "<pid> <counter> <word>".
+  ok     the panel is off, or lit within its time
+  lit    an off was due and the panel is still on
+  blind  no panel state could be read
+The counter moves with every write, so a reader can tell a stuck daemon from a
+healthy one. The phone session (taos-kwin-session) ends itself on anything else
+than a moving "ok".
 
 Clock injection: the daemon reads time through the module globals _monotonic
 and _sleep (bound at import). Tests replace those globals; the real time
@@ -70,9 +80,11 @@ _INHIBITOR_LOG_AT = 0.0
 _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 PIDFILE = os.path.join(_runtime, "taos-screen-guard.pid")
 INPUT_FILE = os.path.join(_runtime, "taos-screen-guard.input")
+HEALTH_FILE = os.path.join(_runtime, "taos-screen-guard.health")
 
 LAST_INPUT_SEEN = None
 CAP_ANCHOR = 0.0
+_HEALTH_COUNT = 0
 
 # Clock injection for tests: the daemon reads time through these globals so
 # tests can replace them without touching the real time module.
@@ -84,16 +96,51 @@ def log(msg):
     print("taos-screen-guard: " + msg, file=sys.stderr, flush=True)
 
 
-def panel_on():
-    """True when any DRM dpms node reads On (the panel is lit)."""
+def _is_panel(node):
+    """False for a DRM connector that is no screen: Writeback, or nothing connected."""
+    if "Writeback" in os.path.basename(node):
+        return False
+    try:
+        with open(os.path.join(node, "status")) as f:
+            return f.read().strip() != "disconnected"
+    except OSError:
+        return True
+
+
+def panel_state():
+    """"on" when any panel is lit, "off" when all read off, None when none can be read."""
+    state = None
     for path in glob.glob(DRM_DPMS_GLOB):
+        if not _is_panel(os.path.dirname(path)):
+            continue
         try:
             with open(path) as f:
-                if f.read().strip() == "On":
-                    return True
+                value = f.read().strip()
         except OSError:
             continue
-    return False
+        if value == "On":
+            return "on"
+        if value:
+            state = "off"
+    return state
+
+
+def panel_on():
+    """True when a panel is known to be lit."""
+    return panel_state() == "on"
+
+
+def write_health(word):
+    """Atomic, so a reader never sees half a line."""
+    global _HEALTH_COUNT
+    _HEALTH_COUNT += 1
+    tmp = HEALTH_FILE + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write("%d %d %s\n" % (os.getpid(), _HEALTH_COUNT, word))
+        os.replace(tmp, HEALTH_FILE)
+    except OSError as exc:
+        log("health write failed: %s" % exc)
 
 
 def record_input():
@@ -179,7 +226,7 @@ def relock():
 
 def turn_off():
     """Turn the panel off. No-op (rc 0, no kscreen-doctor call) when already off."""
-    if not panel_on():
+    if panel_state() == "off":
         return 0
     relock()
     for attempt in range(1, MAX_RETRIES + 1):
@@ -288,6 +335,8 @@ def daemon():
     current_threshold = None
     last_locked = None
     last_panel_on = panel_on()
+    # Before the first busctl call, which can take seconds.
+    write_health("ok" if panel_state() else "blind")
     while True:
         locked = get_lock_state()
         now = _monotonic()
@@ -343,6 +392,13 @@ def daemon():
                 # the panel lit a further full cap).
                 last_panel_on = panel_on()
 
+        state = panel_state()
+        if state is None:
+            write_health("blind")
+        elif state == "on" and cap_enabled and cap_for >= CAP_SECONDS:
+            write_health("lit")
+        else:
+            write_health("ok")
         _sleep(TICK)
 
 
