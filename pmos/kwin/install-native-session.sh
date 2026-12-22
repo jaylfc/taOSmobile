@@ -153,21 +153,22 @@ forget() {
     for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null || true; done
 }
 
-# Files and links alike.
+# Files, links and folders alike.
 same() {
     if [ -L "$1" ] || [ -L "$2" ]; then
         [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]
     else
-        diff "$1" "$2" >/dev/null 2>&1
+        diff -r "$1" "$2" >/dev/null 2>&1
     fi
 }
 
 # put_back <copy> <path>: by rename, and only once the new file is whole. A copy cut short by a full disk must never
 # stand in the original's place: the next run would take it for the original. A login file is never missing either.
+# A folder is not compared: a dangling link in it would look like a difference for ever.
 put_back() {
-    rm -f "$2.taos-new"
-    if ! cp -a "$1" "$2.taos-new" || ! same "$1" "$2.taos-new"; then
-        rm -f "$2.taos-new"
+    rm -rf "$2.taos-new"
+    if ! cp -a "$1" "$2.taos-new" || { [ ! -d "$1" ] && ! same "$1" "$2.taos-new"; }; then
+        rm -rf "$2.taos-new"
         die "could not put back ${2#"$ROOT"}; the original is kept in ${1#"$ROOT"}, run this again"
     fi
     mv -f "$2.taos-new" "$2"
@@ -203,16 +204,20 @@ uninstall() {
         mkdir -p "$(dirname "$ROOT$p")"
         put_back "$ROOT$STATE/backup$p" "$ROOT$p"
     done
-    # Oldest first: that is the copy that was there before us. A later one stays where it is, never deleted.
+    # Oldest first: that is the copy that was there before us. A later one stays where it is, never deleted. The saved copy
+    # goes only when the original is back, so an uninstall that is killed here is finished by the next one.
     awk -F'\t' '$1 == "M"' "$list" | while IFS="$TAB" read -r _ orig saved; do
-        if present "$ROOT$orig"; then
+        if ! present "$ROOT$saved"; then
+            present "$ROOT$orig" || warn "$orig was not put back: its saved copy $saved is missing"
+            continue
+        elif ! present "$ROOT$orig"; then
+            put_back "$ROOT$saved" "$ROOT$orig"
+            sync
+        elif ! same "$ROOT$saved" "$ROOT$orig"; then
             warn "$orig exists again; the copy moved away earlier stays in $saved"
-        elif present "$ROOT$saved"; then
-            # Another file system is possible, and there mv copies: the last step is a rename here too.
-            rm -rf "$ROOT$orig.taos-new"
-            mv "$ROOT$saved" "$ROOT$orig.taos-new" || { rm -rf "$ROOT$orig.taos-new"; die "could not put back $orig; it is kept in $saved, run this again"; }
-            mv "$ROOT$orig.taos-new" "$ROOT$orig"
+            continue
         fi
+        rm -rf "$ROOT$saved"
     done
     # The restored files are on the disk before the backups go. The list is renamed first, so a second go after an
     # interruption does not remove what was just restored.

@@ -648,3 +648,53 @@ def test_an_original_that_was_replaced_since_is_kept(rig):
     kept = [p for p in (rig.root / "var/lib/taos-native-session/moved").rglob("*only-old*") if p.is_file()]
     assert [p.read_text() for p in kept] == ["x\n"]
     assert "only-old" in r.stderr and str(kept[0].relative_to(rig.root)) in r.stderr
+
+
+@pytest.mark.parametrize("own", [OWN + "/metadata.json", UNIT], ids=["folder", "file"])
+@pytest.mark.parametrize("at", ["before the rename", "after the rename", "dropping the copy"])
+def test_an_uninstall_killed_while_putting_a_moved_original_back_is_finished(rig, own, at):
+    used_phone(rig)
+    write(rig.root / own, "the person's own\n")
+    pristine = rig.snapshot()
+    assert rig.install().returncode == 0
+    here = str(rig.root / (OWN if own.startswith(OWN) else UNIT))
+    name = here.rsplit("/", 1)[1]
+    tool, body = {
+        "before the rename": ("mv", 'case "$last" in "%s") kill -9 $PPID; exit 1 ;; esac\nexec /bin/mv "$@"' % here),
+        "after the rename": ("mv", '/bin/mv "$@" || exit 1\ncase "$last" in "%s") kill -9 $PPID ;; esac' % here),
+        "dropping the copy": ("rm", 'case "$last" in */moved/%s.*) kill -9 $PPID; exit 1 ;; esac\nexec /bin/rm "$@"' % name),
+    }[at]
+    rig.stub(tool, "for last; do :; done\n" + body)
+    first = rig.run("--uninstall")
+    (rig.stubs / tool).unlink()
+    assert first.returncode != 0 and "removed the native session" not in first.stdout, first.stdout
+    r = rig.run("--uninstall")
+    assert r.returncode == 0 and "WARNING" not in r.stderr, r.stderr
+    assert rig.snapshot() == pristine
+
+
+def test_a_moved_original_that_is_gone_is_reported(rig):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    [saved] = moved(rig)
+    (saved / "metadata.json").unlink()
+    saved.rmdir()
+    r = rig.run("--uninstall")
+    assert r.returncode == 0 and "/" + OWN in r.stderr and "missing" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("path", ["etc/pam.d/kde-fingerprint", "etc/pam.d/kde-smartcard", "usr/local/bin/taos-session-mode"])
+@pytest.mark.parametrize("args", ["install", "uninstall"])
+def test_a_shared_file_is_never_half_written(rig, args, path):
+    """Killed in the middle of writing it: what stands there is the old file or the new one, whole."""
+    used_phone(rig)
+    old = rig.read(path)
+    if args == "uninstall":
+        assert rig.install().returncode == 0
+    whole = {old, rig.read(path), (KWIN / {"usr/local/bin/taos-session-mode": "../kiosk/bin/taos-session-mode"}.get(path, path)).read_text()}
+    rig.stub("cp", """for last; do :; done
+case "$last" in "%s"|"%s.taos-new") printf half >"$last"; touch "%s/hit"; kill -9 $PPID; exit 1 ;; esac
+exec /bin/cp "$@\"""" % (rig.root / path, rig.root / path, rig.stubs))
+    assert (rig.install() if args == "install" else rig.run("--uninstall")).returncode != 0
+    assert (rig.stubs / "hit").exists()
+    assert rig.read(path) in whole
