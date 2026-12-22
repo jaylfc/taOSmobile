@@ -1,0 +1,384 @@
+#!/bin/sh
+# install-native-session.sh: put the native taOS phone session on the phone BESIDE the kiosk. Nothing is enabled
+# or started: `taos-session-mode native` does that, by hand, later.
+#
+#   install-native-session.sh --bundle <dir> [--root <prefix>] [--user <name>]   (run as root on the phone)
+#   install-native-session.sh --uninstall [--root <prefix>]
+#
+# The bundle layout and what is installed where: README.md next to this file.
+# --root prefixes every path on the target, for tests. --user names the account of taos-mobile.service.
+#
+# Every change is noted in an undo journal before it is made, so a failed (or killed) run puts back what was there.
+# installed.list is the running total of all good runs, and is what --uninstall works from.
+set -eu
+umask 022
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+STATE=/var/lib/taos-native-session
+HOLD=$STATE/txn
+TREES="/opt/taos/shell /opt/taos/shell.previous /opt/taos/kwin"
+TAB=$(printf '\t')
+BUNDLE= ROOT= USER_NAME= UNINSTALL=0 OPEN=0
+
+die() { echo "install-native-session: $*" >&2; exit 1; }
+warn() { echo "WARNING: $*" >&2; }
+usage() { echo "usage: install-native-session.sh --bundle <dir> | --uninstall [--root <prefix>] [--user <name>]" >&2; exit 2; }
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --bundle) [ $# -ge 2 ] || usage; BUNDLE=$2; shift 2 ;;
+        --root) [ $# -ge 2 ] || usage; ROOT=$2; shift 2 ;;
+        --user) [ $# -ge 2 ] || usage; USER_NAME=$2; shift 2 ;;
+        --uninstall) UNINSTALL=1; shift ;;
+        *) usage ;;
+    esac
+done
+[ "$UNINSTALL" = 1 ] || [ -n "$BUNDLE" ] || usage
+if [ -n "$ROOT" ]; then
+    ROOT=$(cd "$ROOT" && pwd) || die "no such --root"
+    ROOT=${ROOT%/}
+fi
+
+# ---- is this the phone? ---------------------------------------------------------------------------------------
+[ "$(id -u)" = 0 ] || die "must run as root"
+grep -q '^ID="\{0,1\}postmarketos"\{0,1\}$' "$ROOT/etc/os-release" 2>/dev/null || die "this is not a postmarketOS system"
+[ "$(uname -m)" = aarch64 ] || die "this machine is not aarch64"
+
+# ---- the journal ----------------------------------------------------------------------------------------------
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+journal() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$ROOT$HOLD/undo"; }
+record() { printf '%s\t%s%s\n' "$1" "$2" "${3:+$TAB$3}" >>"$ROOT$HOLD/list.add"; }
+listed() { [ -f "$ROOT$STATE/installed.list" ] && awk -F'\t' -v p="$1" '($1 == "F" || $1 == "B") && $2 == p { f = 1 } END { exit !f }' "$ROOT$STATE/installed.list"; }
+
+# Undo the unfinished run: newest entry first, then the directories it made.
+rollback() {
+    set +e
+    dirs=
+    if [ -f "$ROOT$HOLD/undo" ]; then
+        sed -n '1!G;h;$p' "$ROOT$HOLD/undo" >"$ROOT$HOLD/undo.rev"
+        while IFS="$TAB" read -r op a b; do
+            case $op in
+                gone) rm -rf "$ROOT$a" ;;
+                back) if present "$ROOT$a"; then rm -rf "$ROOT$b"; mv "$ROOT$a" "$ROOT$b"; fi ;;
+                dir) dirs="$dirs $a" ;;
+            esac
+        done <"$ROOT$HOLD/undo.rev"
+    fi
+    rm -rf "$ROOT$HOLD"
+    for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null; done
+    set -e
+}
+
+on_exit() {
+    rc=$?
+    if [ "$OPEN" = 1 ] && [ ! -f "$ROOT$HOLD/done" ]; then
+        rollback
+        systemctl daemon-reload || warn "systemctl daemon-reload failed"
+        echo "install-native-session: failed: what was there before has been put back" >&2
+        [ "$rc" -ne 0 ] || rc=1
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 1' INT TERM HUP
+
+# A run is committed by one rename, undo -> done. Then only the leftovers are left to remove.
+finish() { rm -rf "$ROOT/opt/taos/shell.previous.taos-old" "$ROOT/opt/taos/kwin.taos-old" "$ROOT$HOLD"; }
+
+# A run that was killed (power loss, kill -9) left its journal behind: finish it, one way or the other.
+recover() {
+    present "$ROOT$HOLD" || return 0
+    if [ -f "$ROOT$HOLD/done" ]; then
+        finish
+    else
+        echo "undoing an earlier run that did not finish"
+        rollback
+    fi
+}
+
+# ---- uninstall ------------------------------------------------------------------------------------------------
+uninstall() {
+    recover
+    list=$ROOT$STATE/installed.list
+    [ -f "$list" ] || { echo "nothing installed ($STATE/installed.list is missing)"; return 0; }
+    awk -F'\t' '$1 == "F" || $1 == "B" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$p"; done
+    awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r | while IFS= read -r p; do rmdir "$ROOT$p" 2>/dev/null || true; done
+    # The trees as they were: directories with their modes, and every file that is now missing. A file that is there
+    # now was not written by us, and stays.
+    awk -F'\t' '$1 == "T" { print $2 }' "$list" | while IFS= read -r t; do
+        old=$ROOT$STATE/backup$t
+        (cd "$old" && find . -type d) | while IFS= read -r p; do
+            mkdir -p "$ROOT$t/$p"
+            chmod "$(stat -c %a "$old/$p")" "$ROOT$t/$p"
+            chown "$(stat -c %u:%g "$old/$p")" "$ROOT$t/$p"
+        done
+        (cd "$old" && find . ! -type d) | while IFS= read -r p; do
+            present "$ROOT$t/$p" || cp -a "$old/$p" "$ROOT$t/$p"
+        done
+    done
+    awk -F'\t' '$1 == "B" { print $2 }' "$list" | while IFS= read -r p; do
+        mkdir -p "$(dirname "$ROOT$p")"
+        cp -a "$ROOT$STATE/backup$p" "$ROOT$p"
+    done
+    # Oldest first: that is the copy that was there before us. A later one stays where it is, never deleted.
+    awk -F'\t' '$1 == "M"' "$list" | while IFS="$TAB" read -r _ orig saved; do
+        if present "$ROOT$orig"; then
+            warn "$orig exists again; the copy moved away earlier stays in $saved"
+        elif present "$ROOT$saved"; then
+            mv "$ROOT$saved" "$ROOT$orig"
+        fi
+    done
+    dirs=$(awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r)
+    # Only what the list names: each backup by its path, then the directories that are left empty. The list is renamed
+    # first, so a second go after an interruption does not remove what was just restored.
+    mv "$list" "$list.removing"
+    awk -F'\t' '$1 == "B" { print $2 }' "$list.removing" | while IFS= read -r p; do rm -f "$ROOT$STATE/backup$p"; done
+    awk -F'\t' '$1 == "T" { print $2 }' "$list.removing" | while IFS= read -r p; do rm -rf "$ROOT$STATE/backup$p"; done
+    [ ! -d "$ROOT$STATE/backup" ] || find "$ROOT$STATE/backup" -depth -type d -exec rmdir {} \; 2>/dev/null || true
+    rm -f "$list.removing"
+    for d in $dirs; do rmdir "$ROOT$d" 2>/dev/null || true; done
+    systemctl daemon-reload
+    echo "removed the native session; the kiosk was not touched"
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+    uninstall
+    exit 0
+fi
+
+# ---- checks: nothing is changed until all of them pass --------------------------------------------------------
+# First, so the checks see the phone as it was before a run that was killed, not half way through it.
+recover
+BUNDLE=$(cd "$BUNDLE" && pwd) || die "no such bundle directory"
+[ -f "$BUNDLE/MANIFEST" ] || die "the bundle has no MANIFEST"
+odd=$(cd "$BUNDLE" && find . ! -type f ! -type d)
+[ -z "$odd" ] || die "the bundle holds links or special files (copy with cp -L): $odd"
+listed_files=$(sed 's/^[0-9a-f]\{64\} [ *]//; s|^\./||' "$BUNDLE/MANIFEST" | sort)
+actual_files=$(cd "$BUNDLE" && find . -type f ! -path ./MANIFEST | sed 's|^\./||' | sort)
+[ "$listed_files" = "$actual_files" ] || die "MANIFEST does not list exactly the files in the bundle"
+(cd "$BUNDLE" && sha256sum -c MANIFEST >/dev/null 2>&1) || die "checksum mismatch against MANIFEST"
+
+is_elf() { [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = 7f454c46 ]; }
+# 64 bit, little endian, e_machine 183 (aarch64)
+is_aarch64() {
+    h=$(od -An -tx1 -N20 "$1" | tr -d ' \n')
+    case $h in 7f454c460201*) [ "$(printf '%s' "$h" | cut -c37-40)" = b700 ] ;; *) return 1 ;; esac
+}
+printf '%s\n' "$actual_files" | while IFS= read -r f; do
+    ! is_elf "$BUNDLE/$f" || is_aarch64 "$BUNDLE/$f" || die "$f is not an aarch64 ELF"
+done
+for f in bin/taos-bar bin/taos-launcher plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
+    [ -f "$BUNDLE/$f" ] && is_aarch64 "$BUNDLE/$f" || die "$f is missing or is not an aarch64 ELF"
+done
+for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher; do
+    [ -x "$BUNDLE/$f" ] || die "$f is missing or not executable"
+done
+[ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
+
+unit_uid=$(sed -n 's/^User=//p' "$HERE/systemd/taos-mobile.service")
+[ -n "$USER_NAME" ] || USER_NAME=$(awk -F: -v u="$unit_uid" '$3 == u { print $1; exit }' "$ROOT/etc/passwd")
+account=$(awk -F: -v n="$USER_NAME" '$1 == n { print $3 ":" $6; exit }' "$ROOT/etc/passwd")
+[ -n "$USER_NAME" ] && [ -n "$account" ] || die "no such account: ${USER_NAME:-uid $unit_uid}"
+uid=${account%%:*}
+home=${account#*:}
+[ "$uid" = "$unit_uid" ] || die "$USER_NAME has uid $uid, but taos-mobile.service runs as uid $unit_uid"
+case $home in /?*) ;; *) die "$USER_NAME has no usable home directory" ;; esac
+
+kiosk_enabled() { [ "$(systemctl is-enabled taos-kiosk.service 2>/dev/null || true)" = enabled ]; }
+kiosk_enabled || die "taos-kiosk.service is not enabled: this is not a phone with the taOS kiosk"
+
+# The session finds the shell's programs by name, so each gets a link in /usr/local/bin. Never over a stranger's file.
+links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf | sed 's|^\./||' | sort)
+for n in $links; do
+    dest=$ROOT/usr/local/bin/$n
+    ! present "$dest" || listed "/usr/local/bin/$n" || die "/usr/local/bin/$n exists and is not ours"
+done
+
+# ---- install --------------------------------------------------------------------------------------------------
+first=1
+[ ! -f "$ROOT$STATE/installed.list" ] || first=0
+made=
+d=$STATE
+while [ ! -d "$ROOT$d" ]; do made="$d $made"; d=$(dirname "$d"); done
+for d in $made; do mkdir "$ROOT$d"; done
+mkdir "$ROOT$HOLD"
+OPEN=1
+for d in $made; do journal dir "$d"; record D "$d"; done
+
+# mkd <dir>: mkdir -p that can be undone
+mkd() {
+    [ -d "$ROOT$1" ] && return 0
+    mkd "$(dirname "$1")"
+    journal dir "$1"
+    record D "$1"
+    mkdir "$ROOT$1"
+}
+
+# keep <path>: before writing <path>, save what is there (for this run's undo, and the first time for --uninstall)
+keep() {
+    mkd "$(dirname "$1")"
+    journal gone "$1.taos-new"
+    if present "$ROOT$1"; then
+        mkdir -p "$(dirname "$ROOT$HOLD/old$1")"
+        cp -a "$ROOT$1" "$ROOT$HOLD/old$1"
+        journal back "$HOLD/old$1" "$1"
+        if ! listed "$1"; then
+            mkdir -p "$(dirname "$ROOT$HOLD/backup$1")"
+            cp -a "$ROOT$1" "$ROOT$HOLD/backup$1"
+            record B "$1"
+        fi
+    else
+        journal gone "$1"
+        listed "$1" || record F "$1"
+    fi
+}
+
+put() { # <source> <path> <mode>
+    keep "$2"
+    cp "$1" "$ROOT$2.taos-new"
+    chmod "$3" "$ROOT$2.taos-new"
+    mv -f "$ROOT$2.taos-new" "$ROOT$2"
+}
+
+# move_aside <path> <to>: rename, undone by renaming back. Both in one directory, so it is atomic.
+move_aside() {
+    journal back "$2" "$1"
+    mv "$ROOT$1" "$ROOT$2"
+}
+
+mkd /opt/taos
+if [ "$first" = 1 ]; then
+    for t in $TREES; do
+        [ -d "$ROOT$t" ] || continue
+        mkdir -p "$ROOT$HOLD/backup/opt/taos"
+        cp -a "$ROOT$t" "$ROOT$HOLD/backup$t"
+        record T "$t"
+    done
+fi
+
+# The shell: built beside the old one, then swapped by rename. An unchanged bundle leaves both copies alone.
+new=/opt/taos/shell.taos-new
+journal gone "$new"
+mkdir "$ROOT$new"
+for d in bin lib plugins qml; do
+    [ ! -d "$BUNDLE/$d" ] || cp -a "$BUNDLE/$d" "$ROOT$new/$d"
+done
+cp "$BUNDLE/MANIFEST" "$ROOT$new/MANIFEST"
+chown -R 0:0 "$ROOT$new"
+chmod -R go-w "$ROOT$new"
+if [ -d "$ROOT/opt/taos/shell" ] && diff -r "$ROOT/opt/taos/shell" "$ROOT$new" >/dev/null 2>&1; then
+    rm -rf "$ROOT$new"
+else
+    # Ours in the old copy, so ours in shell.previous too. Anything else in there is carried along but not claimed.
+    if [ -d "$ROOT/opt/taos/shell" ]; then
+        (cd "$ROOT/opt/taos/shell" && find . ! -type d) | while IFS= read -r p; do
+            p=${p#./}
+            if [ "$first" = 1 ] || listed "/opt/taos/shell/$p"; then record F "/opt/taos/shell.previous/$p"; fi
+        done
+    fi
+    (cd "$ROOT$new" && find . ! -type d) | while IFS= read -r p; do record F "/opt/taos/shell/${p#./}"; done
+    ! present "$ROOT/opt/taos/shell.previous" || move_aside /opt/taos/shell.previous /opt/taos/shell.previous.taos-old
+    if present "$ROOT/opt/taos/shell"; then
+        move_aside /opt/taos/shell /opt/taos/shell.previous
+    else
+        journal gone /opt/taos/shell
+    fi
+    mv "$ROOT$new" "$ROOT/opt/taos/shell"
+fi
+
+# KWin session files: the bundle's own install.sh, into a copy, then the same swap.
+new=/opt/taos/kwin.taos-new
+journal gone "$new"
+[ ! -d "$ROOT/opt/taos/kwin" ] || cp -a "$ROOT/opt/taos/kwin" "$ROOT$new"
+kwin_install() { sh "$BUNDLE/kwin/install.sh" "$@"; }
+# Once into an empty directory, only to learn which files it writes; then over the copy.
+kwin_install --destdir "$ROOT$HOLD/kwin-files" --prefix /opt/taos/kwin >/dev/null
+(cd "$ROOT$HOLD/kwin-files/opt/taos/kwin" && find . ! -type d) | while IFS= read -r p; do record F "/opt/taos/kwin/${p#./}"; done
+kwin_install ${ROOT:+--destdir "$ROOT"} --prefix "$new"
+if present "$ROOT/opt/taos/kwin"; then
+    move_aside /opt/taos/kwin /opt/taos/kwin.taos-old
+else
+    journal gone /opt/taos/kwin
+fi
+mv "$ROOT$new" "$ROOT/opt/taos/kwin"
+
+for n in $links; do
+    keep "/usr/local/bin/$n"
+    ln -s "/opt/taos/shell/bin/$n" "$ROOT/usr/local/bin/$n.taos-new"
+    mv -f "$ROOT/usr/local/bin/$n.taos-new" "$ROOT/usr/local/bin/$n"
+done
+
+put "$HERE/bin/taos-mobile-pin-check" /usr/local/bin/taos-mobile-pin-check 755
+put "$HERE/bin/taos-mobile-ready" /usr/local/bin/taos-mobile-ready 755
+put "$HERE/bin/taos-screen-guard" /usr/local/bin/taos-screen-guard 755
+put "$HERE/../kiosk/bin/taos-session-mode" /usr/local/bin/taos-session-mode 755
+put "$HERE/etc/pam.d/kde-fingerprint" /etc/pam.d/kde-fingerprint 644
+put "$HERE/etc/pam.d/kde-smartcard" /etc/pam.d/kde-smartcard 644
+put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-session.rules 644
+put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
+put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
+
+# A copy of our lock package in the account's own data directory wins over /opt: move it out of Plasma's sight.
+own=$home/.local/share/plasma/shells/org.taos.mobileshell
+if present "$ROOT$own"; then
+    mkd "$STATE/moved"
+    saved=$STATE/moved/org.taos.mobileshell.$(date +%Y%m%d-%H%M%S).$$
+    journal gone "$saved"
+    cp -a "$ROOT$own" "$ROOT$saved"
+    journal back "$saved" "$own"
+    rm -rf "$ROOT$own"
+    record M "$own" "$saved"
+    echo "moved the old lock screen copy $own to $saved"
+fi
+
+systemctl daemon-reload
+
+# "static" is what a unit with no [Install] reports, and it exits 0: compare the word, not the exit code.
+state=$(systemctl is-enabled taos-mobile.service 2>/dev/null || true)
+case $state in
+    static|disabled) ;;
+    *) die "taos-mobile.service must not be enabled, but is-enabled says '$state'" ;;
+esac
+kiosk_enabled || die "taos-kiosk.service is no longer enabled"
+
+# ---- record it ------------------------------------------------------------------------------------------------
+for t in $TREES; do
+    [ -d "$ROOT$t" ] || continue
+    find "$ROOT$t" -type d | while IFS= read -r p; do
+        p=${p#"$ROOT"}
+        [ -d "$ROOT$HOLD/backup$p" ] || [ -d "$ROOT$STATE/backup$p" ] || record D "$p"
+    done
+done
+if [ -d "$ROOT$HOLD/backup" ]; then
+    [ -d "$ROOT$STATE/backup" ] || journal gone "$STATE/backup"
+    mkd "$STATE/backup"
+    cp -a "$ROOT$HOLD/backup/." "$ROOT$STATE/backup/"
+fi
+[ -f "$ROOT$STATE/installed.list" ] || journal gone "$STATE/installed.list"
+touch "$ROOT$STATE/installed.list" "$ROOT$HOLD/list.add"
+# A path keeps the first kind it was recorded with: a later run must not turn an original (B) into one of ours (F).
+awk -F'\t' '{ k = ($1 == "F" || $1 == "B") ? "file\t" $2 : $0 } !seen[k]++' \
+    "$ROOT$STATE/installed.list" "$ROOT$HOLD/list.add" >"$ROOT$HOLD/list.new"
+if [ -s "$ROOT$STATE/installed.list" ]; then
+    cp -a "$ROOT$STATE/installed.list" "$ROOT$HOLD/list.old"
+    journal back "$HOLD/list.old" "$STATE/installed.list"
+fi
+mv -f "$ROOT$HOLD/list.new" "$ROOT$STATE/installed.list"
+mv "$ROOT$HOLD/undo" "$ROOT$HOLD/done"
+OPEN=0
+finish
+
+# ---- reports: the install stands whatever they say ------------------------------------------------------------
+if verdict=$(TAOS_ETC="$ROOT/etc" "$ROOT/usr/local/bin/taos-mobile-pin-check" "$uid" 2>&1); then
+    echo "PIN check: PASS (uid $uid)"
+else
+    warn "PIN check FAILED, taos-mobile.service will refuse to start: $verdict"
+fi
+conf=$home/.config/taos/sway.d/20-display.conf
+if [ -f "$ROOT$conf" ]; then
+    grep -E '^output .* scale 1(\.0+)?([[:space:]]|$)' "$ROOT$conf" | while IFS= read -r line; do
+        warn "$conf saves scale 1, which is unreadably small if this is the phone's panel: $line"
+    done
+fi
+echo "installed the native session beside the kiosk; nothing was enabled or started"
+echo "switch with: taos-session-mode native   undo this install with: $0 --uninstall"
