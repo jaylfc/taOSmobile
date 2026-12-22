@@ -20,6 +20,10 @@ AARCH64 = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00\xb7\x00" + bytes(44)
 X86_64 = AARCH64[:18] + b"\x3e\x00" + AARCH64[20:]
 HASH = "$6$salt$hash"
 OWN = "home/jay/.local/share/plasma/shells/org.taos.mobileshell"
+# Plasma's own settings of the account. The key makes Plasma Mobile load the package in OWN.
+RC = "home/jay/.config/plasmashellrc"
+KEY = "ShellPackage=org.taos.mobileshell\n"
+PLASMA = "[PlasmaViews][Panel 2]\nfloating=0\nshell=org.kde.plasma.mobileshell\n\n[Shell]\n" + KEY + "\n[Updates]\nperformed=a.js,b.js\n"
 ELVES = ["bin/taos-bar", "bin/taos-launcher", "bin/taos-overview", "lib/libQt6Core.so.6",
          "plugins/platforms/libqwayland.so", "plugins/wayland-shell-integration/liblayer-shell.so"]
 # The shape of native/kwin/install.sh: same arguments, copies into destdir/prefix.
@@ -131,6 +135,7 @@ def used_phone(rig):
                        "opt/taos/shell.previous/older": "y\n", "opt/taos/kwin/bin/taos-kwin-swaybg": "compiled\n",
                        "opt/taos/kwin/bin/taos-kwin-session": "old session\n", OWN + "/metadata.json": "{old}\n"}.items():
         write(rig.root / path, text)
+    write(rig.root / RC, PLASMA, 0o600)
     (rig.root / "opt/taos/shell").chmod(0o750)
 
 
@@ -623,7 +628,7 @@ exec /bin/%%s "$@\"""" % (what, what, rig.stubs, rig.stubs)
 
 
 @pytest.mark.parametrize("what", ["opt/taos/shell/only-old", "opt/taos/shell/bin/taos-bar", "opt/taos/shell.previous/older",
-                                  "etc/pam.d/kde-fingerprint", OWN])
+                                  "etc/pam.d/kde-fingerprint", OWN, RC])
 def test_an_uninstall_on_a_full_disk_loses_nothing(rig, what):
     used_phone(rig)
     pristine = rig.snapshot()
@@ -698,3 +703,141 @@ exec /bin/cp "$@\"""" % (rig.root / path, rig.root / path, rig.stubs))
     assert (rig.install() if args == "install" else rig.run("--uninstall")).returncode != 0
     assert (rig.stubs / "hit").exists()
     assert rig.read(path) in whole
+
+
+# ---- the kiosk's fallback: Plasma Mobile must still find a shell -----------------------------------------------
+def saved_settings(rig):
+    return list((rig.root / "var/lib/taos-native-session").rglob("plasmashellrc*"))
+
+
+def test_plasma_is_not_left_asking_for_the_package_that_was_moved(rig):
+    used_phone(rig)
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    assert rig.read(RC) == PLASMA.replace(KEY, "")
+    assert stat.S_IMODE((rig.root / RC).stat().st_mode) == 0o600
+    [saved] = saved_settings(rig)
+    assert saved.read_text() == PLASMA
+    assert "/" + RC in r.stdout
+
+
+@pytest.mark.parametrize("text", [
+    PLASMA.replace(KEY, ""), PLASMA.replace(KEY, "ShellPackage=org.kde.plasma.nano\n"), PLASMA.replace("[Shell]", "[Other]"),
+    PLASMA.replace("[Shell]", "[Shell][Sub]"), PLASMA.replace(KEY, "#" + KEY), PLASMA.replace(KEY, KEY.replace("shell\n", "shell2\n")), ""],
+    ids=["no key", "another shell", "another group", "a subgroup", "a comment", "a longer name", "empty"])
+def test_other_plasma_settings_are_not_touched(rig, text):
+    used_phone(rig)
+    write(rig.root / RC, text, 0o600)
+    inode = (rig.root / RC).stat().st_ino
+    assert rig.install().returncode == 0
+    assert rig.read(RC) == text and (rig.root / RC).stat().st_ino == inode and saved_settings(rig) == []
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.read(RC) == text
+
+
+@pytest.mark.parametrize("line", ["ShellPackage[$e]=org.taos.mobileshell\n", " ShellPackage = org.taos.mobileshell \n", KEY + KEY],
+                         ids=["expanded", "spaces", "twice"])
+def test_every_way_to_write_the_key_is_found(rig, line):
+    used_phone(rig)
+    write(rig.root / RC, PLASMA.replace(KEY, line), 0o600)
+    pristine = rig.snapshot()
+    assert rig.install().returncode == 0
+    assert rig.read(RC) == PLASMA.replace(KEY, "")
+    assert rig.run("--uninstall").returncode == 0
+    assert rig.snapshot() == pristine
+
+
+@pytest.mark.parametrize("group", [True, False], ids=["group kept", "group gone"])
+def test_uninstall_keeps_what_plasma_wrote_since(rig, group):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    now = PLASMA.replace(KEY, "").replace("floating=0", "floating=1")
+    if not group:
+        now = now.replace("[Shell]\n\n", "")
+    write(rig.root / RC, now, 0o600)
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    want = now.replace("[Shell]\n", "[Shell]\n" + KEY) if group else now + "\n[Shell]\n" + KEY
+    assert rig.read(RC) == want
+    assert stat.S_IMODE((rig.root / RC).stat().st_mode) == 0o600
+    assert not (rig.root / "var/lib/taos-native-session").exists()
+
+
+def test_uninstall_leaves_a_shell_chosen_since(rig):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    now = PLASMA.replace(KEY, "ShellPackage=org.kde.plasma.nano\n")
+    write(rig.root / RC, now, 0o600)
+    r = rig.run("--uninstall")
+    assert r.returncode == 0 and "/" + RC in r.stderr, r.stderr
+    assert rig.read(RC) == now
+    assert [p.read_text() for p in saved_settings(rig)] == [PLASMA]
+
+
+def test_uninstall_never_names_a_package_that_is_not_back(rig):
+    """Plasma would not start at all."""
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    [saved] = moved(rig)
+    (saved / "metadata.json").unlink()
+    saved.rmdir()
+    r = rig.run("--uninstall")
+    assert r.returncode == 0 and "/" + RC in r.stderr, r.stderr
+    assert rig.read(RC) == PLASMA.replace(KEY, "")
+
+
+@pytest.mark.parametrize("args", ["install", "uninstall"])
+def test_plasma_can_start_at_every_moment(rig, args):
+    """Whatever is killed or loses power: the package is there whenever the settings name it, and the settings are whole."""
+    used_phone(rig)
+    if args == "uninstall":
+        assert rig.install().returncode == 0
+    look = """for last; do :; done
+look() {{
+    if grep -q 'ShellPackage=org.taos.mobileshell' "{0}/{1}" && [ ! -f "{0}/{2}/metadata.json" ]; then echo "$1 {3} $*" >>"{4}/broken"; fi
+    grep -q 'performed=a.js,b.js' "{0}/{1}" || echo "$1 half {3} $*" >>"{4}/broken"
+    echo x >>"{4}/looks"
+}}
+look before "$@"; /bin/{3} "$@"; rc=$?; look after "$@"; exit $rc"""
+    for tool in ("cp", "mv", "rm"):
+        rig.stub(tool, look.format(rig.root, RC, OWN, tool, rig.stubs))
+    r = rig.install() if args == "install" else rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert (rig.stubs / "looks").exists()
+    assert not (rig.stubs / "broken").exists(), (rig.stubs / "broken").read_text()
+
+
+@pytest.mark.parametrize("args", ["install", "uninstall"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_kill_at_the_settings_file_is_finished(rig, args, when):
+    used_phone(rig)
+    pristine = rig.snapshot()
+    if args == "uninstall":
+        assert rig.install().returncode == 0
+    here = rig.root / RC
+    body = {"before": 'case "$last" in "%s") touch "%s/hit"; kill -9 $PPID; exit 1 ;; esac\nexec /bin/mv "$@"',
+            "after": '/bin/mv "$@" || exit 1\ncase "$last" in "%s") touch "%s/hit"; kill -9 $PPID ;; esac'}[when]
+    rig.stub("mv", "for last; do :; done\n" + body % (here, rig.stubs))
+    assert (rig.install() if args == "install" else rig.run("--uninstall")).returncode != 0
+    assert (rig.stubs / "hit").exists()
+    (rig.stubs / "mv").unlink()
+    if args == "install":
+        assert rig.install().returncode == 0
+        assert rig.read(RC) == PLASMA.replace(KEY, "")
+    r = rig.run("--uninstall")
+    assert r.returncode == 0 and "WARNING" not in r.stderr, r.stderr
+    assert rig.snapshot() == pristine
+
+
+def test_settings_behind_a_link_are_refused_before_anything_changes(rig):
+    used_phone(rig)
+    (rig.root / RC).rename(rig.root / "home/jay/dotfile")
+    (rig.root / RC).symlink_to("../dotfile")
+    refused(rig, "/" + RC)
+
+
+def test_settings_that_cannot_be_read_stop_the_install(rig):
+    """Not taken for settings without the key: Plasma would be left without a shell."""
+    used_phone(rig)
+    rig.stub("awk", 'for last; do :; done\ncase "$last" in */plasmashellrc) echo "awk: error" >&2; exit 2 ;; esac\nexec /usr/bin/awk "$@"')
+    refused(rig, "could not read /" + RC)

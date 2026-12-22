@@ -174,6 +174,62 @@ put_back() {
     mv -f "$2.taos-new" "$2"
 }
 
+# Plasma's own settings, ~/.config/plasmashellrc of the account. `[Shell] ShellPackage=` names the package Plasma Mobile
+# loads, and without that package plasmashell does not start. Plasma Mobile is what the kiosk falls back to, so the
+# settings must never name a package that is not there: the key goes before the package does, and comes back after it.
+PACKAGE=org.taos.mobileshell
+PLASMARC=.config/plasmashellrc
+PACKAGE_DIR=.local/share/plasma/shells/$PACKAGE
+
+# plasma_key get|drop|add <file>: print the package the settings name (the last one counts), or the settings without
+# the key that names ours, or the settings with it.
+plasma_key() {
+    awk -v op="$1" -v ours="$PACKAGE" '
+        /^[ \t]*\[/ { shell = /^[ \t]*\[Shell\](\[\$i\])?[ \t]*$/ }
+        shell && /^[ \t]*ShellPackage(\[\$[a-z]+\])?[ \t]*=/ {
+            name = $0; sub(/^[^=]*=[ \t]*/, "", name); sub(/[ \t]*$/, "", name)
+            if (op == "drop" && name == ours) next
+        }
+        op != "get" { print }
+        op == "add" && shell && !added { print "ShellPackage=" ours; added = 1 }
+        END {
+            if (op == "get") print name
+            if (op == "add" && !added) print "\n[Shell]\nShellPackage=" ours
+        }' "$2"
+}
+
+# plasma_write drop|add <settings>: by rename, with the owner and mode it had, and only once the new file is whole.
+plasma_write() {
+    if ! cp -a "$2" "$2.taos-new" || ! plasma_key "$1" "$2" >"$2.taos-new" || ! plasma_key "$1" "$2" | diff - "$2.taos-new" >/dev/null 2>&1; then
+        rm -f "$2.taos-new"
+        die "could not write ${2#"$ROOT"}; it is as it was, run this again"
+    fi
+    mv -f "$2.taos-new" "$2"
+}
+
+# plasma_back <settings> <saved copy>: the key as it was. What Plasma or the person wrote since then stays.
+plasma_back() {
+    rc=$ROOT$1 was=$ROOT$2 now=
+    present "$was" || { [ "$(plasma_key get "$rc" 2>/dev/null)" = "$PACKAGE" ] || warn "$1 was not put back: its saved copy $2 is missing"; return 0; }
+    rm -f "$rc.taos-new"
+    [ ! -f "$rc" ] || now=$(plasma_key get "$rc") || die "could not read $1; the settings as they were are in $2, run this again"
+    if [ "$now" != "$PACKAGE" ]; then
+        if ! present "$ROOT${1%"$PLASMARC"}$PACKAGE_DIR"; then
+            warn "$1 no longer names $PACKAGE, because that package is not there; the settings as they were stay in $2"
+            return 0
+        elif [ -n "$now" ]; then
+            warn "$1 names another shell now, $now; it stays, and the settings as they were are in $2"
+            return 0
+        elif ! present "$rc" || plasma_key drop "$was" | diff - "$rc" >/dev/null 2>&1; then
+            put_back "$was" "$rc"
+        else
+            plasma_write add "$rc"
+        fi
+        sync
+    fi
+    rm -f "$was"
+}
+
 uninstall() {
     recover
     list=$ROOT$STATE/installed.list
@@ -219,6 +275,8 @@ uninstall() {
         fi
         rm -rf "$ROOT$saved"
     done
+    # Only now: the package these settings name is back.
+    awk -F'\t' '$1 == "K"' "$list" | while IFS="$TAB" read -r _ orig saved; do plasma_back "$orig" "$saved"; done
     # The restored files are on the disk before the backups go. The list is renamed first, so a second go after an
     # interruption does not remove what was just restored.
     sync
@@ -274,6 +332,11 @@ case $home in /?*) ;; *) die "$USER_NAME has no usable home directory" ;; esac
 
 kiosk_enabled() { [ "$(systemctl is-enabled taos-kiosk.service 2>/dev/null || true)" = enabled ]; }
 kiosk_enabled || die "taos-kiosk.service is not enabled: this is not a phone with the taOS kiosk"
+
+rc=$home/$PLASMARC
+plasma_shell=
+[ ! -f "$ROOT$rc" ] || plasma_shell=$(plasma_key get "$ROOT$rc") || die "could not read $rc"
+[ "$plasma_shell" != "$PACKAGE" ] || [ ! -L "$ROOT$rc" ] || die "$rc is a link and names $PACKAGE: put the file itself there"
 
 # The session finds the shell's programs by name, so each gets a link in /usr/local/bin. Never over a stranger's file.
 links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf | sed 's|^\./||' | sort)
@@ -419,8 +482,21 @@ set_aside() {
     echo "moved $2 $1 to $saved"
 }
 
+# Before the package itself is moved (see plasma_key).
+if [ "$plasma_shell" = "$PACKAGE" ]; then
+    mkd "$STATE/moved"
+    saved=$STATE/moved/${rc##*/}.$(date +%Y%m%d-%H%M%S).$$
+    journal gone "$saved"
+    cp -a "$ROOT$rc" "$ROOT$saved"
+    journal gone "$rc.taos-new"
+    journal back "$saved" "$rc"
+    plasma_write drop "$ROOT$rc"
+    record K "$rc" "$saved"
+    echo "$rc no longer names $PACKAGE, so Plasma Mobile uses its own shell; the old settings are in $saved"
+fi
+
 # A copy of our lock package in the account's own data directory wins over /opt: move it out of Plasma's sight.
-own=$home/.local/share/plasma/shells/org.taos.mobileshell
+own=$home/$PACKAGE_DIR
 ! present "$ROOT$own" || set_aside "$own" "the old lock screen copy"
 # So does a guard unit in the account's own unit directory. The same unit there does no harm and stays.
 own=$home/.config/systemd/user/taos-screen-guard.service
