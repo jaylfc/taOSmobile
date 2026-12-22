@@ -37,7 +37,9 @@ chmod 700 $XDG_RUNTIME_DIR
 taos-bar --version
 taos-launcher --version
 printf 'output HEADLESS-1 mode 1080x2400 scale 2.5\noutput HEADLESS-1 bg #203040 solid_color\n' >/tmp/sway.conf
-WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 dbus-run-session -- sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
+# A copy: the packaged file has a capability (sys_nice) that a container may not grant, and then it cannot start.
+cp /usr/bin/sway /tmp/sway
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 dbus-run-session -- /tmp/sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
 n=0
 until [ -S $XDG_RUNTIME_DIR/wayland-1 ]; do n=$((n + 1)); [ $n -lt 40 ] || { cat /tmp/sway.log; exit 1; }; sleep 0.5; done
 export WAYLAND_DISPLAY=wayland-1
