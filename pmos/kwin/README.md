@@ -51,3 +51,24 @@ The unit inherits the Plasma session environment, which must provide:
 
 It is not a system service: do not put it in `/etc/systemd/system` or enable it with
 the system `systemctl`.
+
+# pmos/kwin: the native session (`taos-mobile.service`)
+
+The native taOS shell on KWin, as a system unit for the phone's own account. It is never enabled: the phone boots into
+the kiosk, and `taos-session-mode native` starts this by hand (`taos-session-mode kiosk` goes back).
+
+* **The way back:** any failure of the unit starts `taos-kiosk.service` (`OnFailure=`, `Restart=no`). After the start,
+  `taos-kwin-session` (taOS) watches the panel, the screen guard and KWin, and ends as a failure when one of them is stuck.
+* **`taos-mobile-pin-check`** runs first, as root. It refuses an account with no PIN or a locked password, refuses when
+  `/etc/pam.d/kde` (which takes the PIN) has no login rule, and refuses
+  unless `/etc/pam.d/kde-fingerprint` and `kde-smartcard` (in `etc/pam.d/`) hold only `auth required pam_deny.so`.
+  Never delete those two files: without them PAM falls back to another service.
+* **`taos-mobile-ready`** gives the session 30 s to have its Wayland socket, KWin on the session bus and the lock on.
+  KWin can open its socket and then never draw, so the socket alone is not enough. It runs in its own unit,
+  `taos-mobile-ready.service`, which every start of the session requires. Not ready in time starts the kiosk. It is not an
+  `ExecStartPost=` of the session: systemd runs that at the same moment as the session, and it could take the login on tty1.
+
+`tests/systemd_session_start.sh` starts these units on a real systemd (CI does it on every pull request, never run it on
+a phone or a desktop).
+
+Not installed by any script yet. It needs the native shell in `/opt/taos` and `taos-screen-guard` in place.

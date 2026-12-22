@@ -1,4 +1,4 @@
-// Let the taOS session switch happen without sudo, scoped to exactly the two
+// Let the taOS session switch happen without sudo, scoped to exactly the three
 // units involved. Anything broader would hand a UI button the ability to
 // manage arbitrary system services.
 //
@@ -12,7 +12,7 @@ polkit.addRule(function(action, subject) {
         return polkit.Result.NOT_HANDLED;
     }
     var unit = action.lookup("unit");
-    if (unit !== "taos-kiosk.service" && unit !== "plasma-mobile.service") {
+    if (unit !== "taos-kiosk.service" && unit !== "taos-mobile.service" && unit !== "plasma-mobile.service") {
         return polkit.Result.NOT_HANDLED;
     }
     if (subject.user === "taos") {

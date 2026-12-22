@@ -1,0 +1,26 @@
+#!/bin/sh
+# taos-mobile-ready: waits until the phone session is really up, or fails (taos-mobile-ready.service then brings the kiosk back).
+# Up means: KWin's Wayland socket, KWin on the session bus, and the lock on. All three, because KWin opens its socket
+# and can then sit there without ever drawing.
+# Env: TAOS_MOBILE_READY_SECS (30), TAOS_MOBILE_SOCKET (wayland-1).
+set -u
+secs=${TAOS_MOBILE_READY_SECS:-30}
+rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+sock=$rt/${TAOS_MOBILE_SOCKET:-wayland-1}
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$rt/bus}"
+end=$(( $(date +%s) + secs ))
+missing=
+while :; do
+    missing=
+    [ -S "$sock" ] || missing="$missing socket"
+    timeout 3 busctl --user --no-pager status org.kde.KWin >/dev/null 2>&1 || missing="$missing KWin"
+    case $(timeout 3 busctl --user call org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver GetActive 2>/dev/null) in
+        'b true') ;;
+        *) missing="$missing lock" ;;
+    esac
+    [ -z "$missing" ] && { echo "taos-mobile: ready"; exit 0; }
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep 0.5
+done
+echo "taos-mobile: not ready after ${secs}s (missing:$missing)" >&2
+exit 1

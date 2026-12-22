@@ -19,3 +19,12 @@ jobs:
         run: pip install pytest pillow
       - name: Run test suite
         run: python3 -m pytest -q -p no:cacheprovider pmos
+
+  # The phone session's units on a real systemd: the runner is a throwaway machine.
+  session-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the phone session many times
+        run: sudo TAOS_THROWAWAY=1 sh pmos/kwin/tests/systemd_session_start.sh
