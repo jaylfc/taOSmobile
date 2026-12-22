@@ -117,6 +117,10 @@ The installer does not check that they load.
 * Only one install or uninstall runs at a time, and neither runs while `taos-mobile.service` is up.
 * A copy of `org.taos.mobileshell` in the account's `~/.local/share/plasma/shells` would win over `/opt`: it is moved to
   `/var/lib/taos-native-session/moved/`.
+* Plasma Mobile is what the kiosk falls back to, and it does not start when its settings name a package that is not there.
+  So if `[Shell] ShellPackage=` in the account's `~/.config/plasmashellrc` names `org.taos.mobileshell`, that one key is taken
+  out before the package is moved, and Plasma Mobile uses its own shell. `--uninstall` puts the key back once the package is
+  back; anything else written to that file since then stays. A settings file that is a link is refused.
 * It warns, and carries on, when the PIN check fails or `~/.config/taos/sway.d/20-display.conf` saves a scale of 1.
 * The account must have uid 10000, the one `taos-mobile.service` runs as.
 * A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
