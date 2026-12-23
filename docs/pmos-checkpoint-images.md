@@ -29,7 +29,8 @@ failure on this device (see `docs/flash-procedure.md`).
 
 ## What a checkpoint contains
 
-`~/work/taosmobile-dev/phone-checkpoints/<UTC stamp>-<label>/` on the build host (`omarchy`):
+`~/work/taosmobile-dev/phone-checkpoints/<UTC stamp>-<label>/` on the machine that took it (`omarchy`
+until its reinstall as taosdesktop):
 
 - `userdata.img.lz4`, `boot_b.img.lz4`: raw partition dumps, lz4-compressed
   on the phone. `userdata` is 226 GiB raw with about 5 GiB used; lz4 on the

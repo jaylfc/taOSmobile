@@ -184,12 +184,14 @@ that the device was dead. A Droidian that booted perfectly would look identical 
 Use a **Linux** USB host for any RNDIS or SSH-over-USB diagnosis. macOS is fine for
 `fastboot` and `adb` and nothing else.
 
-### omarchy is the USB host (postmarketOS, from 2026-10)
+### taosdesktop is the USB host (postmarketOS, from 2026-10)
 
-The Mac mini is retired (Jay 2026-10-19), so the phone's USB cable lives on omarchy. The
+The Mac mini is retired (Jay 2026-10-19), so the phone's USB cable lives on taosdesktop. That
+machine was called omarchy until it was reinstalled with taOS native, so anything set up on it
+before then has to be set up again, this link included. The
 pmOS handset's `usb0` holds `172.16.42.1` but runs **no DHCP**, so a bare Linux host only
 self-assigns a `169.254` address and the phone looks dead. Install the host side once, as
-root on omarchy:
+root on taosdesktop:
 
 ```
 sudo pmos/host/install-handset-usb-host.sh
@@ -206,7 +208,7 @@ and the presence check to one name and one subnet.
 
 ### Ask `scripts/check-device-presence.sh` -- do not reassemble the check by hand
 
-Run it **on the Linux USB host** (omarchy since 2026-10, the Pi before) after any reboot or flash. It is one name that
+Run it **on the Linux USB host** (taosdesktop, called omarchy until its reinstall; the Pi before 2026-10) after any reboot or flash. It is one name that
 replaces a pipeline that was being rewritten from memory every session, and it exits on a
 code a caller can branch on:
 
