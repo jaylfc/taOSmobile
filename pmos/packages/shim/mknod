@@ -1,0 +1,12 @@
+#!/bin/sh
+# mknod PATH c MAJOR MINOR, for a container that may not create device files:
+# put the container's own node of the same name there. pmbootstrap checks major and minor itself.
+n=${1##*/}
+case "$n $2 $3 $4" in
+  "null c 1 3"|"zero c 1 5"|"full c 1 7"|"random c 1 8"|"urandom c 1 9"|"tty c 5 0")
+    # In a sticky, world-writable folder the kernel refuses to write to a node with another owner.
+    [ "$(stat -c %a "${1%/*}")" = 755 ] || /usr/bin/chmod 755 "${1%/*}" || exit 1
+    : > "$1" && exec mount --bind "/dev/$n" "$1" ;;
+  "ptmx c 5 2") exec ln -s pts/ptmx "$1" ;;
+esac
+echo "mknod shim: refused: $*" >&2; exit 1
