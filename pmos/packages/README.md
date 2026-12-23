@@ -49,7 +49,10 @@ As root, with `K=taos-mobile@local-6b2c25de.rsa` and both key files in the curre
 
 ```sh
 mkdir -m 700 "$W" && mkdir -p "$W/work/config_abuild" "$W/work/config_apk_keys"
-git clone --depth 1 https://gitlab.nura.eco/nura/pmaports.git "$W/aports"
+git init -q -b main "$W/aports"    # pmaports at the commit a release is built from, see below
+git -C "$W/aports" remote add origin https://gitlab.nura.eco/nura/pmaports.git
+git -C "$W/aports" fetch -q --depth 1 origin aba9fdcc0e5418d3dfba4e2e07da8afc19572ea1:refs/remotes/origin/main
+git -C "$W/aports" reset -q --hard origin/main   # pmbootstrap reads its channels from origin/main
 echo 9 > "$W/work/version"          # pmbootstrap's work folder version
 printf '[pmbootstrap]\nwork = %s\naports = %s\ndevice = qemu-amd64\njobs = 2\n' "$W/work" "$W/aports" > "$W/pmb.cfg"
 cp "$K" "$K.pub" "$W/work/config_abuild/"
@@ -66,5 +69,9 @@ chmod 600 "$W/work/config_abuild/$K"
 Put a recipe from this repo in `$W/aports/temp/<package>/`, then build. Run one command at a time
 in a work folder.
 
-Building usb-signaller for aarch64 took 25 minutes with two jobs. The packages land in
+**pmaports commit.** A release is built from the commit in the block above (2026-12-23), never from whatever is newest that day.
+To move to a newer one, change it here in the same PR as the package that needs it. It fixes the recipes and the
+compiler settings, not every byte: the packages a build pulls in come from the live Alpine and Nura repositories.
+
+Building usb-signaller for aarch64 took 25 to 29 minutes with two jobs. The packages land in
 `work/packages/edge/aarch64/`.
