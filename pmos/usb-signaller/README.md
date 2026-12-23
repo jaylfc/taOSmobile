@@ -35,13 +35,15 @@ pmbootstrap checksum usb-signaller   # only after changing the patch; copy APKBU
 pmbootstrap build usb-signaller --arch aarch64 --force
 ```
 
-Run one pmbootstrap command at a time. The packages land in
+Build with the taOS package key in place (`pmos/packages/README.md`), or the phone refuses the
+result. Run one pmbootstrap command at a time. The packages land in
 `$(pmbootstrap config work)/packages/edge/aarch64/`.
 
 ## Install (on the handset, as root)
 
 ```sh
-apk add --allow-untrusted ./usb-signaller-0.4.2-r2.apk ./usb-signaller-systemd-0.4.2-r2.apk
+# once per phone before this: the package key, see pmos/packages/README.md
+apk add ./usb-signaller-0.4.2-r2.apk ./usb-signaller-systemd-0.4.2-r2.apk
 systemctl restart usb-signaller
 ```
 

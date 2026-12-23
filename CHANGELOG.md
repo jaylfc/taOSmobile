@@ -7,6 +7,7 @@ entry describes the state when its PR merged.
 ## [Unreleased]
 
 ### Added
+- Packages for the phone are signed with a taOS key: `pmos/packages/` has its public half, `install-package-key.sh` for the handset (with `--uninstall`), and `pmb-in-container.sh`, which runs an unmodified pmbootstrap in a container that may not create device files. The usb-signaller steps no longer use `--allow-untrusted`. Not yet installed on the handset.
 - `pmos/kwin/build-shell-bundle.sh` and the `Phone shell bundle` CI job build the native shell for the phone (aarch64, musl) from the taOS commit in `pmos/kwin/shell-bundle.ref`, with its own Qt, Mesa and loader, and start it in a container without Qt. Not run on the handset (tsk-vnrlsx).
 - `pmos/kwin/install-native-session.sh` installs the native session and its shell bundle beside the kiosk, without enabling or starting anything, and `--uninstall` puts the phone back as it was. Tested against a fake root only, not run on the handset (tsk-vnrlsx).
 - `taos-mobile.service` and `taos-session-mode native`: the native taOS session on KWin. Not enabled; it refuses an account with no PIN, and any failure brings the kiosk back. `taos-mobile-ready.service` checks each start from outside the session (tsk-vnrlsx).

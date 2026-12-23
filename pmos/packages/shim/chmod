@@ -1,0 +1,4 @@
+#!/bin/sh
+# A bound device node belongs to the outer root: chmod is refused there, and not needed when the mode is right.
+if [ $# = 2 ] && [ -c "$2" ] && [ "$(stat -Lc %a "$2")" = "$1" ]; then exit 0; fi
+exec /usr/bin/chmod "$@"

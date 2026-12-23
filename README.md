@@ -107,6 +107,7 @@ mesh/              per-person taOS mesh instance installer
 native-apps/       self-contained runtime for the native taOS apps
 nftables/          taOS firewall rules and installer
 node/              taOS node agent staging, short of pairing
+packages/          the package key, its installer, and pmbootstrap in a container
 shell/             taos-shelld: app windows and switcher previews
 systemd/           units for the model, speech daemons and power
 ucm2/              ALSA UCM profile for the speakers
