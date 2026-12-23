@@ -46,16 +46,21 @@ def test_install_twice_then_uninstall_leaves_the_stock_key(root):
     assert _keys(root) == {"alpine.rsa.pub": b"stock\n"}
 
 
-def test_a_private_key_or_an_unknown_option_changes_nothing(root, tmp_path):
+def test_a_wrong_or_missing_key_or_an_unknown_option_changes_nothing(root, tmp_path):
     before = _keys(root)
     assert _install(root, "--remove").returncode == 64
     src = tmp_path / "src"
     src.mkdir()
     (src / INSTALL.name).write_text(INSTALL.read_text())
-    (src / KEY).write_text("-----BEGIN " + "PRIVATE KEY-----\nx\n")
     r = _install(root, script=src / INSTALL.name)
-    assert r.returncode == 1 and "not a public key" in r.stderr
-    assert _keys(root) == before
+    assert r.returncode == 1 and "is missing" in r.stderr
+    good = (HERE / KEY).read_text()
+    lines = good.splitlines(keepends=True)
+    for wrong in ("", good + "\n", lines[0] + lines[2] + lines[1] + "".join(lines[3:])):
+        (src / KEY).write_text(wrong)
+        r = _install(root, script=src / INSTALL.name)
+        assert r.returncode == 1 and "wrong fingerprint" in r.stderr
+        assert _keys(root) == before
 
 
 def test_no_apk_key_folder_is_a_failure(tmp_path):

@@ -18,6 +18,8 @@ Copy `install-package-key.sh` and the `.pub` file into one folder on the phone, 
 sh install-package-key.sh              # --uninstall takes it away again
 ```
 
+It checks the key's SHA-256 first and changes nothing when the key is missing or another one.
+
 Then install a package by its file name: `apk add ./<package>.apk`. If apk says
 `UNTRUSTED signature`, the key is missing or the package has another key. Do not add
 `--allow-untrusted`: build the package again with this key.

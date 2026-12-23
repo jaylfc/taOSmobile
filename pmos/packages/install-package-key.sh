@@ -5,6 +5,7 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 KEY='taos-mobile@local-6b2c25de.rsa.pub'
+SHA256=b791474ac7b11a4f484ca5939cf571ccc6adb8c71a4179c0e118c3fb7ef26540
 DIR="${ROOT:-}/etc/apk/keys"
 
 [ -n "${ROOT:-}" ] || [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -19,7 +20,8 @@ case "${1:-}" in
     *) echo "usage: $0 [--uninstall]" >&2; exit 64 ;;
 esac
 
-[ "$(head -n 1 "$HERE/$KEY")" = "-----BEGIN PUBLIC KEY-----" ] || { echo "FAIL: $HERE/$KEY is not a public key" >&2; exit 1; }
+[ -f "$HERE/$KEY" ] || { echo "FAIL: $KEY is missing, it must lie next to this script. Nothing changed." >&2; exit 1; }
+[ "$(sha256sum < "$HERE/$KEY")" = "$SHA256  -" ] || { echo "FAIL: $KEY is not the taOS package key (wrong fingerprint). Nothing changed." >&2; exit 1; }
 # apk finds a key by its file name, so the name is part of the key. Complete before visible.
 cp "$HERE/$KEY" "$DIR/.$KEY.new"
 chmod 0644 "$DIR/.$KEY.new"
