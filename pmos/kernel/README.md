@@ -58,7 +58,7 @@ In pmaports, `device/community/linux-postmarketos-qcom-sc7280/`:
 2. add it to `source=`
 3. `pmbootstrap checksum linux-postmarketos-qcom-sc7280`
 4. `pmbootstrap build --force linux-postmarketos-qcom-sc7280`
-5. flash the kernel from omarchy via `flash_kernel` -- **NOT** an on-device
+5. flash the kernel from the USB host (taosdesktop, once called omarchy) via `flash_kernel` -- **NOT** an on-device
    `apk add`, which boots but hangs after `pmos_continue_boot`
    (see `FLASHING-taosmobile-dev.md`), and install matching modules as root
    (see the `flash_kernel` modules lesson).
