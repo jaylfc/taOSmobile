@@ -1,6 +1,7 @@
 """tsk-vgq6vr: taos-screen-start, the boot step that reads /var/lib/taos/screen and starts one screen."""
 from __future__ import annotations
 
+import configparser
 import os
 import stat
 import subprocess
@@ -25,8 +26,13 @@ needs_no_root = pytest.mark.skipif(
 SYSTEMCTL_STUB = """#!/bin/sh
 printf "%s\\n" "$*" >> "$TAOS_TEST_SYSTEMCTL_LOG"
 case "$*" in
-    *is-enabled*) exit ${TAOS_TEST_KIOSK_ENABLED:-1} ;;
+    *is-enabled*)
+        word=${TAOS_TEST_KIOSK_STATE-disabled}
+        [ -n "$word" ] && echo "$word"
+        case "$word" in enabled|enabled-runtime|alias|static|indirect) exit 0 ;; esac
+        exit 1 ;;
     *start*)
+        case "$*" in *"${TAOS_TEST_START_FAIL_UNIT:-.service}") ;; *) exit 0 ;; esac
         if [ -n "$TAOS_TEST_START_FAIL" ]; then exit "$TAOS_TEST_START_FAIL"; fi
         exit 0 ;;
 esac
@@ -38,6 +44,8 @@ exit 0
 # writes anything else: the step must not write the file itself.
 SCREEN_SET_STUB = """#!/bin/sh
 printf "%s\\n" "$*" >> "$TAOS_TEST_SCREEN_SET_LOG"
+# Also in the systemctl log, so that one file shows the order of set and start.
+printf "set %s\\n" "$*" >> "$TAOS_TEST_SYSTEMCTL_LOG"
 if [ -n "$TAOS_TEST_SET_WRITES" ]; then
     printf "%s\\n" "$TAOS_TEST_SET_WRITES" > "$TAOS_SCREEN_FILE"
 fi
@@ -93,7 +101,7 @@ class Rig:
         return self.set_log.read_text().splitlines()
 
     def starts(self):
-        return [c for c in self.systemctl_calls() if "start" in c]
+        return [c for c in self.systemctl_calls() if " start " in c]
 
 
 @pytest.fixture
@@ -197,6 +205,16 @@ class TestNativeOnce:
         # The order in the log: set kiosk, then the start of the mobile unit.
         assert r.set_calls() == ["kiosk"]
         assert r.starts() == ["--no-block start taos-mobile.service"]
+        assert r.systemctl_calls()[-2:] == [
+            "set kiosk", "--no-block start taos-mobile.service"]
+
+    def test_mobile_cannot_be_started_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run(TAOS_TEST_SET_WRITES="kiosk", TAOS_TEST_START_FAIL=5,
+                     TAOS_TEST_START_FAIL_UNIT="taos-mobile.service")
+        assert done.returncode == 1
+        assert r.starts() == ["--no-block start taos-mobile.service",
+                              "--no-block start taos-kiosk.service"]
 
     def test_set_fails_starts_kiosk(self, tmp_path):
         r = Rig(tmp_path, screen="native-once\n")
@@ -233,53 +251,82 @@ class TestKioskEnabled:
 
     def test_enabled_refuses(self, tmp_path):
         r = Rig(tmp_path, screen="native\n")
-        done = r.run(TAOS_TEST_KIOSK_ENABLED=0)
+        done = r.run(TAOS_TEST_KIOSK_STATE="enabled")
         assert done.returncode == 1
         assert r.starts() == []
         assert r.set_calls() == []
 
     def test_enabled_refuses_for_native_once(self, tmp_path):
         r = Rig(tmp_path, screen="native-once\n")
-        done = r.run(TAOS_TEST_KIOSK_ENABLED=0)
+        done = r.run(TAOS_TEST_KIOSK_STATE="enabled")
         assert done.returncode == 1
         assert r.starts() == []
 
-    def test_not_enabled_proceeds(self, tmp_path):
+    @pytest.mark.parametrize("state", ["enabled-runtime", "alias"])
+    def test_other_words_for_enabled_refuse(self, tmp_path, state):
         r = Rig(tmp_path, screen="native\n")
-        done = r.run(TAOS_TEST_KIOSK_ENABLED=1)
+        done = r.run(TAOS_TEST_KIOSK_STATE=state)
+        assert done.returncode == 1
+        assert r.starts() == []
+
+    @pytest.mark.parametrize("state", ["disabled", "static", "indirect", "masked", "not-found"])
+    def test_not_enabled_proceeds(self, tmp_path, state):
+        # "static" and "indirect" exit 0 as well, but nothing starts the unit then.
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_KIOSK_STATE=state)
         assert done.returncode == 0
         assert r.starts() == ["--no-block start taos-mobile.service"]
+
+    @pytest.mark.parametrize("screen", ["native\n", "native-once\n", "status\n", "kiosk\n"])
+    def test_no_answer_starts_only_the_kiosk(self, tmp_path, screen):
+        # Nobody knows whether graphical.target starts the kiosk too. The kiosk is
+        # the one unit that can be asked for twice and is still one screen.
+        r = Rig(tmp_path, screen=screen)
+        done = r.run(TAOS_TEST_KIOSK_STATE="")
+        assert done.returncode == 1
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+        assert r.set_calls() == []
 
 
 @needs_no_root
 class TestSystemctlFailure:
-    """A systemctl that fails is a fault: exit 1, nothing else started."""
+    """A start that fails is a fault (exit 1), but the phone still gets the kiosk."""
 
-    def test_start_fails(self, tmp_path):
+    @pytest.mark.parametrize("value,unit", [
+        ("native", "taos-mobile.service"), ("status", "taos-status.service")])
+    def test_unit_missing_is_kiosk(self, tmp_path, value, unit):
+        # systemctl exits 5 for a unit that is not installed.
+        r = Rig(tmp_path, screen=value + "\n")
+        done = r.run(TAOS_TEST_START_FAIL=5, TAOS_TEST_START_FAIL_UNIT=unit)
+        assert done.returncode == 1
+        assert r.starts() == ["--no-block start " + unit,
+                              "--no-block start taos-kiosk.service"]
+
+    def test_kiosk_fails_is_asked_once(self, tmp_path):
         r = Rig(tmp_path, screen="kiosk\n")
         done = r.run(TAOS_TEST_START_FAIL=1)
         assert done.returncode == 1
         assert r.starts() == ["--no-block start taos-kiosk.service"]
-
-    def test_start_fails_does_not_start_another(self, tmp_path):
-        r = Rig(tmp_path, screen="native\n")
-        done = r.run(TAOS_TEST_START_FAIL=5)
-        assert done.returncode == 1
-        assert len(r.starts()) == 1
 
 
 class TestUnitFile:
     """The unit file holds what the card says: oneshot, wanted by graphical.target."""
 
     def test_unit_file(self):
-        text = UNIT.read_text()
-        assert "Type=oneshot" in text
-        assert "WantedBy=graphical.target" in text
-        assert "taos-screen-start" in text
-        assert "[Unit]" in text
-        assert "Description=" in text
+        unit = configparser.ConfigParser(strict=False, interpolation=None)
+        unit.optionxform = str
+        unit.read_string(UNIT.read_text())
+        assert unit["Unit"]["Description"]
+        assert unit["Service"]["Type"] == "oneshot"
+        assert unit["Service"]["ExecStart"] == "/usr/local/bin/taos-screen-start"
+        # Outside [Install] systemd ignores the line and the unit cannot be enabled.
+        assert unit["Install"]["WantedBy"] == "graphical.target"
+        assert "WantedBy" not in unit["Unit"]
+        # Stays active, so a later start of graphical.target does not run it again
+        # and put the kiosk over a native-once session.
+        assert unit["Service"]["RemainAfterExit"] == "yes"
         # No Restart: a boot step that fails must not loop.
-        assert "Restart=" not in text
+        assert "Restart" not in unit["Service"]
 
 
 class TestNoRealSystemctl:

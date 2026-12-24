@@ -2,12 +2,14 @@
 Description=taOS phone screen setting: start one screen at boot
 Documentation=https://github.com/jaylfc/taOSmobile
 
-# The boot step reads /var/lib/taos/screen and starts exactly one screen with
-# `systemctl --no-block start`, so a blocking start inside a unit the boot waits
-# for cannot hang the boot. This card neither installs nor enables the unit: the
-# kiosk stays what the phone boots.
-WantedBy=graphical.target
-
 [Service]
 Type=oneshot
+# Stays active after its run, so that a later start of graphical.target does not run it
+# again: it would put the kiosk over a session that native-once started.
+RemainAfterExit=yes
+# Reads /var/lib/taos/screen and starts exactly one screen with `systemctl --no-block start`.
 ExecStart=/usr/local/bin/taos-screen-start
+
+# Not enabled by any installer yet: the kiosk stays what the phone boots.
+[Install]
+WantedBy=graphical.target

@@ -36,8 +36,8 @@ is installed, enabled or started on a phone: stage 0, simulator and test machine
 `taos-mobile.service`, `status` is `taos-status.service`. A missing, empty, unreadable or
 unknown value is the kiosk, with a log line that says which it was. `--no-block` is needed:
 a blocking start inside a unit that the boot waits for can hang the boot. A `systemctl
-start` that fails is a fault for the plain values: it is logged and the exit is 1, and no
-other unit is started behind it.
+start` that fails (a unit that is not installed) is a fault: it is logged, the kiosk is started so
+that the phone is never without a screen, and the exit is 1.
 
 `native-once` calls `taos-screen-set kiosk` FIRST, reads the file back, and only when it
 says `kiosk` starts `taos-mobile.service`. When that set fails, or the file still says
@@ -45,9 +45,11 @@ says `kiosk` starts `taos-mobile.service`. When that set fails, or the file stil
 The other order loops when the phone hangs. The step never writes the file itself.
 
 When `taos-kiosk.service` is enabled as well, nothing is started: `graphical.target` starts
-the kiosk already, and the units conflict. That is logged and the exit is 1.
+the kiosk already, and the units conflict. That is logged and the exit is 1. When systemctl does
+not answer whether it is enabled, only the kiosk is started, whatever the setting says.
 
-`systemd/taos-screen.service` is the unit that runs it: a oneshot, `WantedBy=graphical.target`.
+`systemd/taos-screen.service` is the unit that runs it: a oneshot, `WantedBy=graphical.target`,
+that stays active so that it runs once per boot.
 This card neither installs nor enables it; the kiosk stays what the phone boots. `TAOS_SCREEN_FILE`
 changes the path for tests and counts only when the program does not run as root (euid not 0).
 
