@@ -276,8 +276,9 @@ def test_lock_held_by_another_process_exits_1_quickly(rig):
         "import fcntl, os, time\n"
         "fd = os.open(%r, os.O_RDONLY)\n"
         "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-        "time.sleep(30)\n" % str(lock)])
-    time.sleep(0.5)
+        "print('held', flush=True)\n"
+        "time.sleep(30)\n" % str(lock)], stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline() == "held\n"
     t0 = time.monotonic()
     try:
         r = subprocess.run([str(SCRIPT), "kiosk"], env=rig.env(),
