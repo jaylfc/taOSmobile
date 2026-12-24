@@ -4,6 +4,26 @@ OLED safety for the Plasma Mobile KWin session: turns the panel off after an
 idle/cap window and re-anchors on wake. A panel whose state cannot be read may be lit,
 so it is turned off after the cap too, then at most once per cap. See `bin/taos-screen-guard`.
 
+## taos-screen-set: the phone screen setting
+
+`bin/taos-screen-set` is the only writer of `/var/lib/taos/screen`, the file that says which
+screen the phone should show. It runs as root and takes exactly one argument: `kiosk`,
+`native`, `native-once` or `status`. All four are values that get written; `status` is a
+status page, not a question. Anything else, and any count of arguments but one, is refused
+with exit 2 and the old file stays as it was.
+
+The word and a newline are written through a temp file in the same folder: fsync the file,
+rename it over the target, fsync the folder. The temp file is mode 0644 before the rename,
+so the target never shows a partial word. Two calls at once take a lock file next to the
+screen file and run one after the other; the last one wins and no reader ever sees half a
+file. A failing write leaves the old file, removes its temp file and exits non-zero. Every
+successful call logs value and caller (SUDO_UID or PKEXEC_UID when set, else the real uid)
+with `logger -t taos-screen`.
+
+`TAOS_SCREEN_FILE` changes the path for tests and counts only when the program does not
+run as root (euid not 0). As root the path is always `/var/lib/taos/screen`. Nothing here
+is installed, enabled or started on a phone: stage 0, simulator and test machine only.
+
 ## Install
 
 `taos-screen-guard.service` is a systemd **user** unit (graphical-session.target),

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""taos-screen-set: the only writer of /var/lib/taos/screen.
+
+    taos-screen-set kiosk|native|native-once|status
+
+All four are values that get written; `status` is a status page, not a question.
+The word and a newline go to /var/lib/taos/screen through a temp file in the same
+folder: fsync the file, rename it over the target, fsync the folder. The temp
+file is mode 0644 before the rename, so the target never shows a partial word
+and never has a mode the umask cut down. Exactly one argument is taken; anything
+else is refused with exit 2 and the old file stays as it was.
+
+Every successful call logs value and caller with `logger -t taos-screen`. The
+caller is SUDO_UID or PKEXEC_UID when set, else the real uid.
+
+Two calls at once take a lock file next to the screen file (flock, exclusive):
+they run one after the other and the last one wins. A failing write leaves the
+old file, removes its temp file and exits non-zero.
+
+TAOS_SCREEN_FILE changes the path for tests and counts ONLY when the program
+does not run as root (euid not 0). As root the path is always
+/var/lib/taos/screen, whatever the environment says.
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import sys
+
+FIXED = "/var/lib/taos/screen"
+VALUES = ("kiosk", "native", "native-once", "status")
+
+
+def screen_file(euid):
+    """The path this run writes. Root always gets the fixed path."""
+    if euid == 0:
+        return FIXED
+    override = os.environ.get("TAOS_SCREEN_FILE")
+    if override:
+        return override
+    return FIXED
+
+
+def write_screen(path, word):
+    """Put word plus a newline at path, atomically, or raise and leave no trace."""
+    directory = os.path.dirname(path) or "."
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        os.write(fd, (word + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp, path)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _log(word):
+    """Log value and caller. A logger that cannot run does not un-write the screen."""
+    caller = (os.environ.get("SUDO_UID") or os.environ.get("PKEXEC_UID")
+              or str(os.getuid()))
+    message = "screen-set value=%s caller=%s" % (word, caller)
+    try:
+        done = subprocess.run(["logger", "-t", "taos-screen", message])
+    except OSError as exc:
+        print("taos-screen-set: wrote the screen but could not log: %s" % exc,
+              file=sys.stderr)
+        return
+    if done.returncode != 0:
+        print("taos-screen-set: wrote the screen but logger exited %d"
+              % done.returncode, file=sys.stderr)
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("usage: taos-screen-set kiosk|native|native-once|status",
+              file=sys.stderr)
+        return 2
+    word = argv[0]
+    if word not in VALUES:
+        print("taos-screen-set: refusing %r" % word, file=sys.stderr)
+        return 2
+    path = screen_file(os.geteuid())
+    try:
+        lock_fd = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o644)
+    except OSError as exc:
+        print("taos-screen-set: %s" % exc, file=sys.stderr)
+        return 1
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        write_screen(path, word)
+    except OSError as exc:
+        print("taos-screen-set: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        os.close(lock_fd)
+    _log(word)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
