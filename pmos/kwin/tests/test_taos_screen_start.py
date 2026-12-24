@@ -1,0 +1,291 @@
+"""tsk-vgq6vr: taos-screen-start, the boot step that reads /var/lib/taos/screen and starts one screen."""
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE.parents[0] / "bin" / "taos-screen-start"
+UNIT = HERE.parents[0] / "systemd" / "taos-screen.service"
+
+# TAOS_SCREEN_FILE counts only when the program does not run as root, so the
+# tests that run the script as a subprocess skip when pytest itself runs as
+# root (the product rule). CI runs the suite as a normal user (ubuntu-latest,
+# no container), so they run there.
+needs_no_root = pytest.mark.skipif(
+    os.geteuid() == 0, reason="TAOS_SCREEN_FILE counts only when not root")
+
+# The stub systemctl logs every call as one line, exactly as it was asked:
+# "is-enabled taos-kiosk.service" or "--no-block start taos-kiosk.service".
+# The tests read the log back.
+SYSTEMCTL_STUB = """#!/bin/sh
+printf "%s\\n" "$*" >> "$TAOS_TEST_SYSTEMCTL_LOG"
+case "$*" in
+    *is-enabled*) exit ${TAOS_TEST_KIOSK_ENABLED:-1} ;;
+    *start*)
+        if [ -n "$TAOS_TEST_START_FAIL" ]; then exit "$TAOS_TEST_START_FAIL"; fi
+        exit 0 ;;
+esac
+exit 0
+"""
+
+# The stub taos-screen-set logs its arguments and, when TAOS_TEST_SET_WRITES is
+# set, writes that word to the screen file (as the real one would). It never
+# writes anything else: the step must not write the file itself.
+SCREEN_SET_STUB = """#!/bin/sh
+printf "%s\\n" "$*" >> "$TAOS_TEST_SCREEN_SET_LOG"
+if [ -n "$TAOS_TEST_SET_WRITES" ]; then
+    printf "%s\\n" "$TAOS_TEST_SET_WRITES" > "$TAOS_SCREEN_FILE"
+fi
+exit ${TAOS_TEST_SET_EXIT:-0}
+"""
+
+
+class Rig:
+    """A screen file under tmp_path, stub systemctl and stub taos-screen-set on PATH."""
+
+    def __init__(self, tmp_path, screen=None):
+        self.dir = tmp_path
+        self.screen = tmp_path / "screen"
+        if screen is not None:
+            self.screen.write_text(screen)
+        self.systemctl_log = tmp_path / "systemctl.log"
+        self.set_log = tmp_path / "screen-set.log"
+        self.bindir = tmp_path / "stub-bin"
+        self.bindir.mkdir()
+        systemctl = self.bindir / "systemctl"
+        systemctl.write_text(SYSTEMCTL_STUB)
+        systemctl.chmod(0o755)
+        screen_set = self.bindir / "taos-screen-set"
+        screen_set.write_text(SCREEN_SET_STUB)
+        screen_set.chmod(0o755)
+
+    def env(self, **extra):
+        e = dict(os.environ)
+        e["PATH"] = str(self.bindir) + os.pathsep + e.get("PATH", "")
+        e["TAOS_SCREEN_FILE"] = str(self.screen)
+        e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
+        e["TAOS_TEST_SCREEN_SET_LOG"] = str(self.set_log)
+        for key, val in extra.items():
+            if val is None:
+                e.pop(key, None)
+            else:
+                e[key] = str(val)
+        return e
+
+    def run(self, **extra):
+        return subprocess.run(
+            [str(SCRIPT)], env=self.env(**extra),
+            capture_output=True, text=True, timeout=60)
+
+    def systemctl_calls(self):
+        if not self.systemctl_log.exists():
+            return []
+        return self.systemctl_log.read_text().splitlines()
+
+    def set_calls(self):
+        if not self.set_log.exists():
+            return []
+        return self.set_log.read_text().splitlines()
+
+    def starts(self):
+        return [c for c in self.systemctl_calls() if "start" in c]
+
+
+@pytest.fixture
+def rig(tmp_path):
+    def make(screen=None, **extra):
+        return Rig(tmp_path, screen=screen)
+    return make
+
+
+@needs_no_root
+class TestValues:
+    """Every value starts exactly one unit, with --no-block."""
+
+    def test_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="kiosk\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+        assert r.set_calls() == []
+
+    def test_native(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-mobile.service"]
+
+    def test_status(self, tmp_path):
+        r = Rig(tmp_path, screen="status\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-status.service"]
+
+    def test_value_without_trailing_newline(self, tmp_path):
+        r = Rig(tmp_path, screen="kiosk")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_every_start_has_no_block(self, tmp_path):
+        for value in ("kiosk\n", "native\n", "status\n"):
+            sub = tmp_path / value.strip()
+            sub.mkdir()
+            r = Rig(sub, screen=value)
+            r.run()
+            for call in r.starts():
+                assert "--no-block" in call
+
+
+@needs_no_root
+class TestBadValues:
+    """Missing, empty, unreadable or unknown: kiosk, and a log line that says which."""
+
+    def test_missing_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path)  # no screen file at all
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_empty_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_whitespace_only_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="  \n\t\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_unknown_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="banana\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_uppercase_is_unknown_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="KIOSK\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a 0000 file anyway")
+    def test_unreadable_is_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        r.screen.chmod(0)
+        done = r.run()
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+        r.screen.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+
+@needs_no_root
+class TestNativeOnce:
+    """native-once: set kiosk FIRST, read the file back, then start one unit."""
+
+    def test_set_then_start_mobile(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run(TAOS_TEST_SET_WRITES="kiosk")
+        assert done.returncode == 0
+        # The order in the log: set kiosk, then the start of the mobile unit.
+        assert r.set_calls() == ["kiosk"]
+        assert r.starts() == ["--no-block start taos-mobile.service"]
+
+    def test_set_fails_starts_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run(TAOS_TEST_SET_WRITES="kiosk", TAOS_TEST_SET_EXIT=1)
+        assert done.returncode == 0
+        assert r.set_calls() == ["kiosk"]
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_set_says_ok_but_file_still_native_once(self, tmp_path):
+        # The stub does not write the file: the readback must catch it.
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run()  # TAOS_TEST_SET_WRITES unset: the file stays native-once
+        assert done.returncode == 0
+        assert r.set_calls() == ["kiosk"]
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_set_writes_something_else(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run(TAOS_TEST_SET_WRITES="status")
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_step_never_writes_the_file_itself(self, tmp_path):
+        # With the stub set not writing, the file must still say native-once:
+        # the step only ever asks taos-screen-set to write.
+        r = Rig(tmp_path, screen="native-once\n")
+        r.run(TAOS_TEST_SET_EXIT=1)
+        assert r.screen.read_text() == "native-once\n"
+
+
+@needs_no_root
+class TestKioskEnabled:
+    """taos-kiosk.service enabled as well: refuse, start nothing, exit 1."""
+
+    def test_enabled_refuses(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_KIOSK_ENABLED=0)
+        assert done.returncode == 1
+        assert r.starts() == []
+        assert r.set_calls() == []
+
+    def test_enabled_refuses_for_native_once(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        done = r.run(TAOS_TEST_KIOSK_ENABLED=0)
+        assert done.returncode == 1
+        assert r.starts() == []
+
+    def test_not_enabled_proceeds(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_KIOSK_ENABLED=1)
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-mobile.service"]
+
+
+@needs_no_root
+class TestSystemctlFailure:
+    """A systemctl that fails is a fault: exit 1, nothing else started."""
+
+    def test_start_fails(self, tmp_path):
+        r = Rig(tmp_path, screen="kiosk\n")
+        done = r.run(TAOS_TEST_START_FAIL=1)
+        assert done.returncode == 1
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+
+    def test_start_fails_does_not_start_another(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_START_FAIL=5)
+        assert done.returncode == 1
+        assert len(r.starts()) == 1
+
+
+class TestUnitFile:
+    """The unit file holds what the card says: oneshot, wanted by graphical.target."""
+
+    def test_unit_file(self):
+        text = UNIT.read_text()
+        assert "Type=oneshot" in text
+        assert "WantedBy=graphical.target" in text
+        assert "taos-screen-start" in text
+        assert "[Unit]" in text
+        assert "Description=" in text
+        # No Restart: a boot step that fails must not loop.
+        assert "Restart=" not in text
+
+
+class TestNoRealSystemctl:
+    """The tests never call the real systemctl: the stub is first on PATH."""
+
+    def test_stub_is_first(self, tmp_path):
+        r = Rig(tmp_path, screen="kiosk\n")
+        env = r.env()
+        assert env["PATH"].split(os.pathsep)[0] == str(r.bindir)

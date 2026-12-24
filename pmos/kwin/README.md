@@ -29,6 +29,28 @@ but does not un-write the screen.
 run as root (euid not 0). As root the path is always `/var/lib/taos/screen`. Nothing here
 is installed, enabled or started on a phone: stage 0, simulator and test machine only.
 
+## taos-screen-start: the boot step that reads it and starts one screen
+
+`bin/taos-screen-start` reads `/var/lib/taos/screen` and starts exactly one unit with
+`systemctl --no-block start`: `kiosk` is `taos-kiosk.service`, `native` is
+`taos-mobile.service`, `status` is `taos-status.service`. A missing, empty, unreadable or
+unknown value is the kiosk, with a log line that says which it was. `--no-block` is needed:
+a blocking start inside a unit that the boot waits for can hang the boot. A `systemctl
+start` that fails is a fault for the plain values: it is logged and the exit is 1, and no
+other unit is started behind it.
+
+`native-once` calls `taos-screen-set kiosk` FIRST, reads the file back, and only when it
+says `kiosk` starts `taos-mobile.service`. When that set fails, or the file still says
+`native-once`, or the mobile unit cannot even be asked to start, the kiosk starts instead.
+The other order loops when the phone hangs. The step never writes the file itself.
+
+When `taos-kiosk.service` is enabled as well, nothing is started: `graphical.target` starts
+the kiosk already, and the units conflict. That is logged and the exit is 1.
+
+`systemd/taos-screen.service` is the unit that runs it: a oneshot, `WantedBy=graphical.target`.
+This card neither installs nor enables it; the kiosk stays what the phone boots. `TAOS_SCREEN_FILE`
+changes the path for tests and counts only when the program does not run as root (euid not 0).
+
 ## Install
 
 `taos-screen-guard.service` is a systemd **user** unit (graphical-session.target),
