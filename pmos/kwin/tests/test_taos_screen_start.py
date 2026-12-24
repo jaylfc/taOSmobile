@@ -68,6 +68,10 @@ class Rig:
         systemctl = self.bindir / "systemctl"
         systemctl.write_text(SYSTEMCTL_STUB)
         systemctl.chmod(0o755)
+        logger = self.bindir / "logger"
+        logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TAOS_TEST_LOGGER_LOG"\n')
+        logger.chmod(0o755)
+        self.logger_log = tmp_path / "logger.log"
         screen_set = self.bindir / "taos-screen-set"
         screen_set.write_text(SCREEN_SET_STUB)
         screen_set.chmod(0o755)
@@ -77,6 +81,7 @@ class Rig:
         e["PATH"] = str(self.bindir) + os.pathsep + e.get("PATH", "")
         e["TAOS_SCREEN_FILE"] = str(self.screen)
         e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
+        e["TAOS_TEST_LOGGER_LOG"] = str(self.logger_log)
         e["TAOS_TEST_SCREEN_SET_LOG"] = str(self.set_log)
         for key, val in extra.items():
             if val is None:
@@ -99,6 +104,9 @@ class Rig:
         if not self.set_log.exists():
             return []
         return self.set_log.read_text().splitlines()
+
+    def logged(self):
+        return self.logger_log.read_text() if self.logger_log.exists() else ""
 
     def starts(self):
         return [c for c in self.systemctl_calls() if " start " in c]
@@ -184,6 +192,14 @@ class TestBadValues:
         assert done.returncode == 0
         assert r.starts() == ["--no-block start taos-kiosk.service"]
 
+    @pytest.mark.parametrize("screen,says", [
+        (None, "is missing"), ("", "is empty"), ("banana\n", "holds unknown 'banana'")])
+    def test_the_log_says_which_it_was(self, tmp_path, screen, says):
+        r = Rig(tmp_path, screen=screen)
+        r.run()
+        assert r.logged().startswith("-t taos-screen ")
+        assert says in r.logged()
+
     @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a 0000 file anyway")
     def test_unreadable_is_kiosk(self, tmp_path):
         r = Rig(tmp_path, screen="native\n")
@@ -191,6 +207,7 @@ class TestBadValues:
         done = r.run()
         assert done.returncode == 0
         assert r.starts() == ["--no-block start taos-kiosk.service"]
+        assert "could not be read" in r.logged()
         r.screen.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
 
