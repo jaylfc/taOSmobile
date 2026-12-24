@@ -14,11 +14,16 @@ with exit 2 and the old file stays as it was.
 
 The word and a newline are written through a temp file in the same folder: fsync the file,
 rename it over the target, fsync the folder. The temp file is mode 0644 before the rename,
-so the target never shows a partial word. Two calls at once take a lock file next to the
-screen file and run one after the other; the last one wins and no reader ever sees half a
-file. A failing write leaves the old file, removes its temp file and exits non-zero. Every
-successful call logs value and caller (SUDO_UID or PKEXEC_UID when set, else the real uid)
-with `logger -t taos-screen`.
+so the target never shows a partial word. The write loops until every byte is written, so a
+short write cannot leave half a word. Two calls at once take a lock file next to the screen
+file and run one after the other; the last one wins and no reader ever sees half a file. A
+call that cannot take the lock within 5 s exits 1 with one clear line and leaves the old
+file untouched. A failing write leaves the old file and removes its temp file, except when
+the rename already succeeded and only the folder fsync failed: then the new value IS in
+place, stderr says exactly that, the value and caller are still logged, and the exit is 1.
+Every call that wrote logs value and caller (SUDO_UID or PKEXEC_UID when set, else the real
+uid) with `logger -t taos-screen`; a logger that hangs or cannot run is reported on stderr
+but does not un-write the screen.
 
 `TAOS_SCREEN_FILE` changes the path for tests and counts only when the program does not
 run as root (euid not 0). As root the path is always `/var/lib/taos/screen`. Nothing here

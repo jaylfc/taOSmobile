@@ -6,16 +6,28 @@
 All four are values that get written; `status` is a status page, not a question.
 The word and a newline go to /var/lib/taos/screen through a temp file in the same
 folder: fsync the file, rename it over the target, fsync the folder. The temp
-file is mode 0644 before the rename, so the target never shows a partial word
-and never has a mode the umask cut down. Exactly one argument is taken; anything
-else is refused with exit 2 and the old file stays as it was.
+name is the fixed <path>.tmp: it is unlinked first, then opened with
+O_EXCL|O_NOFOLLOW|O_CLOEXEC, so a leftover from a run that died (pids repeat
+early in a boot) can never block the next call. The temp file is mode 0644
+before the rename, so the target never shows a partial word and never has a
+mode the umask cut down. The write loops until every byte is written or
+raises, so a short write cannot leave half a word. Exactly one argument is
+taken; anything else is refused with exit 2 and the old file stays as it was.
 
 Every successful call logs value and caller with `logger -t taos-screen`. The
-caller is SUDO_UID or PKEXEC_UID when set, else the real uid.
+caller is SUDO_UID or PKEXEC_UID when set, else the real uid. The logger runs
+with a 5 s timeout; a logger that hangs or cannot run is reported on stderr
+but does not un-write the screen.
 
-Two calls at once take a lock file next to the screen file (flock, exclusive):
-they run one after the other and the last one wins. A failing write leaves the
-old file, removes its temp file and exits non-zero.
+Two calls at once take a lock file next to the screen file (flock, exclusive,
+mode 0600, fchmod'd even when it already existed): they run one after the
+other and the last one wins. A call that cannot take the lock within 5 s
+exits 1 with one clear line and leaves the old file untouched.
+
+A failing write leaves the old file and removes its temp file, except when
+the rename already succeeded and only the folder fsync failed: then the new
+value IS in place, stderr says exactly that, the value and caller are still
+logged, and the exit is 1.
 
 TAOS_SCREEN_FILE changes the path for tests and counts ONLY when the program
 does not run as root (euid not 0). As root the path is always
@@ -27,9 +39,13 @@ import fcntl
 import os
 import subprocess
 import sys
+import time
 
 FIXED = "/var/lib/taos/screen"
 VALUES = ("kiosk", "native", "native-once", "status")
+LOCK_TIMEOUT = 5.0
+LOCK_RETRY = 0.05
+LOG_TIMEOUT = 5
 
 
 def screen_file(euid):
@@ -43,29 +59,48 @@ def screen_file(euid):
 
 
 def write_screen(path, word):
-    """Put word plus a newline at path, atomically, or raise and leave no trace."""
+    """Put word plus a newline at path.
+
+    Returns "ok", or "dir_fsync" when the rename succeeded but the folder
+    fsync failed (the new value IS in place then). Raises on any earlier
+    failure and leaves no temp file behind.
+    """
     directory = os.path.dirname(path) or "."
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    tmp = path + ".tmp"
     try:
-        os.fchmod(fd, 0o644)
-        os.write(fd, (word + "\n").encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(tmp, path)
-        dir_fd = os.open(directory, os.O_RDONLY)
         try:
-            os.fsync(dir_fd)
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o644)
+            view = memoryview((word + "\n").encode("utf-8"))
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError(5, "Input/output error")
+                view = view[n:]
+            os.fsync(fd)
         finally:
-            os.close(dir_fd)
+            os.close(fd)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        return "dir_fsync: %s" % exc
+    return "ok"
 
 
 def _log(word):
@@ -74,14 +109,42 @@ def _log(word):
               or str(os.getuid()))
     message = "screen-set value=%s caller=%s" % (word, caller)
     try:
-        done = subprocess.run(["logger", "-t", "taos-screen", message])
-    except OSError as exc:
+        done = subprocess.run(["logger", "-t", "taos-screen", message],
+                              timeout=LOG_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         print("taos-screen-set: wrote the screen but could not log: %s" % exc,
               file=sys.stderr)
         return
     if done.returncode != 0:
         print("taos-screen-set: wrote the screen but logger exited %d"
               % done.returncode, file=sys.stderr)
+
+
+def _lock(path):
+    """Take the lock file or None. Mode 0600 even when it already existed."""
+    try:
+        fd = os.open(path + ".lock",
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as exc:
+        print("taos-screen-set: %s" % exc, file=sys.stderr)
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                print("taos-screen-set: another taos-screen-set holds the "
+                      "lock; try again", file=sys.stderr)
+                return None
+            time.sleep(LOCK_RETRY)
 
 
 def main(argv):
@@ -94,19 +157,22 @@ def main(argv):
         print("taos-screen-set: refusing %r" % word, file=sys.stderr)
         return 2
     path = screen_file(os.geteuid())
-    try:
-        lock_fd = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o644)
-    except OSError as exc:
-        print("taos-screen-set: %s" % exc, file=sys.stderr)
+    lock_fd = _lock(path)
+    if lock_fd is None:
         return 1
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        write_screen(path, word)
-    except OSError as exc:
-        print("taos-screen-set: %s" % exc, file=sys.stderr)
-        return 1
+        try:
+            result = write_screen(path, word)
+        except OSError as exc:
+            print("taos-screen-set: %s" % exc, file=sys.stderr)
+            return 1
     finally:
         os.close(lock_fd)
+    if result != "ok":
+        print("taos-screen-set: the new value is in place, but %s"
+              % result[len("dir_fsync"):].strip(), file=sys.stderr)
+        _log(word)
+        return 1
     _log(word)
     return 0
 

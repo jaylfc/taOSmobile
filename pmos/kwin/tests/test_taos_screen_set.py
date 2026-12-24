@@ -6,6 +6,8 @@ import importlib.util
 import os
 import stat
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -18,8 +20,10 @@ FIXED = "/var/lib/taos/screen"
 LOGGER_STUB = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$TAOS_TEST_LOGGER_LOG"\n'
 
 # TAOS_SCREEN_FILE counts only when the program does not run as root, so the
-# tests that run the script as a subprocess skip under root (the product rule).
-# The module-level tests patch the euid and run everywhere.
+# tests that run the script as a subprocess skip when pytest itself runs as
+# root (the product rule). CI runs the suite as a normal user (ubuntu-latest,
+# no container), so they run there. The module-level tests patch the euid and
+# run everywhere.
 needs_no_root = pytest.mark.skipif(
     os.geteuid() == 0, reason="TAOS_SCREEN_FILE counts only when not root")
 
@@ -77,6 +81,32 @@ def rig(tmp_path):
     return Rig(tmp_path)
 
 
+def _run_under_fsize(rig, fsize, value):
+    """Run the real script with RLIMIT_FSIZE=fsize, SIGXFSZ ignored."""
+    code = "\n".join([
+        "import resource, runpy, signal, sys",
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)",
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (%d, %d))" % (fsize, fsize),
+        "sys.argv = ['taos-screen-set', %r]" % value,
+        "runpy.run_path(%r, run_name='__main__')" % str(SCRIPT),
+    ])
+    return subprocess.run([sys.executable, "-c", code], env=rig.env(),
+                          capture_output=True, text=True, timeout=60)
+
+
+def _module_env(tmp_path, monkeypatch):
+    """Env for module-level main() calls: stub logger on PATH, screen file set."""
+    screen = tmp_path / "screen"
+    bindir = tmp_path / "stub-bin"
+    bindir.mkdir(exist_ok=True)
+    _stub_logger(bindir)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("TAOS_SCREEN_FILE", str(screen))
+    monkeypatch.setenv("TAOS_TEST_LOGGER_LOG", str(tmp_path / "logger.log"))
+    return screen
+
+
+# ---- the card's own tests ------------------------------------------------------------------------------------------------
 @needs_no_root
 def test_each_value_is_written(rig):
     for value in VALUES:
@@ -103,7 +133,7 @@ def test_refusals_leave_the_old_bytes(rig):
         assert r.returncode == 2, (args, r.returncode, r.stderr)
         assert r.stderr.strip(), args
         assert rig.screen.read_bytes() == old, args
-    assert not list(rig.dir.glob("screen.tmp.*"))
+    assert not list(rig.dir.glob("screen.tmp*"))
 
 
 @needs_no_root
@@ -129,7 +159,7 @@ def test_twenty_parallel_calls_leave_one_whole_word(rig):
     content = rig.screen.read_text()
     assert content in [v + "\n" for v in VALUES], repr(content)
     assert len(rig.lines()) == 20
-    assert not list(rig.dir.glob("screen.tmp.*"))
+    assert not list(rig.dir.glob("screen.tmp*"))
 
 
 @needs_no_root
@@ -166,15 +196,8 @@ def test_path_function_root_wins(monkeypatch):
 
 def test_failing_rename_keeps_old_file_and_leaves_no_temp(tmp_path, monkeypatch):
     mod = _load()
-    screen = tmp_path / "screen"
+    screen = _module_env(tmp_path, monkeypatch)
     screen.write_text("kiosk\n")
-    bindir = tmp_path / "stub-bin"
-    bindir.mkdir()
-    _stub_logger(bindir)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
-    monkeypatch.setenv("TAOS_TEST_LOGGER_LOG", str(tmp_path / "logger.log"))
-    monkeypatch.setenv("TAOS_SCREEN_FILE", str(screen))
-    # The hook counts for a non-root run; the module reads the euid at call time.
     monkeypatch.setattr(mod.os, "geteuid", lambda: 1000)
 
     def boom(src, dst):
@@ -184,4 +207,129 @@ def test_failing_rename_keeps_old_file_and_leaves_no_temp(tmp_path, monkeypatch)
     rc = mod.main(["kiosk"])
     assert rc != 0
     assert screen.read_text() == "kiosk\n"
-    assert not list(tmp_path.glob("screen.tmp.*"))
+    assert not list(tmp_path.glob("screen.tmp*"))
+
+
+# ---- the lead's three measured faults, red against 1281d42f ----------------------------------------------------------------
+@needs_no_root
+def test_short_write_is_not_half_a_word(rig):
+    rig.run("native")
+    old = rig.screen.read_bytes()
+    r = _run_under_fsize(rig, 3, "native-once")
+    assert r.returncode != 0, "short write exited 0 with a half word"
+    assert rig.screen.read_bytes() == old
+    assert not list(rig.dir.glob("screen.tmp*"))
+
+
+@needs_no_root
+def test_no_room_leaves_no_temp(rig):
+    rig.run("native")
+    old = rig.screen.read_bytes()
+    r = _run_under_fsize(rig, 0, "kiosk")
+    assert r.returncode != 0
+    assert rig.screen.read_bytes() == old
+    assert not list(rig.dir.glob("screen.tmp*"))
+
+
+def test_fsync_failure_leaves_no_temp(tmp_path, monkeypatch):
+    mod = _load()
+    screen = _module_env(tmp_path, monkeypatch)
+    screen.write_text("kiosk\n")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(mod.os, "fsync",
+                        lambda fd: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    rc = mod.main(["native"])
+    assert rc != 0
+    assert screen.read_text() == "kiosk\n"
+    assert not list(tmp_path.glob("screen.tmp*"))
+
+
+@needs_no_root
+def test_leftover_temp_from_before_does_not_block(rig):
+    (rig.dir / "screen.tmp").write_text("stale\n")
+    r = rig.run("kiosk")
+    assert r.returncode == 0, r.stderr
+    assert rig.screen.read_text() == "kiosk\n"
+    assert not (rig.dir / "screen.tmp").exists()
+
+
+@needs_no_root
+def test_lock_file_is_mode_0600_even_when_it_existed(rig):
+    lock = rig.dir / "screen.lock"
+    lock.write_text("")
+    lock.chmod(0o644)
+    r = rig.run("kiosk")
+    assert r.returncode == 0, r.stderr
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    lock.unlink()
+    r = rig.run("native")
+    assert r.returncode == 0
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+
+
+@needs_no_root
+def test_lock_held_by_another_process_exits_1_quickly(rig):
+    rig.run("native")
+    old = rig.screen.read_bytes()
+    lock = rig.dir / "screen.lock"
+    holder = subprocess.Popen([sys.executable, "-c",
+        "import fcntl, os, time\n"
+        "fd = os.open(%r, os.O_RDONLY)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "time.sleep(30)\n" % str(lock)])
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run([str(SCRIPT), "kiosk"], env=rig.env(),
+                           capture_output=True, text=True, timeout=8)
+    except subprocess.TimeoutExpired:
+        holder.terminate()
+        holder.wait()
+        pytest.fail("the helper blocked forever on a lock held by another process")
+    elapsed = time.monotonic() - t0
+    holder.terminate()
+    holder.wait()
+    assert r.returncode == 1, r.stderr
+    assert elapsed < 6, elapsed
+    assert rig.screen.read_bytes() == old
+
+
+def test_folder_fsync_failure_reports_value_in_place(tmp_path, monkeypatch, capsys):
+    mod = _load()
+    screen = _module_env(tmp_path, monkeypatch)
+    screen.write_text("kiosk\n")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 1000)
+    real_fsync = os.fsync
+    calls = {"n": 0}
+
+    def flaky(fd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_fsync(fd)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mod.os, "fsync", flaky)
+    rc = mod.main(["native"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert screen.read_text() == "native\n", "the new value must be in place"
+    assert "in place" in err, err
+    lines = (tmp_path / "logger.log").read_text().splitlines()
+    assert len(lines) == 1, lines
+    assert "value=native" in lines[0]
+
+
+@needs_no_root
+def test_hanging_logger_does_not_hold_the_helper(rig):
+    hang = rig.bindir / "logger"
+    # exec so the stuck logger is ONE process, like a real stuck logger: the
+    # helper's timeout must kill it and return. A stub that forks a child
+    # holding the pipes would keep the wait alive past the kill.
+    hang.write_text("#!/bin/sh\nexec sleep 12\n")
+    hang.chmod(0o755)
+    t0 = time.monotonic()
+    r = rig.run("kiosk")
+    elapsed = time.monotonic() - t0
+    assert r.returncode == 0, r.stderr
+    assert elapsed < 10, "a stuck logger held the helper for %.1f s" % elapsed
+    assert rig.screen.read_text() == "kiosk\n"
