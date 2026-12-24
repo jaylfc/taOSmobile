@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""taos-screen-start: the boot step that reads /var/lib/taos/screen and starts one screen.
+
+    (no arguments)
+
+Reads the screen setting and starts exactly one unit with `systemctl --no-block
+start`: kiosk is taos-kiosk.service, native is taos-mobile.service, status is
+taos-status.service. A missing, empty, unreadable or unknown value is the kiosk,
+with a log line that says which it was.
+
+native-once: `taos-screen-set kiosk` runs FIRST, the file is read back, and only
+when it says kiosk is taos-mobile.service started. When that set fails, or the
+file still says native-once, or the mobile unit cannot even be asked to start,
+the kiosk starts instead. The other order loops when the phone hangs. This step
+never writes the file itself.
+
+When taos-kiosk.service is enabled as well, nothing is started: graphical.target
+starts the kiosk already, and the units conflict. That is logged and the exit is 1.
+When systemctl does not answer that question, only the kiosk is started, whatever
+the setting says: asking twice for the kiosk is still one screen.
+
+`--no-block` is needed: a blocking start inside a unit that the boot waits for can
+hang the boot. A `systemctl start` that fails (a unit that is not installed) is a
+fault: it is logged, the kiosk is started so that the phone is never without a
+screen, and the exit is 1.
+
+TAOS_SCREEN_FILE changes the path for tests and counts ONLY when the program does
+not run as root (euid not 0). As root the path is always /var/lib/taos/screen.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+FIXED = "/var/lib/taos/screen"
+UNITS = {"kiosk": "taos-kiosk.service", "native": "taos-mobile.service",
+         "status": "taos-status.service"}
+KIOSK_UNIT = "taos-kiosk.service"
+# What `systemctl is-enabled` prints when something starts the unit at boot. The
+# exit code is no use here: it is 0 for "static" too.
+ENABLED = ("enabled", "enabled-runtime", "alias")
+SET_TIMEOUT = 30
+START_TIMEOUT = 30
+LOG_TIMEOUT = 5
+
+
+def screen_file(euid):
+    """The path this run reads. Root always gets the fixed path."""
+    if euid == 0:
+        return FIXED
+    override = os.environ.get("TAOS_SCREEN_FILE")
+    if override:
+        return override
+    return FIXED
+
+
+def _log(message):
+    """Log one line. A logger that cannot run or hangs is reported, not fatal."""
+    try:
+        subprocess.run(["logger", "-t", "taos-screen", message],
+                       timeout=LOG_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-start: could not log: %s" % exc, file=sys.stderr)
+
+
+def _read(path):
+    """The screen setting: "ok" plus the stripped word, or "missing" or
+    "unreadable" with no word."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return "ok", handle.read().strip()
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError:
+        return "unreadable", ""
+
+
+def _run(argv, timeout):
+    """Run one command. Returns its exit code; a command that cannot run or hangs
+    is reported and read as exit 1."""
+    try:
+        done = subprocess.run(argv, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-start: %s: %s" % (" ".join(argv), exc), file=sys.stderr)
+        return 1
+    return done.returncode
+
+
+def _kiosk_enabled():
+    """True or False, or None when systemctl gave no answer."""
+    try:
+        done = subprocess.run(["systemctl", "is-enabled", KIOSK_UNIT],
+                              stdout=subprocess.PIPE, timeout=START_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-start: is-enabled: %s" % exc, file=sys.stderr)
+        return None
+    word = done.stdout.decode("utf-8", "replace").strip()
+    if not word:
+        return None
+    return word in ENABLED
+
+
+def _start(unit):
+    """Start one unit, without blocking the boot. True when it went out."""
+    code = _run(["systemctl", "--no-block", "start", unit], START_TIMEOUT)
+    if code != 0:
+        _log("systemctl --no-block start %s failed (%d)" % (unit, code))
+        return False
+    return True
+
+
+def main():
+    path = screen_file(os.geteuid())
+    status, word = _read(path)
+    if status == "missing":
+        _log("screen file %s is missing; starting the kiosk" % path)
+        word = "kiosk"
+    elif status == "unreadable":
+        _log("screen file %s could not be read; starting the kiosk" % path)
+        word = "kiosk"
+    elif not word:
+        _log("screen file %s is empty; starting the kiosk" % path)
+        word = "kiosk"
+    elif word not in UNITS and word != "native-once":
+        _log("screen file %s holds unknown %r; starting the kiosk" % (path, word))
+        word = "kiosk"
+
+    enabled = _kiosk_enabled()
+    if enabled is None:
+        _log("systemctl did not say whether the kiosk is enabled; "
+             "starting only the kiosk")
+        _start(KIOSK_UNIT)
+        return 1
+    if enabled:
+        _log("taos-kiosk.service is enabled as well; starting nothing "
+             "(graphical.target starts the kiosk already)")
+        return 1
+
+    if word == "native-once":
+        # The set runs first, and the file is read back before anything starts.
+        word = "native"
+        if _run(["taos-screen-set", "kiosk"], SET_TIMEOUT) != 0:
+            _log("taos-screen-set kiosk failed; starting the kiosk")
+            word = "kiosk"
+        elif _read(path)[1] != "kiosk":
+            _log("the screen still does not say kiosk; starting the kiosk")
+            word = "kiosk"
+
+    if _start(UNITS[word]):
+        return 0
+    if word != "kiosk":
+        _log("starting the kiosk instead")
+        _start(KIOSK_UNIT)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
