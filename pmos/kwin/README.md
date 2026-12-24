@@ -128,8 +128,9 @@ sudo pmos/kwin/install-native-session.sh --uninstall
 ```
 
 Run it on the phone from a checkout that has `pmos/kwin` and `pmos/kiosk`. It refuses anything that is not
-postmarketOS on aarch64 with `taos-kiosk.service` enabled. It never enables or starts a unit (`daemon-reload` only), and
-exits non-zero if `taos-mobile.service` ends up enabled or the kiosk does not.
+postmarketOS on aarch64, and refuses unless exactly one of `taos-kiosk.service` and `taos-screen.service` is
+enabled: both would start two screens, none would leave the phone without one, and it names what it found. It never
+enables or starts a unit (`daemon-reload` only), and exits non-zero if `taos-mobile.service` ends up enabled.
 
 The bundle is made by the `Phone shell bundle` CI job (`build-shell-bundle.sh`, from the taOS commit in
 `shell-bundle.ref`): unpack its `taos-shell-bundle-aarch64.tar.gz` as root. Plain files only (copy with `cp -L`), no links:
@@ -154,7 +155,8 @@ The installer does not check that they load.
 | `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
 | a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
-| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit) | `/etc/systemd/system`, `/etc/systemd/user` |
+| `taos-screen-set`, `taos-screen-start` | `/usr/local/bin` |
+| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service` | `/etc/systemd/system`, `/etc/systemd/user` |
 | the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
 
 * Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes
@@ -176,3 +178,9 @@ The installer does not check that they load.
 * A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
   `~/.config/systemd/user` would win over the installed one: the same unit stays, a different one is moved to
   `/var/lib/taos-native-session/moved/` and comes back with `--uninstall`.
+* The installer also installs the screen step's files (`taos-screen-set`, `taos-screen-start`, `taos-screen.service`)
+  so `--uninstall` takes them away again. It makes `/var/lib/taos` (root, mode 755) when the folder is missing, and
+  writes the default screen setting `kiosk` through the installed `taos-screen-set`, only when no setting exists. A
+  pre-existing `/var/lib/taos` that is a link, owned by another account, or writable by group or others is refused
+  and nothing is changed, because another account could swap the setting. The setting and its lock file are journaled
+  with the rest, so `--uninstall` removes them; a setting that pre-existed is left alone.

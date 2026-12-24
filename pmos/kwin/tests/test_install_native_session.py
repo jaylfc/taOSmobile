@@ -77,19 +77,25 @@ class Rig:
         self.stub("chown", "exit 0")
         self.stub("sync", "exit 0")
         self.stub("runuser", 'echo "runuser $*" >>"%s"' % self.log)
+        # The default screen write runs taos-screen-set, which logs with `logger`. Keep that off the
+        # host's syslog: the stub records the lines next to the root, where the snapshot never looks.
+        self.logger_log = tmp_path / "logger.log"
+        self.stub("logger", 'printf "%%s\\n" "$*" >>"%s"' % self.logger_log)
         self.systemctl()
 
     def stub(self, name, body):
         write(self.stubs / name, "#!/bin/sh\n%s\n" % body, 0o755)
 
-    def systemctl(self, mobile="static", kiosk="enabled", reload="exit 0", active="inactive"):
+    def systemctl(self, mobile="static", kiosk="enabled", reload="exit 0", active="inactive",
+                  screen="disabled"):
         self.stub("systemctl", """echo "$*" >>"%s"
 case "$*" in
 "is-enabled taos-kiosk.service") echo %s ;;
+"is-enabled taos-screen.service") echo %s ;;
 "is-enabled taos-mobile.service") echo %s ;;
 "is-active taos-mobile.service") echo %s ;;
 daemon-reload) %s ;;
-esac""" % (self.log, kiosk, mobile, active, reload))
+esac""" % (self.log, kiosk, screen, mobile, active, reload))
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -179,9 +185,9 @@ def test_good_install(rig):
 def test_only_reload_and_questions_are_ever_asked_of_systemctl(rig):
     assert rig.install().returncode == 0
     assert rig.run("--uninstall").returncode == 0
-    assert rig.calls() == ["is-active taos-mobile.service", "is-enabled taos-kiosk.service", "daemon-reload",
-                           "is-enabled taos-mobile.service", "is-enabled taos-kiosk.service",
-                           "is-active taos-mobile.service", "daemon-reload"]
+    assert rig.calls() == ["is-active taos-mobile.service", "is-enabled taos-kiosk.service", "is-enabled taos-screen.service",
+                           "daemon-reload", "is-enabled taos-mobile.service", "is-enabled taos-kiosk.service",
+                           "is-enabled taos-screen.service", "is-active taos-mobile.service", "daemon-reload"]
 
 
 def test_the_old_lock_copy_is_moved_and_kept(rig):
@@ -257,7 +263,7 @@ def test_a_bad_bundle_changes_nothing(rig, spoil, why):
     (lambda rig: write(rig.root / "etc/os-release", "ID=debian\n"), "not a postmarketOS"),
     (lambda rig: rig.stub("uname", "echo x86_64"), "not aarch64"),
     (lambda rig: rig.stub("id", "echo 1000"), "must run as root"),
-    (lambda rig: rig.systemctl(kiosk="disabled"), "not enabled: this is not a phone"),
+    (lambda rig: rig.systemctl(kiosk="disabled"), "neither taos-kiosk.service nor taos-screen.service is enabled"),
     (lambda rig: write(rig.root / "usr/local/bin/taos-bar", "someone else's\n"), "is not ours"),
 ])
 def test_refuses_the_wrong_machine_or_a_strangers_file(rig, change, why):
@@ -841,3 +847,140 @@ def test_settings_that_cannot_be_read_stop_the_install(rig):
     used_phone(rig)
     rig.stub("awk", 'for last; do :; done\ncase "$last" in */plasmashellrc) echo "awk: error" >&2; exit 2 ;; esac\nexec /usr/bin/awk "$@"')
     refused(rig, "could not read /" + RC)
+
+
+# ---- tsk-7mbncy: exactly one of kiosk and screen step ------------------------------------------
+SCREEN_FILES = ("usr/local/bin/taos-screen-set", "usr/local/bin/taos-screen-start",
+                "etc/systemd/system/taos-screen.service")
+
+
+def screen_setting(rig):
+    p = rig.root / "var/lib/taos/screen"
+    return p.read_text().strip() if p.exists() else None
+
+
+def stub_taos_stat(rig, uid, mode):
+    """stat reports a fixed uid and mode for /var/lib/taos, and the real one elsewhere."""
+    rig.stub("stat", 'for last; do :; done\ncase "$last" in */var/lib/taos) echo "%s %s"; exit 0 ;; esac\nexec /usr/bin/stat "$@"' % (uid, mode))
+
+
+def test_only_kiosk_enabled_installs_and_writes_the_default(rig):
+    """The default rig: kiosk enabled, screen not. Exactly one, so it installs."""
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+    assert screen_setting(rig) == "kiosk"
+
+
+def test_only_screen_enabled_installs(rig):
+    rig.systemctl(kiosk="disabled", screen="enabled")
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+
+
+def test_both_units_enabled_is_refused_and_names_both(rig):
+    rig.systemctl(kiosk="enabled", screen="enabled")
+    refused(rig, "both taos-kiosk.service and taos-screen.service are enabled")
+
+
+def test_neither_unit_enabled_is_refused(rig):
+    rig.systemctl(kiosk="disabled", screen="disabled")
+    refused(rig, "neither taos-kiosk.service nor taos-screen.service is enabled")
+
+
+def test_an_existing_setting_is_kept(rig):
+    stub_taos_stat(rig, 0, "755")  # the folder reads as root 755, so the check passes
+    write(rig.root / "var/lib/taos/screen", "native\n")
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+    assert screen_setting(rig) == "native"  # not overwritten with the default
+
+
+def test_the_folder_missing_is_made_root_755(rig):
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    d = rig.root / "var/lib/taos"
+    assert d.is_dir()
+    assert stat.S_IMODE(d.stat().st_mode) == 0o755
+
+
+def test_the_folder_as_a_link_is_refused(rig):
+    (rig.root / "var/lib/taos").symlink_to("/etc")
+    refused(rig, "/var/lib/taos is a link")
+
+
+def test_the_folder_owned_by_another_is_refused(rig):
+    write(rig.root / "var/lib/taos/keep", "x\n")  # make the folder exist
+    stub_taos_stat(rig, 1000, "755")  # reads as owned by uid 1000, not root
+    refused(rig, "/var/lib/taos is not owned by root")
+
+
+def test_the_folder_writable_for_others_is_refused(rig):
+    write(rig.root / "var/lib/taos/keep", "x\n")
+    stub_taos_stat(rig, 0, "777")  # root-owned but group/other writable
+    refused(rig, "/var/lib/taos is writable by group or others")
+
+
+def test_uninstall_removes_the_screen_files_and_a_setting_it_wrote(rig):
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    assert screen_setting(rig) == "kiosk"
+    assert rig.run("--uninstall").returncode == 0
+    for f in SCREEN_FILES:
+        assert not (rig.root / f).exists(), f
+    assert screen_setting(rig) is None  # the default we wrote is gone; kiosk stays the boot
+
+
+def answer_only(rig, answers):
+    """A systemctl stub that answers only what it is told; every other question gets no answer."""
+    lines = 'echo "$*" >>"%s"\ncase "$*" in\n' % rig.log
+    for call, word in answers.items():
+        lines += '"%s") echo %s ;;\n' % (call, word)
+    lines += "esac\n"
+    rig.stub("systemctl", lines)
+
+
+def test_a_screen_unit_that_gives_no_answer_counts_as_not_enabled(rig):
+    """The fresh-phone case: the installer installs taos-screen.service itself, so before the
+    first run the unit gives no answer. That must read as not enabled, and the kiosk alone is one."""
+    answer_only(rig, {"is-enabled taos-kiosk.service": "enabled",
+                      "is-enabled taos-mobile.service": "static",
+                      "is-active taos-mobile.service": "inactive"})
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    assert screen_setting(rig) == "kiosk"
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+
+
+def test_no_answer_for_both_units_is_refused(rig):
+    """Neither unit answers: the phone has no screen step, and that is refused by name."""
+    answer_only(rig, {"is-enabled taos-mobile.service": "static",
+                      "is-active taos-mobile.service": "inactive"})
+    refused(rig, "neither taos-kiosk.service nor taos-screen.service is enabled")
+
+
+def test_static_is_read_as_not_enabled_not_as_an_exit_code(rig):
+    """`static` exits 0 but has no [Install]: it is not on. The screen unit alone is the one."""
+    answer_only(rig, {"is-enabled taos-kiosk.service": "static",
+                      "is-enabled taos-screen.service": "enabled",
+                      "is-enabled taos-mobile.service": "static",
+                      "is-active taos-mobile.service": "inactive"})
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+
+
+def test_a_screen_unit_answered_static_is_not_enabled(rig):
+    """Both answered, kiosk static and screen static: nothing is enabled, refused by name."""
+    answer_only(rig, {"is-enabled taos-kiosk.service": "static",
+                      "is-enabled taos-screen.service": "static",
+                      "is-enabled taos-mobile.service": "static",
+                      "is-active taos-mobile.service": "inactive"})
+    refused(rig, "neither taos-kiosk.service nor taos-screen.service is enabled")
