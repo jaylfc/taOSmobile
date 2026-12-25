@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "broken-image",
+        "value": "*",
+        "files": [
+          "pmos/camera/app.html"
+        ],
+        "createdAt": "2026-12-25T13:24:24.451Z",
+        "reason": "Agent: the viewfinder img has no src until script sets the live MJPEG URL; that empty markup is the idle state, not a placeholder"
+      }
+    ]
+  }
+}
