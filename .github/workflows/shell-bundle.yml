@@ -43,7 +43,7 @@ jobs:
       - name: Install and start it without Qt
         run: |
           docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
-            apk add --no-cache sway grim dbus flock font-dejavu
+            apk add --no-cache sway grim dbus flock font-dejavu python3
             sh pmos/kwin/tests/run-bundle-headless.sh /w/out/bundle /w/out/shots'
       # A tar, because an artifact loses the executable bits.
       - name: Pack

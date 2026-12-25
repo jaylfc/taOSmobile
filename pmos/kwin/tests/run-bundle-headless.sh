@@ -19,6 +19,7 @@ cat >$S/systemctl <<'EOF'
 #!/bin/sh
 case "$*" in
 "is-enabled taos-kiosk.service") echo enabled ;;
+"is-enabled taos-screen.service") echo disabled ;;
 "is-enabled taos-mobile.service") echo static ;;
 "is-active taos-mobile.service") echo inactive ;;
 daemon-reload) ;;

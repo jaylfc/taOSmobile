@@ -164,7 +164,7 @@ The installer does not check that they load.
   and its unit). A file added later by hand is left alone by uninstall; one added inside `/opt/taos/shell` moves to
   `shell.previous` at the next install and is dropped by the one after. `--uninstall` refuses, and changes nothing,
   while that list is present and `taos-kiosk.service` is not enabled, because removing the screen step would leave
-  the phone without a screen.
+  the phone without a screen; enable the kiosk first.
 * A run that fails is undone. One that was killed or lost power is undone by the next run, install or uninstall. If
   something cannot be put back, it says what, keeps the saved originals in `/var/lib/taos-native-session/txn`, and the
   next run tries again. An interrupted uninstall is finished the same way.
