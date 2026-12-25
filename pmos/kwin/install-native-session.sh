@@ -460,12 +460,20 @@ screen_folder_make() {
 }
 # write_screen_default: write the default `kiosk` through the installed taos-screen-set, only when no
 # setting exists. The setting and its lock file are journaled, so --uninstall takes them away again.
-# TAOS_SCREEN_FILE points taos-screen-set at the --root folder under a test root; on a phone ROOT is
-# empty and root always uses /var/lib/taos/screen, which is the same path.
+# On a phone ROOT is empty and the program writes /var/lib/taos/screen. Under --root TAOS_SCREEN_FILE
+# points it into that folder, but it never listens to that as root: it would write to the machine the
+# test runs on. So there root writes the two files itself.
 write_screen_default() {
     [ -f "$ROOT$SCREEN_DIR/screen" ] && return 0
     keep "$SCREEN_DIR/screen"
     keep "$SCREEN_DIR/screen.lock"
+    if [ -n "$ROOT" ] && [ "$(id -u)" = 0 ]; then
+        : >"$ROOT$SCREEN_DIR/screen.lock"
+        echo kiosk >"$ROOT$SCREEN_DIR/screen"
+        chmod 600 "$ROOT$SCREEN_DIR/screen.lock"
+        chmod 644 "$ROOT$SCREEN_DIR/screen"
+        return 0
+    fi
     TAOS_SCREEN_FILE="$ROOT$SCREEN_DIR/screen" "$ROOT/usr/local/bin/taos-screen-set" kiosk
 }
 
