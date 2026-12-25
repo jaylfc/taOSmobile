@@ -187,7 +187,8 @@ def test_only_reload_and_questions_are_ever_asked_of_systemctl(rig):
     assert rig.run("--uninstall").returncode == 0
     assert rig.calls() == ["is-active taos-mobile.service", "is-enabled taos-kiosk.service", "is-enabled taos-screen.service",
                            "daemon-reload", "is-enabled taos-mobile.service", "is-enabled taos-kiosk.service",
-                           "is-enabled taos-screen.service", "is-active taos-mobile.service", "daemon-reload"]
+                           "is-enabled taos-screen.service", "is-active taos-mobile.service",
+                           "is-enabled taos-kiosk.service", "daemon-reload"]
 
 
 def test_the_old_lock_copy_is_moved_and_kept(rig):
@@ -984,3 +985,42 @@ def test_a_screen_unit_answered_static_is_not_enabled(rig):
                       "is-enabled taos-mobile.service": "static",
                       "is-active taos-mobile.service": "inactive"})
     refused(rig, "neither taos-kiosk.service nor taos-screen.service is enabled")
+
+
+# ---- tsk-cujpbe: --uninstall refuses while the kiosk unit is not enabled -----------------------
+def test_uninstall_refuses_when_kiosk_is_disabled_and_screen_is_enabled(rig):
+    """The screen unit is what the phone boots. Taking it away while the kiosk is off leaves no screen."""
+    assert rig.install().returncode == 0
+    rig.systemctl(kiosk="disabled", screen="enabled")
+    before = rig.snapshot()
+    r = rig.run("--uninstall")
+    assert r.returncode != 0 and "taos-kiosk.service is not enabled" in r.stderr, r.stderr
+    assert rig.snapshot() == before
+    assert screen_setting(rig) == "kiosk"
+    for f in SCREEN_FILES:
+        assert (rig.root / f).exists(), f
+
+
+def test_uninstall_refuses_when_kiosk_and_screen_are_both_disabled(rig):
+    assert rig.install().returncode == 0
+    rig.systemctl(kiosk="disabled", screen="disabled")
+    before = rig.snapshot()
+    r = rig.run("--uninstall")
+    assert r.returncode != 0 and "taos-kiosk.service is not enabled" in r.stderr, r.stderr
+    assert rig.snapshot() == before
+    assert screen_setting(rig) == "kiosk"
+
+
+def test_uninstall_with_the_kiosk_enabled_still_removes_the_session(rig):
+    pristine = rig.snapshot()
+    assert rig.install().returncode == 0
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert rig.snapshot() == pristine
+
+
+def test_uninstall_with_nothing_installed_says_so_when_the_kiosk_is_disabled(rig):
+    rig.systemctl(kiosk="disabled", screen="disabled")
+    r = rig.run("--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert "nothing installed" in r.stdout
