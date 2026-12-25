@@ -63,6 +63,8 @@ present() { [ -e "$1" ] || [ -L "$1" ]; }
 journal() { printf '%s\t%s\t%s\t.\n' "$1" "$2" "${3:-}" >>"$ROOT$HOLD/undo"; sync; }
 record() { printf '%s\t%s%s\n' "$1" "$2" "${3:+$TAB$3}" >>"$ROOT$HOLD/list.add"; }
 listed() { [ -f "$ROOT$STATE/installed.list" ] && awk -F'\t' -v p="$1" '($1 == "F" || $1 == "B") && $2 == p { f = 1 } END { exit !f }' "$ROOT$STATE/installed.list"; }
+# A directory we made in an earlier run: same list, the D rows.
+listed_dir() { [ -f "$ROOT$STATE/installed.list" ] && awk -F'\t' -v p="$1" '$1 == "D" && $2 == p { f = 1 } END { exit !f }' "$ROOT$STATE/installed.list"; }
 
 # Undo the unfinished run, newest entry first. Each entry is cut from the journal once it is undone, so a rollback that
 # is itself interrupted goes on where it stopped. Needs no free space: a full disk is a likely reason to be here.
@@ -288,7 +290,24 @@ uninstall() {
     echo "removed the native session; the kiosk was not touched"
 }
 
+# ---- the screen step: exactly one of the kiosk unit and the screen unit is enabled ---------------
+# The screen step (tsk-7mbncy) starts one screen at boot; the kiosk unit is the other way. Both on
+# would start two screens and they conflict; none on would leave the phone without one.
+KIOSK_UNIT=taos-kiosk.service
+SCREEN_UNIT=taos-screen.service
+# Read the printed word, not the exit code: `static` is a unit with no [Install], it exits 0 but is
+# not on. A unit that gives no answer at all (systemctl missing, unit not found, empty output) also
+# counts as not enabled: this installer installs taos-screen.service itself, so a phone not set up
+# yet has no screen unit, and "not enabled" is the true reading of that, not a hidden failure.
+enabled_word() { case $(systemctl is-enabled "$1" 2>/dev/null || true) in enabled | enabled-runtime | alias) return 0 ;; esac; return 1; }
+
 if [ "$UNINSTALL" = 1 ]; then
+    # installed.list means the screen step is on the phone. Taking it away while the kiosk is off
+    # leaves nothing to start a screen. A missing list, or an interrupted uninstall that already
+    # renamed the list, still goes through to uninstall.
+    if [ -f "$ROOT$STATE/installed.list" ] && ! enabled_word "$KIOSK_UNIT"; then
+        die "$KIOSK_UNIT is not enabled: removing the screen step would leave the phone without a screen; enable the kiosk first"
+    fi
     uninstall
     exit 0
 fi
@@ -330,8 +349,48 @@ home=${account#*:}
 [ "$uid" = "$unit_uid" ] || die "$USER_NAME has uid $uid, but taos-mobile.service runs as uid $unit_uid"
 case $home in /?*) ;; *) die "$USER_NAME has no usable home directory" ;; esac
 
-kiosk_enabled() { [ "$(systemctl is-enabled taos-kiosk.service 2>/dev/null || true)" = enabled ]; }
-kiosk_enabled || die "taos-kiosk.service is not enabled: this is not a phone with the taOS kiosk"
+# True when exactly one of the two is enabled. Both on, or neither on, is refused by name.
+kiosk_enabled() {
+    k=0; s=0
+    enabled_word "$KIOSK_UNIT" && k=1
+    enabled_word "$SCREEN_UNIT" && s=1
+    if [ "$k" = 1 ] && [ "$s" = 1 ]; then
+        die "both $KIOSK_UNIT and $SCREEN_UNIT are enabled: the phone would start two screens"
+    fi
+    [ "$k" = 1 ] || [ "$s" = 1 ] || die "neither $KIOSK_UNIT nor $SCREEN_UNIT is enabled: this is not a phone with a screen step"
+    return 0
+}
+kiosk_enabled
+
+# ---- the screen setting's folder: a guard, read only, in the checks phase --------------------------
+# /var/lib/taos holds the screen setting. If another account could write it, it could swap the setting
+# and change which screen the phone shows, so a folder that is a link, owned by someone else, or writable
+# for group or others is refused and nothing is changed. This runs before any write, so a refusal leaves
+# the tree as it was. The folder is made later, once the journal is open, by screen_folder_make.
+SCREEN_DIR=/var/lib/taos
+# check_screen_folder <uid> <mode>: takes the stat result. Refuses a non-root owner or group/other write.
+check_screen_folder() {
+    if [ "$1" != 0 ]; then
+        die "$SCREEN_DIR is not owned by root (uid $1): another account could swap the screen setting"
+    fi
+    if [ $((0$2 & 0022)) -ne 0 ]; then
+        die "$SCREEN_DIR is writable by group or others (mode $2): another account could swap the screen setting"
+    fi
+    return 0
+}
+# screen_folder_guard: refuse a bad pre-existing folder before anything is written. A folder we made in
+# an earlier run is ours and is left as it is. A missing folder is fine here (screen_folder_make makes it).
+screen_folder_guard() {
+    [ -e "$ROOT$SCREEN_DIR" ] || [ -L "$ROOT$SCREEN_DIR" ] || return 0
+    if [ -L "$ROOT$SCREEN_DIR" ]; then
+        die "$SCREEN_DIR is a link: the screen setting must be in a real folder of root"
+    fi
+    listed_dir "$SCREEN_DIR" && return 0
+    info=$(stat -c '%u %a' "$ROOT$SCREEN_DIR" 2>/dev/null) || die "could not read $SCREEN_DIR"
+    set -- $info
+    check_screen_folder "$1" "$2"
+}
+screen_folder_guard
 
 rc=$home/$PLASMARC
 plasma_shell=
@@ -389,6 +448,33 @@ put() { # <source> <path> <mode>
     cp "$1" "$ROOT$2.taos-new"
     chmod "$3" "$ROOT$2.taos-new"
     mv -f "$ROOT$2.taos-new" "$ROOT$2"
+}
+
+# screen_folder_make: create /var/lib/taos when it is missing, root's and 755, and journal it so
+# --uninstall removes it again. A folder that is ours (made by an earlier run) is left as it is.
+screen_folder_make() {
+    [ -d "$ROOT$SCREEN_DIR" ] && return 0
+    mkd "$SCREEN_DIR"
+    chown 0:0 "$ROOT$SCREEN_DIR" 2>/dev/null || true
+    chmod 755 "$ROOT$SCREEN_DIR"
+}
+# write_screen_default: write the default `kiosk` through the installed taos-screen-set, only when no
+# setting exists. The setting and its lock file are journaled, so --uninstall takes them away again.
+# On a phone ROOT is empty and the program writes /var/lib/taos/screen. Under --root TAOS_SCREEN_FILE
+# points it into that folder, but it never listens to that as root: it would write to the machine the
+# test runs on. So there root writes the two files itself.
+write_screen_default() {
+    [ -f "$ROOT$SCREEN_DIR/screen" ] && return 0
+    keep "$SCREEN_DIR/screen"
+    keep "$SCREEN_DIR/screen.lock"
+    if [ -n "$ROOT" ] && [ "$(id -u)" = 0 ]; then
+        : >"$ROOT$SCREEN_DIR/screen.lock"
+        echo kiosk >"$ROOT$SCREEN_DIR/screen"
+        chmod 600 "$ROOT$SCREEN_DIR/screen.lock"
+        chmod 644 "$ROOT$SCREEN_DIR/screen"
+        return 0
+    fi
+    TAOS_SCREEN_FILE="$ROOT$SCREEN_DIR/screen" "$ROOT/usr/local/bin/taos-screen-set" kiosk
 }
 
 # move_aside <path> <to>: rename, undone by renaming back. Both in one directory, so it is atomic.
@@ -469,6 +555,15 @@ put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-ses
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
+put "$HERE/bin/taos-screen-set" /usr/local/bin/taos-screen-set 755
+put "$HERE/bin/taos-screen-start" /usr/local/bin/taos-screen-start 755
+put "$HERE/systemd/taos-screen.service" /etc/systemd/system/taos-screen.service 644
+
+# The screen step needs its setting's folder and a default. The folder was guarded above; now make it
+# (root 755, journaled) when it is missing, then write the default `kiosk` through the installed
+# taos-screen-set, only when no setting exists. The installer still enables nothing.
+screen_folder_make
+write_screen_default
 
 # set_aside <path> <what>: move something of the account's that would win over ours out of the way, and keep it
 set_aside() {
@@ -512,7 +607,7 @@ case $state in
     static|disabled) ;;
     *) die "taos-mobile.service must not be enabled, but is-enabled says '$state'" ;;
 esac
-kiosk_enabled || die "taos-kiosk.service is no longer enabled"
+kiosk_enabled
 
 # ---- record it ------------------------------------------------------------------------------------------------
 for t in $TREES; do
