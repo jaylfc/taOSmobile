@@ -10,6 +10,8 @@ The demo server `pmos/demo/taos-demod.service` previously had `Wants=taos-kiosk.
 which meant starting the demo server would also start the kiosk, stopping the native
 session. That `Wants=` line has been removed; `After=taos-kiosk.service` remains so
 the ordering is preserved but no longer forces the kiosk to start.
+A comment `# After= only orders; the demo server must not pull the kiosk in (tsk-e7itif)`
+was added to the service file to document this intent.
 
 This is stage 0: phone screen switch, simulator and test machine only. Nothing here
 is installed, enabled or started on a phone.

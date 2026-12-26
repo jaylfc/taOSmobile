@@ -1,6 +1,7 @@
 [Unit]
 Description=taOS demo trigger server
 After=taos-kiosk.service
+# After= only orders; the demo server must not pull the kiosk in (tsk-e7itif)
 
 [Service]
 Type=simple
