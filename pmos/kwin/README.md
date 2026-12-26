@@ -4,6 +4,16 @@ OLED safety for the Plasma Mobile KWin session: turns the panel off after an
 idle/cap window and re-anchors on wake. A panel whose state cannot be read may be lit,
 so it is turned off after the cap too, then at most once per cap. See `bin/taos-screen-guard`.
 
+## Change: demo server no longer starts the kiosk
+
+The demo server `pmos/demo/taos-demod.service` previously had `Wants=taos-kiosk.service`,
+which meant starting the demo server would also start the kiosk, stopping the native
+session. That `Wants=` line has been removed; `After=taos-kiosk.service` remains so
+the ordering is preserved but no longer forces the kiosk to start.
+
+This is stage 0: phone screen switch, simulator and test machine only. Nothing here
+is installed, enabled or started on a phone.
+
 ## taos-screen-set: the phone screen setting
 
 `bin/taos-screen-set` is the only writer of `/var/lib/taos/screen`, the file that says which

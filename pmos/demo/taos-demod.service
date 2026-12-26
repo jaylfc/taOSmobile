@@ -1,7 +1,6 @@
 [Unit]
 Description=taOS demo trigger server
 After=taos-kiosk.service
-Wants=taos-kiosk.service
 
 [Service]
 Type=simple
