@@ -97,6 +97,8 @@ unscanned_paths = [
   "pmos/voice/NOTICE-TTS.md",
   # CHANGELOG.md is history and may name files that were later removed.
   "CHANGELOG.md",
+  # RED-PROOF.md is a workflow proof artifact, not documentation drift.
+  "RED-PROOF.md",
 ]
 
 # Build outputs that are gitignored, so they are absent from a fresh clone and
