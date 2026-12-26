@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""taos-power-key: the power key of the native phone session.
+
+Tap = screen on/off, hold 1.5 s = power menu, and a hold only when the phone
+is unlocked. At the lock a hold offers nothing -- the phone's owner decided.
+
+Reads KEY_POWER (116) from every input device that reports it, found by
+capability in /proc/bus/input/devices, never by a fixed event number; more than
+one device may report the key. Key repeat (value 2) is ignored. A second
+device's press during a press does not start a second hold. A device that goes
+away while held cancels the press. No readable device: say so once and exit 1.
+
+The decision lives in PowerKey: events and a clock go in, actions come out,
+without any I/O. The I/O around it opens the devices, samples the panel sysfs
+nodes (the same reading as panel_state() in taos-screen-guard, imported from
+nowhere) and runs taos-screen-guard, taos-power-menu and busctl.
+
+Tap (released before 1.5 s): panel off when the key went down ->
+taos-screen-guard --on; panel on -> --off; unknown -> --on, so nobody is ever
+left with a dark phone. The state is the last sample taken before the press,
+because KWin may light the panel by itself during the press. Works locked and
+unlocked.
+
+Hold (1.5 s over, key still down): ask the lock state then
+(`busctl --user call ... ScreenSaver GetActive`, 3 s limit). Only the exact
+answer `b false` = unlocked starts `taos-power-menu show`. `b true`, an error,
+a timeout or any other text = locked: do nothing. The release after a hold
+does nothing. While the menu is open the lock state is asked every 0.5 s;
+anything but `b false` runs `taos-power-menu hide`.
+
+It never restarts or switches off anything, and never calls systemctl.
+Not installed and not started by this card: stage 0, simulator and test
+machine only.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+INPUT_DEVICES = os.environ.get("TAOS_POWER_KEY_INPUT_DEVICES",
+                               "/proc/bus/input/devices")
+DRM_DPMS_GLOB = os.environ.get("TAOS_POWER_KEY_DRM_DPMS_GLOB",
+                               "/sys/class/drm/*/dpms")
+BUSCTL = os.environ.get("TAOS_POWER_KEY_BUSCTL", "busctl")
+SCREEN_GUARD = os.environ.get("TAOS_POWER_KEY_SCREEN_GUARD", "taos-screen-guard")
+POWER_MENU = os.environ.get("TAOS_POWER_KEY_POWER_MENU", "taos-power-menu")
+
+# timeval (two longs) + type + code + value, the 64-bit input_event layout.
+EVENT_FORMAT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FORMAT)
+EV_KEY = 0x01
+KEY_POWER = 116
+
+HOLD_SECS = 1.5
+SAMPLE_SECS = 1.0
+LOCK_RECHECK_SECS = 0.5
+BUSCTL_TIMEOUT = 3
+
+
+def log(msg):
+    print("taos-power-key: " + msg, file=sys.stderr, flush=True)
+
+
+def _bit_set(groups, bit):
+    """Whether bit `bit` is set in a bitmap printed as hex byte groups."""
+    byte = bit // 8
+    if byte >= len(groups):
+        return False
+    try:
+        return int(groups[byte], 16) & (1 << (bit % 8)) != 0
+    except ValueError:
+        return False
+
+
+def _bitmap_groups(line):
+    """The hex byte groups of a `B: KEY=...` or `B: EV=...` line."""
+    groups = line.split()[1:]
+    if groups:
+        groups[0] = groups[0].split("=", 1)[1]
+    return groups
+
+
+def find_devices(path=INPUT_DEVICES):
+    """The event devices that report KEY_POWER, by capability not by number."""
+    try:
+        text = open(path).read()
+    except OSError as exc:
+        log("cannot read %s: %s" % (path, exc))
+        return []
+    devices = []
+    for block in text.split("\n\n"):
+        handlers = ""
+        ev_groups = []
+        key_groups = []
+        for line in block.splitlines():
+            if line.startswith("H: Handlers="):
+                handlers = line[len("H: Handlers="):]
+            elif line.startswith("B: EV="):
+                ev_groups = _bitmap_groups(line)
+            elif line.startswith("B: KEY="):
+                key_groups = _bitmap_groups(line)
+        if not _bit_set(ev_groups, EV_KEY) or not _bit_set(key_groups, KEY_POWER):
+            continue
+        for tok in handlers.split():
+            if tok.startswith("event") and tok[5:].isdigit():
+                devices.append("/dev/input/" + tok)
+    return devices
+
+
+def _is_panel(node):
+    """False for a DRM connector that is no screen: Writeback, or disconnected."""
+    if "Writeback" in os.path.basename(node):
+        return False
+    try:
+        with open(os.path.join(node, "status")) as f:
+            return f.read().strip() != "disconnected"
+    except OSError:
+        return True
+
+
+def panel_state():
+    """"on" when any panel is lit, "off" when all read off, None when none can be read.
+
+    The same sysfs reading as panel_state() in taos-screen-guard, read here
+    directly: nothing is imported from it.
+    """
+    state = None
+    for path in glob.glob(DRM_DPMS_GLOB):
+        if not _is_panel(os.path.dirname(path)):
+            continue
+        try:
+            with open(path) as f:
+                value = f.read().strip()
+        except OSError:
+            continue
+        if value == "On":
+            return "on"
+        if value:
+            state = "off"
+    return state
+
+
+class PowerKey:
+    """The power-key decision: events and a clock in, actions out. No I/O.
+
+    Actions are tuples the I/O layer interprets:
+        ("screen", "on")      run taos-screen-guard --on
+        ("screen", "off")     run taos-screen-guard --off
+        ("menu", "show")      start taos-power-menu show
+        ("menu", "hide")      run taos-power-menu hide
+        ("ask_lock",)         ask busctl for the lock state, feed the answer back
+        ("sample_panel",)     read the panel sysfs nodes, feed the state back
+    """
+
+    def __init__(self):
+        # device -> time it went down
+        self.pressed = {}
+        # device -> panel state sampled just before it went down
+        self.press_panel = {}
+        # a hold has already been asked for the press episode in progress
+        self.hold_done = False
+        self.menu_open = False
+        # last panel sample: "on", "off" or None (unknown)
+        self.last_panel = None
+        # next time a panel sample is due
+        self.next_sample = 0.0
+        # next time the lock state is due while the menu is open
+        self.next_lock = 0.0
+
+    def key_down(self, device, now):
+        if device in self.pressed:
+            return []
+        self.pressed[device] = now
+        self.press_panel[device] = self.last_panel
+        return []
+
+    def key_up(self, device, now):
+        down = self.pressed.pop(device, None)
+        panel = self.press_panel.pop(device, None)
+        if down is None:
+            return []
+        if self.hold_done:
+            if not self.pressed:
+                self.hold_done = False
+            return []  # the release after a hold does nothing
+        if self.pressed:
+            return []  # another device is still down: not the end of the press
+        held = now - down
+        if held >= HOLD_SECS:
+            self.hold_done = True
+            return [("ask_lock",)]
+        # tap: panel was off -> on, on -> off, unknown -> on (never a dark phone)
+        if panel == "on":
+            return [("screen", "off")]
+        return [("screen", "on")]
+
+    def key_repeat(self, device, now):
+        return []  # key repeat is ignored
+
+    def device_gone(self, device, now):
+        self.pressed.pop(device, None)
+        self.press_panel.pop(device, None)
+        if not self.pressed:
+            self.hold_done = False
+        return []  # the press is canceled
+
+    def panel_sample(self, state, now):
+        self.last_panel = state
+        return []
+
+    def lock_state(self, text, now):
+        unlocked = text is not None and text.strip() == "b false"
+        if self.menu_open:
+            if not unlocked:
+                self.menu_open = False
+                return [("menu", "hide")]
+        elif unlocked:
+            self.menu_open = True
+            self.next_lock = now + LOCK_RECHECK_SECS
+            return [("menu", "show")]
+        return []
+
+    def tick(self, now):
+        actions = []
+        if now >= self.next_sample:
+            actions.append(("sample_panel",))
+            self.next_sample = now + SAMPLE_SECS
+        if not self.hold_done and self.pressed:
+            # one press at a time: the first device down owns the hold
+            if now - min(self.pressed.values()) >= HOLD_SECS:
+                self.hold_done = True
+                actions.append(("ask_lock",))
+        if self.menu_open and now >= self.next_lock:
+            actions.append(("ask_lock",))
+            self.next_lock = now + LOCK_RECHECK_SECS
+        return actions
+
+    def next_deadline(self, now):
+        best = self.next_sample
+        if not self.hold_done and self.pressed:
+            d = min(self.pressed.values()) + HOLD_SECS
+            if d < best:
+                best = d
+        if self.menu_open and self.next_lock < best:
+            best = self.next_lock
+        return best
+
+
+def ask_lock_state():
+    """The lock state now: "b false" only means unlocked, anything else locked."""
+    try:
+        res = subprocess.run(
+            [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver",
+             "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver",
+             "GetActive"],
+            capture_output=True, text=True, timeout=BUSCTL_TIMEOUT)
+        return (res.stdout or "").strip()
+    except Exception:
+        return None
+
+
+def perform(pk, action, now):
+    """Run one action's I/O. Further actions (lock/menu answers) come back."""
+    kind = action[0]
+    if kind == "screen":
+        try:
+            subprocess.run([SCREEN_GUARD, "--on" if action[1] == "on" else "--off"])
+        except Exception as exc:
+            log("screen guard %s failed: %s" % (action[1], exc))
+        return []
+    if kind == "menu":
+        try:
+            if action[1] == "show":
+                subprocess.Popen([POWER_MENU, "show"])
+            else:
+                subprocess.run([POWER_MENU, "hide"])
+        except Exception as exc:
+            log("power menu %s failed: %s" % (action[1], exc))
+        return []
+    if kind == "ask_lock":
+        return pk.lock_state(ask_lock_state(), now)
+    if kind == "sample_panel":
+        pk.panel_sample(panel_state(), now)
+        return []
+    return []
+
+
+def run(devices):
+    fds = {}
+    for path in devices:
+        try:
+            f = open(path, "rb", buffering=0)
+        except OSError as exc:
+            log("cannot open %s: %s" % (path, exc))
+            continue
+        fds[f] = path
+    if not fds:
+        if not devices:
+            log("no input device reports KEY_POWER")
+        else:
+            log("no readable input device reports KEY_POWER")
+        return 1
+    pk = PowerKey()
+    pending = []
+    while fds:
+        now = time.monotonic()
+        deadline = pk.next_deadline(now)
+        timeout = None if deadline is None else max(0.0, deadline - now)
+        try:
+            ready, _, _ = select.select(list(fds), [], [], timeout)
+        except (OSError, ValueError):
+            ready = []
+        now = time.monotonic()
+        pending.extend(pk.tick(now))
+        for f in ready:
+            path = fds[f]
+            try:
+                data = f.read(EVENT_SIZE)
+            except OSError as exc:
+                log("device %s went away: %s" % (path, exc))
+                pending.extend(pk.device_gone(path, now))
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                del fds[f]
+                continue
+            if not data:
+                log("device %s went away" % path)
+                pending.extend(pk.device_gone(path, now))
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                del fds[f]
+                continue
+            while len(data) >= EVENT_SIZE:
+                _sec, _usec, etype, code, value = struct.unpack(
+                    EVENT_FORMAT, data[:EVENT_SIZE])
+                data = data[EVENT_SIZE:]
+                if etype != EV_KEY or code != KEY_POWER:
+                    continue
+                event_now = _sec + _usec / 1e6
+                if value == 1:
+                    pending.extend(pk.key_down(path, event_now))
+                elif value == 0:
+                    pending.extend(pk.key_up(path, event_now))
+                elif value == 2:
+                    pending.extend(pk.key_repeat(path, event_now))
+        while pending:
+            action = pending.pop(0)
+            pending.extend(perform(pk, action, now))
+    return 0
+
+
+def main(argv=None):
+    return run(find_devices())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,358 @@
+"""tsk-p2zetl: taos-power-key, the power key of the native phone session.
+
+Tap = screen on/off, hold 1.5 s = power menu only when unlocked. The decision
+lives in PowerKey: events and a clock go in, actions come out, no I/O.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE.parents[0] / "bin" / "taos-power-key"
+
+KEY_POWER_BITMAP = ["00"] * 20
+KEY_POWER_BITMAP[14] = "10"  # byte 14, bit 4 == KEY_POWER 116
+
+
+def _load(env=None):
+    env = env or {}
+    old = {}
+    for k, v in env.items():
+        old[k] = os.environ.get(k)
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = str(v)
+    try:
+        name = f"taos_power_key_{abs(hash((tuple(sorted(env.items())),)))}"
+        loader = importlib.machinery.SourceFileLoader(name, str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _device_block(name, handlers, ev_groups, key_groups):
+    return "\n".join([
+        "I: Bus=0019 Vendor=0001 Product=0001 Version=0100",
+        'N: Name="%s"' % name,
+        "H: Handlers=%s" % handlers,
+        "B: EV=%s" % " ".join(ev_groups),
+        "B: KEY=%s" % " ".join(key_groups),
+    ]) + "\n"
+
+
+class Rig:
+    """A loaded taos-power-key module with a ready PowerKey and no sampling."""
+
+    def __init__(self, mod):
+        self.mod = mod
+        self.pk = mod.PowerKey()
+        self.pk.next_sample = 1e9
+
+    def down(self, device="event0", now=1000.0):
+        return self.pk.key_down(device, now)
+
+    def up(self, device="event0", now=None):
+        if now is None:
+            now = 1000.0 + 0.5
+        return self.pk.key_up(device, now)
+
+    def repeat(self, device="event0", now=1000.1):
+        return self.pk.key_repeat(device, now)
+
+    def tick(self, now):
+        return self.pk.tick(now)
+
+    def gone(self, device="event0", now=1001.0):
+        return self.pk.device_gone(device, now)
+
+    def sample(self, state, now=1000.0):
+        return self.pk.panel_sample(state, now)
+
+    def lock(self, text, now=None):
+        if now is None:
+            now = 1001.5
+        return self.pk.lock_state(text, now)
+
+
+def test_module_loads():
+    mod = _load()
+    assert mod is not None
+    assert mod.KEY_POWER == 116
+    assert mod.EV_KEY == 0x01
+
+
+def test_tap_panel_off_turns_on():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("off")
+    assert rig.down() == []
+    assert rig.up(now=1000.5) == [("screen", "on")]
+
+
+def test_tap_panel_on_turns_off():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("on")
+    assert rig.down() == []
+    assert rig.up(now=1000.5) == [("screen", "off")]
+
+
+def test_tap_unknown_panel_turns_on():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample(None)
+    assert rig.down() == []
+    assert rig.up(now=1000.5) == [("screen", "on")]
+    assert not rig.pk.menu_open
+
+
+def test_tap_works_locked_and_unlocked():
+    mod = _load()
+    for panel, action in (("off", "on"), ("on", "off"), (None, "on")):
+        rig = Rig(mod)
+        rig.sample(panel)
+        rig.down()
+        actions = rig.up(now=1000.5)
+        assert actions == [("screen", action)], panel
+        assert not any(a[0] == "ask_lock" for a in actions)
+
+
+def test_panel_lit_by_kwin_during_press_still_counts_as_off():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("off", now=1000.0)
+    rig.down(now=1000.0)
+    rig.sample("on", now=1000.5)  # KWin lit the panel during the press
+    assert rig.up(now=1001.0) == [("screen", "on")]
+
+
+def test_hold_asks_lock_then_shows_menu_when_unlocked():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.pk.hold_done
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+
+
+def test_hold_locked_does_nothing():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.lock(text="b true\n", now=1001.5) == []
+    assert not rig.pk.menu_open
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "   ", "b true", "uint64 1", "garbage", "b false extra"])
+def test_lock_state_error_timeout_empty_anything_else_is_nothing(text):
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.lock(text=text, now=1001.5) == []
+    assert not rig.pk.menu_open
+
+
+def test_pressed_before_1_5_starts_no_hold():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("off")
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.49) == []
+    actions = rig.up(now=1001.49)
+    assert actions == [("screen", "on")]
+    assert not any(a[0] == "ask_lock" for a in actions)
+
+
+def test_release_after_a_hold_does_nothing():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.up(now=1002.0) == []
+    assert rig.pk.menu_open
+
+
+def test_key_repeat_is_ignored():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("off")
+    rig.down(now=1000.0)
+    assert rig.repeat(now=1000.1) == []
+    assert rig.repeat(now=1001.0) == []
+    assert rig.up(now=1001.4) == [("screen", "on")]
+
+
+def test_second_device_during_a_press_starts_no_second_hold():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(device="event0", now=1000.0)
+    rig.down(device="event1", now=1000.5)
+    actions = rig.tick(now=1001.5)
+    assert actions == [("ask_lock",)], actions
+    assert rig.up(device="event1", now=1002.0) == []
+    assert rig.up(device="event0", now=1002.5) == []
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+
+
+def test_device_lost_while_held_cancels_the_press():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.gone(now=1001.0) == []
+    assert rig.tick(now=1002.5) == []
+    assert not rig.pk.hold_done
+
+
+def test_1_49_seconds_is_a_tap():
+    mod = _load()
+    rig = Rig(mod)
+    rig.sample("off")
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.49) == []
+    assert rig.up(now=1001.49) == [("screen", "on")]
+    assert not rig.pk.hold_done
+
+
+def test_1_5_seconds_is_a_hold():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.up(now=1001.5) == []
+    assert rig.lock(text="b true\n", now=1001.5) == []
+
+
+def test_menu_open_then_locked_hides():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+    assert rig.pk.next_lock == 1002.0
+    assert rig.tick(now=1002.0) == [("ask_lock",)]
+    assert rig.lock(text="b true\n", now=1002.0) == [("menu", "hide")]
+    assert not rig.pk.menu_open
+
+
+def test_menu_stays_open_while_still_unlocked():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.tick(now=1002.0) == [("ask_lock",)]
+    assert rig.lock(text="b false\n", now=1002.0) == []
+    assert rig.pk.menu_open
+    assert rig.pk.next_lock == 1002.5
+
+
+# --- /proc/bus/input/devices parsing ---
+
+def test_find_devices_by_capability(tmp_path):
+    mod = _load()
+    content = "\n".join([
+        _device_block("AT keyboard", "kbd0 event0", ["3"], ["00"] * 20),
+        _device_block("Power button", "event1", ["3"], KEY_POWER_BITMAP),
+        _device_block("EV_SYN only", "event2", ["1"], KEY_POWER_BITMAP),
+        _device_block("No KEY_POWER", "event3", ["3"], ["00"] * 20),
+        _device_block("Two handlers", "kbd4 event4 event5", ["3"], KEY_POWER_BITMAP),
+    ]) + "\n"
+    p = tmp_path / "devices"
+    p.write_text(content)
+    assert mod.find_devices(path=str(p)) == [
+        "/dev/input/event1", "/dev/input/event4", "/dev/input/event5"]
+
+
+def test_find_devices_missing_file(tmp_path):
+    mod = _load()
+    assert mod.find_devices(path=str(tmp_path / "does-not-exist")) == []
+
+
+# --- panel_state (same sysfs reading as taos-screen-guard) ---
+
+@pytest.mark.parametrize("connectors, state", [
+    ([("card0-DSI-1", "On", "connected")], "on"),
+    ([("card0-DSI-1", "Off", "connected")], "off"),
+    ([("card0-DSI-1", "Off", "connected"), ("card0-Writeback-1", "On", "unknown")], "off"),
+    ([("card0-DSI-1", "On", "connected"), ("card0-Writeback-1", "On", "unknown")], "on"),
+    ([("card0-DSI-1", "Off", "connected"), ("card0-DP-1", "On", "disconnected")], "off"),
+    ([("card0-Writeback-1", "On", "unknown")], None),
+    ([("card0-DSI-1", "", "connected")], None),
+    ([], None),
+])
+def test_panel_state(tmp_path, connectors, state):
+    mod = _load()
+    for name, dpms, status in connectors:
+        d = tmp_path / "drm" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "status").write_text(status + "\n")
+        (d / "dpms").write_text(dpms + "\n")
+    mod.DRM_DPMS_GLOB = str(tmp_path / "drm" / "*" / "dpms")
+    assert mod.panel_state() == state
+
+
+# --- busctl lock-state parsing ---
+
+def _run_stub(monkeypatch, mod, out=None, exc=None):
+    def fake_run(argv, **kw):
+        if exc is not None:
+            raise exc
+        return subprocess.CompletedProcess(argv, 0, out or "", "")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+
+def test_ask_lock_state_false_is_unlocked(monkeypatch):
+    mod = _load()
+    _run_stub(monkeypatch, mod, out="b false\n")
+    assert mod.ask_lock_state() == "b false"
+
+
+def test_ask_lock_state_failures_are_none(monkeypatch):
+    mod = _load()
+    _run_stub(monkeypatch, mod, out="b true\n")
+    assert mod.ask_lock_state() == "b true"
+    _run_stub(monkeypatch, mod, out="")
+    assert mod.ask_lock_state() == ""
+    for exc in [
+        subprocess.TimeoutExpired("busctl", 3),
+        FileNotFoundError("busctl"),
+        OSError("down")]:
+        _run_stub(monkeypatch, mod, out=None, exc=exc)
+        assert mod.ask_lock_state() is None, exc
+
+
+# --- no readable device: say so once, exit 1 ---
+
+def test_no_readable_device_exits_one(tmp_path, capsys):
+    p = tmp_path / "devices"
+    p.write_text("")
+    env = {"TAOS_POWER_KEY_INPUT_DEVICES": str(p)}
+    mod = _load(env)
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT)],
+        env={**os.environ, **env},
+        capture_output=True, text=True, timeout=30, check=False)
+    assert r.returncode == 1
+    assert "KEY_POWER" in (r.stderr + r.stdout)
