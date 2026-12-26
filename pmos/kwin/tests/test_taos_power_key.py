@@ -15,11 +15,10 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-SCRIPT = HERE.parents[0] / "bin" / "taos-power-key"
+SCRIPT = HERE.parent / "bin" / "taos-power-key"
 
 KEY_POWER_BITMAP = ["00"] * 20
 KEY_POWER_BITMAP[14] = "10"  # byte 14, bit 4 == KEY_POWER 116
-
 
 def _load(env=None):
     env = env or {}
@@ -31,7 +30,8 @@ def _load(env=None):
         else:
             os.environ[k] = str(v)
     try:
-        name = f"taos_power_key_{abs(hash((tuple(sorted(env.items())),)))}"
+        _load.next_n += 1
+        name = f"taos_power_key_{_load.next_n}"
         loader = importlib.machinery.SourceFileLoader(name, str(SCRIPT))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
@@ -43,6 +43,8 @@ def _load(env=None):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+_load.next_n = 0
 
 
 def _device_block(name, handlers, ev_groups, key_groups):
@@ -231,6 +233,17 @@ def test_1_49_seconds_is_a_tap():
     rig.down(now=1000.0)
     assert rig.tick(now=1001.49) == []
     assert rig.up(now=1001.49) == [("screen", "on")]
+    assert not rig.pk.hold_done
+
+
+def test_tap_after_a_hold_detected_on_release_is_not_swallowed():
+    mod = _load()
+    rig = Rig(mod)
+    assert rig.down(now=1000.0) == []
+    assert rig.up(now=1002.0) == [("ask_lock",)]
+    assert rig.pk.hold_done, "hold must be recorded for the press that just ended"
+    assert rig.down(now=1003.0) == []
+    assert rig.up(now=1003.2) == [("screen", "on")]
     assert not rig.pk.hold_done
 
 

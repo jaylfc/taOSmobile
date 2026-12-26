@@ -171,10 +171,13 @@ class PowerKey:
         self.next_sample = 0.0
         # next time the lock state is due while the menu is open
         self.next_lock = 0.0
+        self.menu_proc = None
 
     def key_down(self, device, now):
         if device in self.pressed:
             return []
+        if not self.pressed:
+            self.hold_done = False
         self.pressed[device] = now
         self.press_panel[device] = self.last_panel
         return []
@@ -276,7 +279,7 @@ def perform(pk, action, now):
     if kind == "menu":
         try:
             if action[1] == "show":
-                subprocess.Popen([POWER_MENU, "show"])
+                pk.menu_proc = subprocess.Popen([POWER_MENU, "show"])
             else:
                 subprocess.run([POWER_MENU, "hide"])
         except Exception as exc:
@@ -309,6 +312,8 @@ def run(devices):
     pending = []
     while fds:
         now = time.monotonic()
+        if pk.menu_proc is not None and pk.menu_proc.poll() is not None:
+            pk.menu_proc = None
         deadline = pk.next_deadline(now)
         timeout = None if deadline is None else max(0.0, deadline - now)
         try:
