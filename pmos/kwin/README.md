@@ -201,6 +201,7 @@ The installer does not check that they load.
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
 | `taos-screen-set`, `taos-screen-start` | `/usr/local/bin` |
 | `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service` | `/etc/systemd/system`, `/etc/systemd/user` |
+| `logind-taos-phone.conf` (the drop-in), the `ctrl-alt-del.target` mask | `/etc/systemd/logind.conf.d/50-taos-phone.conf`, `/etc/systemd/system` |
 | the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
 
 * Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes
@@ -220,6 +221,16 @@ The installer does not check that they load.
   out before the package is moved, and Plasma Mobile uses its own shell. `--uninstall` puts the key back once the package is
   back; anything else written to that file since then stays. A settings file that is a link is refused.
 * It warns, and carries on, when the PIN check fails or `~/.config/taos/sway.d/20-display.conf` saves a scale of 1.
+* The power keys of the phone are left to the session. The installer puts a drop-in,
+  `etc/logind-taos-phone.conf`, at `/etc/systemd/logind.conf.d/50-taos-phone.conf`: a drop-in is merged with the
+  image's own `/usr/lib/systemd/logind.conf`, so it names `HandlePowerKey=ignore` and `HandlePowerKeyLongPress=ignore`
+  and hides nothing. It never writes a whole `/etc/systemd/logind.conf`: a file of that name in `/etc` hides the
+  image's setting completely, and systemd's built-in default then switches the phone off on a short press (the note in
+  `pmos/kiosk/etc/sway-kiosk.conf` records a config that did just that). It also masks `ctrl-alt-del.target` with a link
+  to `/dev/null`, recorded like every other file, so `--uninstall` brings back exactly what was there. logind is never
+  restarted, reloaded or killed, because that can end the running session: the drop-in counts from the next boot, and the
+  installer says so. The mask counts at once, from the installer's own `daemon-reload`. Stage 0:
+  nothing here is installed, enabled or started on a phone; it is tested against a fake root only.
 * The account must have uid 10000, the one `taos-mobile.service` runs as.
 * A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
   `~/.config/systemd/user` would win over the installed one: the same unit stays, a different one is moved to
