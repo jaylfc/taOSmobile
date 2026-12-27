@@ -11,14 +11,16 @@ out=${2:?usage: build-shell-bundle.sh <taOS checkout> <out dir>}
 P=/opt/taos/shell
 LD=ld-musl-aarch64.so.1
 b=${BUILD_DIR:-/tmp/build-shell}
+programs="taos-bar taos-launcher taos-search taos-power-menu"
 [ "$(uname -m)" = aarch64 ] || { echo "build this on aarch64" >&2; exit 1; }
 [ ! -e "$out" ] || { echo "$out exists" >&2; exit 1; }
 
-cmake -S "$src/native/shell" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAOS_CARGO_TARGET_DIR="$b/cargo"
-cmake --build "$b" --parallel "$(nproc)" --target taos-bar taos-launcher taos-search
+# No screensaver: it links libOpenGL, which Alpine does not have (tsk-ox5fyf).
+cmake -S "$src/native/shell" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAOS_CARGO_TARGET_DIR="$b/cargo" -DTAOS_BUILD_SCENE=OFF
+cmake --build "$b" --parallel "$(nproc)" --target $programs
 
 mkdir -p "$out/bin" "$out/lib" "$out/plugins" "$out/qml"
-for a in taos-bar taos-launcher taos-search; do
+for a in $programs; do
     f=$(find "$b" -type f -name "$a" -perm -u+x | head -1)
     [ -n "$f" ] || { echo "missing binary: $a" >&2; exit 1; }
     install -m755 "$f" "$out/bin/$a"
@@ -53,7 +55,7 @@ elves | while read -r e; do
     [ "$d" = "$out/lib" ] || r="\$ORIGIN/$(realpath --relative-to="$d" "$out/lib")"
     patchelf --set-rpath "$r" "$e"
 done
-for a in taos-bar taos-launcher taos-search; do patchelf --set-interpreter "$P/lib/$LD" "$out/bin/$a"; done
+for a in $programs; do patchelf --set-interpreter "$P/lib/$LD" "$out/bin/$a"; done
 
 cp -rL "$src/native/kwin" "$out/kwin"
 git -C "$src" -c safe.directory='*' rev-parse HEAD >"$out/VERSION"

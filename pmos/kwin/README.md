@@ -145,7 +145,7 @@ calls systemctl. Python 3 standard library only, runs as the session's user.
 A screen guard or a menu hide that hangs is given up after 3 s, so it never stops the key.
 
 The session's account is not in the group `input`. `etc/70-taos-power-key.rules` gives it read access to the phone's own
-power key and to no other input device; the installer applies it at once when the key's node is there. The user unit
+power key and to no other input device (with `/usr/bin/setfacl`, package `acl`; the installer warns when it is missing); the installer applies it at once when the key's node is there. The user unit
 `systemd/taos-power-key.service` comes and goes with `taos-screen-guard.service`. Tested with stand-ins only, not run on
 a phone. See `pmos/kwin/tests/test_taos_power_key.py` and `test_taos_power_key_access.py`.
 
@@ -185,7 +185,7 @@ The bundle is made by the `Phone shell bundle` CI job (`build-shell-bundle.sh`, 
 
 ```
 MANIFEST            sha256sum lines for every other file in the bundle, paths relative to it
-bin/                taos-shell-session (script), taos-bar, taos-launcher (required), taos-overview and the rest
+bin/                taos-shell-session (script), taos-bar, taos-launcher, taos-power-menu (required), taos-overview and the rest
 bin/qt.conf         optional, not linked
 lib/                the bundle's own Qt and LayerShellQt libraries
 plugins/            platforms/libqwayland.so and wayland-shell-integration/liblayer-shell.so (required), others
