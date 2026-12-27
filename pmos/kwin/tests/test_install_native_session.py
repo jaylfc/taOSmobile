@@ -853,7 +853,8 @@ def test_settings_that_cannot_be_read_stop_the_install(rig):
 
 
 # ---- tsk-7mbncy: exactly one of kiosk and screen step ------------------------------------------
-SCREEN_FILES = ("usr/local/bin/taos-screen-set", "usr/local/bin/taos-screen-start",
+SCREEN_FILES = ("usr/local/bin/taos-screen-set", "usr/local/bin/taos-screen-boot",
+                "usr/local/bin/taos-screen-start",
                 "etc/systemd/system/taos-screen.service")
 
 
@@ -937,6 +938,52 @@ def test_uninstall_removes_the_screen_files_and_a_setting_it_wrote(rig):
     for f in SCREEN_FILES:
         assert not (rig.root / f).exists(), f
     assert screen_setting(rig) is None  # the default we wrote is gone; kiosk stays the boot
+
+
+def test_the_boot_command_is_installed_755_and_uninstall_removes_it(rig):
+    """tsk-qdfpc4 test 10: the installer puts taos-screen-boot at 755 and --uninstall takes it away."""
+    assert rig.install().returncode == 0
+    installed = rig.root / "usr/local/bin/taos-screen-boot"
+    assert installed.exists()
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o755
+    assert os.access(installed, os.X_OK)
+    assert rig.run("--uninstall").returncode == 0
+    assert not installed.exists()
+
+
+def test_a_first_install_gets_the_boot_command_and_on_works_right_after(rig):
+    """tsk-qdfpc4 first-install rule: an empty root gets the program and `on` works with nothing set by hand."""
+    assert rig.install().returncode == 0
+    installed = rig.root / "usr/local/bin/taos-screen-boot"
+    assert installed.exists() and stat.S_IMODE(installed.stat().st_mode) == 0o755
+    # The default setting the installer wrote, and the unit files it put, are what `on` needs.
+    assert screen_setting(rig) == "kiosk"
+    assert (rig.root / "etc/systemd/system/taos-screen.service").exists()
+    assert (rig.root / "usr/local/bin/taos-screen-start").exists()
+    assert (rig.root / "usr/local/bin/taos-screen-set").exists()
+    # A stateful systemctl stub: enable/disable change it, is-enabled reads it, show answers loaded.
+    # The default kiosk unit is enabled, the screen unit is not, and both are loaded.
+    state = rig.bundle.parent / "unit.state"
+    rig.stub("systemctl", '''echo "$*" >>"%s"
+state_file="%s"
+unit=""
+for a in "$@"; do case "$a" in *.service) unit="$a" ;; esac; done
+case "$1" in
+enable)  grep -qx "$unit" "$state_file" 2>/dev/null || echo "$unit" >>"$state_file" ;;
+disable) grep -vx "$unit" "$state_file" 2>/dev/null >"$state_file.tmp" || true; mv "$state_file.tmp" "$state_file" ;;
+is-enabled) grep -qx "$unit" "$state_file" 2>/dev/null && echo enabled || echo disabled ;;
+show) echo loaded ;;
+esac''' % (rig.log, state))
+    write(state, "taos-kiosk.service\n", 0o644)
+    env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"]), "TAOS_ROOT": str(rig.root)}
+    r = subprocess.run(["python3", str(installed), "on"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    # `on` enabled the screen unit first, read it back, then disabled the kiosk unit.
+    log = rig.calls()
+    assert "enable taos-screen.service" in log and "disable taos-kiosk.service" in log
+    assert log.index("enable taos-screen.service") < log.index("disable taos-kiosk.service")
+    now = state.read_text().split()
+    assert "taos-screen.service" in now and "taos-kiosk.service" not in now
 
 
 def answer_only(rig, answers):

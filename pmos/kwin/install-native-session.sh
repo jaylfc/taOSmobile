@@ -323,7 +323,7 @@ if [ "$UNINSTALL" = 1 ]; then
     # leaves nothing to start a screen. A missing list, or an interrupted uninstall that already
     # renamed the list, still goes through to uninstall.
     if [ -f "$ROOT$STATE/installed.list" ] && ! enabled_word "$KIOSK_UNIT"; then
-        die "$KIOSK_UNIT is not enabled: removing the screen step would leave the phone without a screen; enable the kiosk first"
+        die "$KIOSK_UNIT is not enabled: removing the screen step would leave the phone without a screen; run taos-screen-boot off first"
     fi
     uninstall
     exit 0
@@ -587,6 +587,7 @@ put "$HERE/systemd/taos-power-key.service" /etc/systemd/user/taos-power-key.serv
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
 put "$HERE/bin/taos-screen-set" /usr/local/bin/taos-screen-set 755
+put "$HERE/bin/taos-screen-boot" /usr/local/bin/taos-screen-boot 755
 put "$HERE/bin/taos-screen-start" /usr/local/bin/taos-screen-start 755
 put "$HERE/systemd/taos-screen.service" /etc/systemd/system/taos-screen.service 644
 

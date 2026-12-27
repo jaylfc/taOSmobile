@@ -65,6 +65,29 @@ that stays active so that it runs once per boot.
 This card neither installs nor enables it; the kiosk stays what the phone boots. `TAOS_SCREEN_FILE`
 changes the path for tests and counts only when the program does not run as root (euid not 0).
 
+## taos-screen-boot: which unit the phone starts at boot
+
+`bin/taos-screen-boot on|off|status` moves the boot choice between the two screen units, in the
+one order that is safe: at every moment at least one of `taos-screen.service` and
+`taos-kiosk.service` stays enabled. `on` makes the screen setting decide what starts at boot: it
+enables `taos-screen.service` first, reads it back, and only then disables `taos-kiosk.service`.
+`off` is the reverse: it enables `taos-kiosk.service` first, then disables `taos-screen.service`.
+`status` prints `on`, `off`, `both` or `none` and changes nothing.
+
+When both units are enabled `taos-screen-start` starts nothing and the kiosk comes up, so a power
+cut in the middle of a switch is harmless. A failing step stops there and says what is on now; it
+does not undo, because both on is the safe state. `on` refuses, and changes nothing, unless the
+screen step is really there: the unit file, `taos-screen-start` and `taos-screen-set` exist, the
+setting holds exactly one of `kiosk`, `native`, `native-once`, `status`, and the unit that setting
+names is loaded. Otherwise the next boot would be dark.
+
+It reads the printed word of `is-enabled`, never its exit code (a `static` unit exits 0 but is not
+enabled); the words that count as on are `enabled`, `enabled-runtime` and `alias`. It never passes
+`--now`, `start`, `stop`, `restart` or `isolate`: the screen that is running stays. It does not
+write the setting; `taos-screen-set` is the only writer. Running it twice is safe and ends the
+same. Every systemctl call has a 30 second limit. Not root: exit 1 with one line. `TAOS_ROOT` puts
+a folder in front of the paths and counts only when the program does not run as root.
+
 ## Install
 
 `taos-screen-guard.service` is a systemd **user** unit (graphical-session.target),
@@ -203,7 +226,7 @@ The installer does not check that they load.
 | `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
 | a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
-| `taos-screen-set`, `taos-screen-start` | `/usr/local/bin` |
+| `taos-screen-set`, `taos-screen-boot`, `taos-screen-start` | `/usr/local/bin` |
 | `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service` | `/etc/systemd/system`, `/etc/systemd/user` |
 | `logind-taos-phone.conf` (the drop-in), the `ctrl-alt-del.target` mask | `/etc/systemd/logind.conf.d/50-taos-phone.conf`, `/etc/systemd/system` |
 | the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
