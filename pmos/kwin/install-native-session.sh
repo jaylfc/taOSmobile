@@ -551,6 +551,17 @@ put "$HERE/bin/taos-screen-guard" /usr/local/bin/taos-screen-guard 755
 put "$HERE/../kiosk/bin/taos-session-mode" /usr/local/bin/taos-session-mode 755
 put "$HERE/etc/pam.d/kde-fingerprint" /etc/pam.d/kde-fingerprint 644
 put "$HERE/etc/pam.d/kde-smartcard" /etc/pam.d/kde-smartcard 644
+# The phone screen switch, stage 0. A drop-in in logind.conf.d is merged with the image's own
+# /usr/lib/systemd/logind.conf, so it names both power keys and hides nothing. NEVER write a whole
+# /etc/systemd/logind.conf here: a file of that name in /etc hides the image's setting completely and
+# systemd's built-in default then switches the phone off on a short press (see etc/logind-taos-phone.conf).
+put "$HERE/etc/logind-taos-phone.conf" /etc/systemd/logind.conf.d/50-taos-phone.conf 644
+# Mask ctrl-alt-del.target, recorded like every other file, so --uninstall brings back exactly what
+# was there. logind is never restarted, reloaded or killed: that can end the running session, so the
+# drop-in and the mask both count from the next boot.
+keep "/etc/systemd/system/ctrl-alt-del.target"
+ln -s /dev/null "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new"
+mv -f "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new" "$ROOT/etc/systemd/system/ctrl-alt-del.target"
 put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-session.rules 644
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644

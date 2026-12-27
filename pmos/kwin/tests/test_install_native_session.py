@@ -1024,3 +1024,81 @@ def test_uninstall_with_nothing_installed_says_so_when_the_kiosk_is_disabled(rig
     r = rig.run("--uninstall")
     assert r.returncode == 0, r.stderr
     assert "nothing installed" in r.stdout
+
+
+# ---- tsk-rvhl43: the phone screen switch, stage 0 -------------------------------------------------
+# logind and ctrl-alt-del: the drop-in names both power keys, the mask is recorded, and logind is
+# never asked for a restart, a reload or a kill, because that can end the running session.
+LOGIND_DROPIN = "etc/systemd/logind.conf.d/50-taos-phone.conf"
+CAD_LINK = "etc/systemd/system/ctrl-alt-del.target"
+CAD_TARGET = "/usr/lib/systemd/system/reboot.target"
+
+
+def test_the_phone_screen_files_are_there_after_an_install(rig):
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    assert (rig.root / LOGIND_DROPIN).is_file()
+    assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
+    assert "HandlePowerKey=ignore" in rig.read(LOGIND_DROPIN)
+    assert "HandlePowerKeyLongPress=ignore" in rig.read(LOGIND_DROPIN)
+    # Never a whole logind.conf: a file of that name in /etc hides /usr/lib/systemd/logind.conf.
+    assert not (rig.root / "etc/systemd/logind.conf").exists()
+    assert not (rig.root / "etc/systemd/logind.conf").is_symlink()
+
+
+def test_uninstall_puts_the_earlier_ctrl_alt_del_link_back_byte_for_byte(rig):
+    write(rig.root / CAD_LINK, "", 0o644)
+    os.remove(rig.root / CAD_LINK)
+    os.symlink(CAD_TARGET, rig.root / CAD_LINK)
+    assert rig.install().returncode == 0, rig.stderr
+    assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
+    assert rig.run("--uninstall").returncode == 0
+    assert os.path.islink(rig.root / CAD_LINK)
+    assert os.readlink(rig.root / CAD_LINK) == CAD_TARGET
+
+
+def test_uninstall_removes_our_ctrl_alt_del_mask_when_there_was_none(rig):
+    assert rig.install().returncode == 0, rig.stderr
+    assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
+    assert rig.run("--uninstall").returncode == 0
+    assert not os.path.lexists(rig.root / CAD_LINK)
+    assert not (rig.root / LOGIND_DROPIN).exists()
+
+
+def test_a_run_that_fails_after_the_link_was_replaced_puts_the_old_link_back(rig):
+    os.symlink(CAD_TARGET, rig.root / CAD_LINK)
+    # Fail the install after the mask is in place: the kiosk unit answers disabled at the very end.
+    rig.stub("systemctl", '''case "$*" in
+"is-enabled taos-kiosk.service") if [ -e "%s/asked" ]; then echo disabled; else touch "%s/asked"; echo enabled; fi ;;
+"is-enabled taos-mobile.service") echo static ;;
+"is-active taos-mobile.service") echo inactive ;;
+esac''' % (rig.stubs, rig.stubs))
+    before = rig.snapshot()
+    r = rig.install()
+    assert r.returncode != 0, r.stdout
+    assert (rig.stubs / "asked").exists()  # it got as far as the end
+    assert os.path.islink(rig.root / CAD_LINK)
+    assert os.readlink(rig.root / CAD_LINK) == CAD_TARGET
+    assert rig.snapshot() == before
+
+
+def test_logind_is_never_asked_for_a_restart_reload_or_kill(rig):
+    assert rig.install().returncode == 0, rig.stderr
+    assert rig.run("--uninstall").returncode == 0
+    for call in rig.calls():
+        low = call.lower()
+        assert "systemd-logind" not in low, call
+        assert "logind" not in low, call
+
+
+def test_the_powerdevil_check_fails_on_a_made_up_unit(rig, tmp_path):
+    """A unit that names a Plasma power service fails the check; the ones we ship pass it."""
+    check = KWIN / "tests" / "check_no_plasma_power_service.sh"
+    assert check.is_file(), "the powerdevil check is missing"
+    good = subprocess.run(["sh", str(check)], capture_output=True, text=True)
+    assert good.returncode == 0, good.stderr
+    unit = tmp_path / "plasma-power.service"
+    unit.write_text("[Unit]\nDescription=Powerdevil\n[Service]\nExecStart=/usr/lib/org_kde_powerdevil\n")
+    bad = subprocess.run(["sh", str(check), str(unit)], capture_output=True, text=True)
+    assert bad.returncode != 0
+    assert "powerdevil" in bad.stderr.lower() or "powerdevil" in bad.stdout.lower()
