@@ -113,8 +113,8 @@ one device may report the key. The decision lives in one class without I/O
 (events and a clock go in, actions come out), the I/O around it: the panel
 state is the last sysfs sample taken before the press (the same reading as
 panel_state() in taos-screen-guard, imported from nowhere), unknown means --on
-so nobody is left with a dark phone; a hold, fired while the key is still down,
-asks
+so nobody is left with a dark phone; a hold, fired while the key is still
+down, asks
 `busctl --user call org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver GetActive`
 with a 3 s limit and only the exact answer `b false` starts `taos-power-menu show`;
 the release after a hold does nothing. While the menu is open the lock state is
