@@ -113,6 +113,38 @@ The unit inherits the Plasma session environment, which must provide:
 It is not a system service: do not put it in `/etc/systemd/system` or enable it with
 the system `systemctl`.
 
+## taos-power-key: the power key of the native session
+
+`bin/taos-power-key` owns the power key of the native Plasma Mobile KWin session:
+tap toggles the panel, hold for 1.5 s opens the power menu, but only when the
+phone is unlocked -- at the lock a hold offers nothing, the phone's owner decided.
+
+It reads KEY_POWER (116) from every input device that reports it, found by
+capability in /proc/bus/input/devices, never by a fixed event number; more than
+one device may report the key. The decision lives in one class without I/O
+(events and a clock go in, actions come out), the I/O around it: the panel
+state is the last sysfs sample taken before the press (the same reading as
+panel_state() in taos-screen-guard, imported from nowhere), unknown means --on
+so nobody is left with a dark phone; a hold, fired while the key is still
+down, asks
+`busctl --user call org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver GetActive`
+with a 3 s limit and only the exact answer `b false` starts `taos-power-menu show`;
+the release after a hold does nothing. While the menu is open the lock state is
+asked every 0.5 s: anything but `b false` runs `taos-power-menu hide` and asks
+the menu's state, and while
+still unlocked `taos-power-menu status` is run (3 s limit) and only a JSON object
+whose `"open"` is exactly `false` closes the menu and ends the re-checks, so the
+menu opens again after the person closes it; a hide alone never ends them. A shown menu may take a moment to
+open, so a `{"open": false}` answer is trusted only once the menu has been seen
+open or 10 s have passed since the show, and a menu that opens late is not
+closed by an early answer. Key repeat is ignored, a second device's
+press during a press starts no second hold, and a device that goes away while
+held cancels the press. It never restarts or switches off anything and never
+calls systemctl. Python 3 standard library only, runs as the session's user.
+
+Stage 0: not installed, enabled or started on a phone; simulator and test
+machine only. See `bin/taos-power-key` and `pmos/kwin/tests/test_taos_power_key.py`.
+
 # pmos/kwin: the native session (`taos-mobile.service`)
 
 The native taOS shell on KWin, as a system unit for the phone's own account. It is never enabled: the phone boots into
