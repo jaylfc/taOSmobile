@@ -720,3 +720,63 @@ def test_no_readable_device_exits_one(tmp_path, capsys):
         capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 1
     assert "KEY_POWER" in (r.stderr + r.stdout)
+
+
+# --- tsk-uubqb5: no command may stop the key ---
+
+def _hanging(tmp_path, monkeypatch, mod):
+    p = tmp_path / "hangs"
+    p.write_text("#!/bin/sh\nexec sleep 30\n")
+    p.chmod(0o755)
+    monkeypatch.setattr(mod, "COMMAND_TIMEOUT", 0.3)
+    return str(p)
+
+
+def test_run_command_gives_up_on_a_hanging_command(tmp_path, monkeypatch, capsys):
+    mod = _load()
+    cmd = _hanging(tmp_path, monkeypatch, mod)
+    t = time.monotonic()
+    assert mod.run_command([cmd, "--off"]) is False
+    assert time.monotonic() - t < 5
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1 and "hangs" in err[0]
+    assert mod.run_command(["true"]) is True
+
+
+def test_a_hanging_screen_guard_does_not_stop_the_key(tmp_path, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "SCREEN_GUARD", _hanging(tmp_path, monkeypatch, mod))
+    t = time.monotonic()
+    assert mod.perform(mod.PowerKey(), ("screen", "off"), 1000.0) == []
+    assert time.monotonic() - t < 5
+
+
+def test_a_hanging_menu_hide_does_not_stop_the_key(tmp_path, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "POWER_MENU", _hanging(tmp_path, monkeypatch, mod))
+    t = time.monotonic()
+    assert mod.perform(mod.PowerKey(), ("menu", "hide"), 1000.0) == []
+    assert time.monotonic() - t < 5
+
+
+def test_a_menu_that_is_not_there_ends_the_rechecks(tmp_path, monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "POWER_MENU", str(tmp_path / "missing"))
+    pk = mod.PowerKey()
+    assert pk.lock_state("b false", 1000.0) == [("menu", "show")]
+    assert mod.perform(pk, ("menu", "show"), 1000.0) == []
+    assert pk.menu_open is False
+    pk.panel_sample("on", 1001.0)
+    pk.key_down("a", 1001.0)
+    assert pk.key_up("a", 1001.2) == [("screen", "off")], "a tap still works"
+
+
+def test_device_lost_after_the_hold_resets_it():
+    mod = _load()
+    pk = mod.PowerKey()
+    pk.key_down("a", 1000.0)
+    assert ("ask_lock", "hold") in pk.tick(1001.5)
+    pk.device_gone("a", 1001.6)
+    assert pk.hold_done is False
+    pk.key_down("a", 1002.0)
+    assert ("ask_lock", "hold") in pk.tick(1003.5)
