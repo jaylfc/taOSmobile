@@ -1,35 +1,22 @@
 #!/bin/sh
-# check_no_plasma_power_service.sh: the taOS session starts no Plasma power service.
+# check_no_plasma_power_service.sh [file...]: the taOS session starts no Plasma power service.
 #
-# With no arguments it checks the units this repo ships: pmos/kwin/systemd and the units the
-# installer puts in place. With one or more paths it checks those files instead, so a made-up unit can
-# be shown to fail. A unit that names powerdevil or org_kde_powerdevil fails the check: under Plasma
-# that service owns the power key, and the taOS session owns it instead (taos-power-key), so the two
-# must never meet. Exits 0 when no named unit mentions a Plasma power service, 1 otherwise.
+# Without arguments it checks every file in pmos/kwin/systemd, the folder all our units are installed from;
+# with paths it checks those files. A file that names powerdevil (org_kde_powerdevil is its program) fails:
+# under Plasma that service owns the power key, here taos-power-key does, and the two must never meet.
+# Finding no file to check is a failure too, never a pass.
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
-kwin=$(cd "$here/.." && pwd)
-
-found=
-if [ "$#" -gt 0 ]; then
-    for f in "$@"; do
-        [ -f "$f" ] || { echo "check: no such file: $f" >&2; exit 1; }
-        if grep -qiE 'powerdevil|org_kde_powerdevil' "$f"; then
-            found="$found $f"
-        fi
-    done
-else
-    for f in "$kwin"/systemd/*.service "$kwin"/etc/logind-taos-phone.conf; do
-        [ -f "$f" ] || continue
-        if grep -qiE 'powerdevil|org_kde_powerdevil' "$f"; then
-            found="$found $f"
-        fi
-    done
+if [ "$#" -eq 0 ]; then
+    units=$(cd "$(dirname "$0")/../systemd" && pwd)
+    set -- "$units"/*
 fi
-
-if [ -n "$found" ]; then
-    echo "check: a unit names a Plasma power service:$found" >&2
-    exit 1
-fi
-exit 0
+bad=0
+for f in "$@"; do
+    [ -f "$f" ] || { echo "check: no such file: $f" >&2; exit 1; }
+    if grep -i powerdevil "$f" >&2; then
+        echo "check: $f names a Plasma power service" >&2
+        bad=1
+    fi
+done
+exit "$bad"

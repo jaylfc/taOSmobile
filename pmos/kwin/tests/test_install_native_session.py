@@ -1048,8 +1048,6 @@ def test_the_phone_screen_files_are_there_after_an_install(rig):
 
 
 def test_uninstall_puts_the_earlier_ctrl_alt_del_link_back_byte_for_byte(rig):
-    write(rig.root / CAD_LINK, "", 0o644)
-    os.remove(rig.root / CAD_LINK)
     os.symlink(CAD_TARGET, rig.root / CAD_LINK)
     assert rig.install().returncode == 0
     assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
@@ -1092,14 +1090,25 @@ def test_logind_is_never_asked_for_a_restart_reload_or_kill(rig):
         assert "logind" not in low, call
 
 
-def test_the_powerdevil_check_fails_on_a_made_up_unit(rig, tmp_path):
+def test_the_powerdevil_check_fails_on_a_made_up_unit(tmp_path):
     """A unit that names a Plasma power service fails the check; the ones we ship pass it."""
-    check = KWIN / "tests" / "check_no_plasma_power_service.sh"
-    assert check.is_file(), "the powerdevil check is missing"
-    good = subprocess.run(["sh", str(check)], capture_output=True, text=True)
-    assert good.returncode == 0, good.stderr
-    unit = tmp_path / "plasma-power.service"
-    unit.write_text("[Unit]\nDescription=Powerdevil\n[Service]\nExecStart=/usr/lib/org_kde_powerdevil\n")
-    bad = subprocess.run(["sh", str(check), str(unit)], capture_output=True, text=True)
-    assert bad.returncode != 0
-    assert "powerdevil" in bad.stderr.lower() or "powerdevil" in bad.stdout.lower()
+    check = tmp_path / "tests" / "check.sh"
+    check.parent.mkdir()
+    shutil.copy(KWIN / "tests" / "check_no_plasma_power_service.sh", check)
+
+    def run(script):
+        return subprocess.run(["sh", str(script)], capture_output=True, text=True)
+
+    ours = run(KWIN / "tests" / "check_no_plasma_power_service.sh")
+    assert ours.returncode == 0, ours.stderr
+    # Nothing to check is no pass.
+    units = tmp_path / "systemd"
+    units.mkdir()
+    assert run(check).returncode == 1
+    (units / "good.service").write_text("[Service]\nExecStart=/usr/local/bin/taos-power-key\n")
+    assert run(check).returncode == 0
+    line = "ExecStart=/usr/lib/org_kde_powerdevil"
+    (units / "made-up.service").write_text("[Service]\n" + line + "\n")
+    bad = run(check)
+    assert bad.returncode == 1
+    assert line in bad.stderr and "made-up.service names a Plasma power service" in bad.stderr
