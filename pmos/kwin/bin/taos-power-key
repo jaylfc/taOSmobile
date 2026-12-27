@@ -68,6 +68,8 @@ LOCK_RECHECK_SECS = 0.5
 # trusted as "the menu is gone" (a menu that opens late answers false first)
 MENU_OPEN_WAIT = 10.0
 BUSCTL_TIMEOUT = 3
+# the screen guard and the menu's hide: one that hangs must not stop the key
+COMMAND_TIMEOUT = 3
 
 
 def log(msg):
@@ -359,23 +361,31 @@ def menu_status():
         return None
 
 
+def run_command(args):
+    """Run one command to its end. False, with one log line, when it hangs or cannot run."""
+    try:
+        subprocess.run(args, timeout=COMMAND_TIMEOUT)
+        return True
+    except Exception as exc:
+        log("%s failed: %s" % (os.path.basename(args[0]), exc))
+        return False
+
+
 def perform(pk, action, now):
     """Run one action's I/O. Further actions (lock/menu answers) come back."""
     kind = action[0]
     if kind == "screen":
-        try:
-            subprocess.run([SCREEN_GUARD, "--on" if action[1] == "on" else "--off"])
-        except Exception as exc:
-            log("screen guard %s failed: %s" % (action[1], exc))
+        run_command([SCREEN_GUARD, "--on" if action[1] == "on" else "--off"])
         return []
     if kind == "menu":
+        if action[1] != "show":
+            run_command([POWER_MENU, "hide"])
+            return []
         try:
-            if action[1] == "show":
-                pk.menu_proc = subprocess.Popen([POWER_MENU, "show"])
-            else:
-                subprocess.run([POWER_MENU, "hide"])
+            pk.menu_proc = subprocess.Popen([POWER_MENU, "show"])
         except Exception as exc:
-            log("power menu %s failed: %s" % (action[1], exc))
+            log("power menu show failed: %s" % exc)
+            pk.menu_open = False  # nothing was started: no menu to watch
         return []
     if kind == "ask_lock":
         reason = action[1] if len(action) > 1 else "hold"

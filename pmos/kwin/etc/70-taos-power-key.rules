@@ -1,0 +1,4 @@
+# The power key of the phone, readable for the account of the native session (uid 10000, as in taos-mobile.service):
+# taos-power-key runs as that account. Read only, and this one device: the path is the key of the phone's own power
+# chip, because a Bluetooth keyboard can choose any name. Every other input device stays closed to the account.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", DEVPATH=="/devices/platform/soc@0/*.spmi/*:pwrkey/input/input*/event*", ATTRS{name}=="pmic_pwrkey", RUN+="/usr/bin/setfacl -m u:10000:r $devnode"

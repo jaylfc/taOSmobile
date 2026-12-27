@@ -232,10 +232,26 @@ plasma_back() {
     rm -f "$was"
 }
 
+# The power key's rule counts for a device that is already there only when udev looks at it again, or from the next boot.
+# Best effort: the install or uninstall stands. The key's node is the one name etc/70-taos-power-key.rules is about.
+KEY_RULE=/etc/udev/rules.d/70-taos-power-key.rules
+KEY_NODE=/dev/input/by-path/platform-c440000.spmi-platform-c440000.spmi:pmic@0:pon@1300:pwrkey-event
+power_key_access() { # give | take
+    if [ -e "$ROOT$KEY_NODE" ] && udevadm control --reload; then
+        case $1 in
+            give) udevadm trigger --action=change --name-match="$ROOT$KEY_NODE" && return 0 ;;
+            take) setfacl -x "u:$unit_uid" "$ROOT$KEY_NODE" && return 0 ;;
+        esac
+    fi
+    echo "the access to the power key changes with the next boot" >&2
+}
+
 uninstall() {
     recover
     list=$ROOT$STATE/installed.list
     [ -f "$list" ] || { echo "nothing installed ($STATE/installed.list is missing)"; return 0; }
+    key=0
+    ! listed "$KEY_RULE" || key=1
     awk -F'\t' '$1 == "F" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$p"; done
     awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r | while IFS= read -r p; do rmdir "$ROOT$p" 2>/dev/null || true; done
     # The trees as they were: directories with their modes, and every file that is now missing. A file that is there
@@ -287,6 +303,7 @@ uninstall() {
     forget
     systemctl daemon-reload
     reload_user
+    [ "$key" = 0 ] || power_key_access take
     echo "removed the native session; the kiosk was not touched"
 }
 
@@ -564,6 +581,9 @@ ln -s /dev/null "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new"
 mv -f "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new" "$ROOT/etc/systemd/system/ctrl-alt-del.target"
 put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-session.rules 644
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
+put "$HERE/bin/taos-power-key" /usr/local/bin/taos-power-key 755
+put "$HERE/etc/70-taos-power-key.rules" "$KEY_RULE" 644
+put "$HERE/systemd/taos-power-key.service" /etc/systemd/user/taos-power-key.service 644
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
 put "$HERE/bin/taos-screen-set" /usr/local/bin/taos-screen-set 755
@@ -649,6 +669,7 @@ OPEN=0
 sync
 finish
 reload_user
+power_key_access give
 
 # ---- reports: the install stands whatever they say ------------------------------------------------------------
 if verdict=$(TAOS_ETC="$ROOT/etc" "$ROOT/usr/local/bin/taos-mobile-pin-check" "$uid" 2>&1); then
