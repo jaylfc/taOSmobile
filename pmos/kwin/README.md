@@ -142,8 +142,12 @@ press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.
 
-Stage 0: not installed, enabled or started on a phone; simulator and test
-machine only. See `bin/taos-power-key` and `pmos/kwin/tests/test_taos_power_key.py`.
+A screen guard or a menu hide that hangs is given up after 3 s, so it never stops the key.
+
+The session's account is not in the group `input`. `etc/70-taos-power-key.rules` gives it read access to the phone's own
+power key and to no other input device; the installer applies it at once when the key's node is there. The user unit
+`systemd/taos-power-key.service` comes and goes with `taos-screen-guard.service`. Tested with stand-ins only, not run on
+a phone. See `pmos/kwin/tests/test_taos_power_key.py` and `test_taos_power_key_access.py`.
 
 # pmos/kwin: the native session (`taos-mobile.service`)
 

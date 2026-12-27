@@ -1,0 +1,14 @@
+# systemd USER unit for the native phone session. Never enabled: taos-screen-guard.service, which the session starts and
+# stops, brings it along. Reads the power key through /etc/udev/rules.d/70-taos-power-key.rules.
+[Unit]
+Description=taos-power-key (tap: screen, hold: power menu)
+PartOf=taos-screen-guard.service
+After=taos-screen-guard.service
+# Never give up: without it a dark phone cannot be lit with its key.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/taos-power-key
+Restart=always
+RestartSec=5

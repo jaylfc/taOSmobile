@@ -8,6 +8,8 @@
 Description=taos-screen-guard (KWin/OLED safety)
 PartOf=graphical-session.target
 After=graphical-session.target
+# The power key lights the panel again. Its failure never stops the guard.
+Wants=taos-power-key.service
 
 [Service]
 Type=simple
