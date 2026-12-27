@@ -26,7 +26,10 @@ Hold (1.5 s over, key still down): ask the lock state then
 answer `b false` = unlocked starts `taos-power-menu show`. `b true`, an error,
 a timeout or any other text = locked: do nothing. The release after a hold
 does nothing. While the menu is open the lock state is asked every 0.5 s;
-anything but `b false` runs `taos-power-menu hide`.
+anything but `b false` runs `taos-power-menu hide`. While still unlocked a
+recheck runs `taos-power-menu status` (3 s limit) and only a JSON object whose
+"open" is exactly false closes the menu and ends the rechecks, so the menu
+opens again after the person closes it.
 
 It never restarts or switches off anything, and never calls systemctl.
 Not installed and not started by this card: stage 0, simulator and test
@@ -35,6 +38,7 @@ machine only.
 from __future__ import annotations
 
 import glob
+import json
 import os
 import select
 import struct
@@ -66,13 +70,26 @@ def log(msg):
     print("taos-power-key: " + msg, file=sys.stderr, flush=True)
 
 
+# The kernel prints a capability bitmap as hex WORDS of the size of a C long
+# (64 bit here), the highest word first, with leading zero words left out.
+WORD_BITS = struct.calcsize("l") * 8
+
+
 def _bit_set(groups, bit):
-    """Whether bit `bit` is set in a bitmap printed as hex byte groups."""
-    byte = bit // 8
-    if byte >= len(groups):
+    """Whether bit `bit` is set in a bitmap printed as hex word groups.
+
+    The kernel prints the words of the size of a C long (64 bit), highest word
+    first and with leading zero words left out, so the printed groups are
+    reversed here: groups[0] then becomes the least significant word. The bit
+    is `bit // WORD_BITS` from the right, `bit % WORD_BITS` into that word.
+    """
+    word = bit // WORD_BITS
+    shift = bit % WORD_BITS
+    index = len(groups) - 1 - word  # printed highest-first -> count from the right
+    if index < 0:
         return False
     try:
-        return int(groups[byte], 16) & (1 << (bit % 8)) != 0
+        return int(groups[index], 16) & (1 << shift) != 0
     except ValueError:
         return False
 
@@ -195,8 +212,9 @@ class PowerKey:
             return []  # another device is still down: not the end of the press
         held = now - down
         if held >= HOLD_SECS:
-            self.hold_done = True
-            return [("ask_lock",)]
+            # the release of a long press does nothing: the hold is asked while
+            # the key is still down (in tick()), never when it comes up
+            return []
         # tap: panel was off -> on, on -> off, unknown -> on (never a dark phone)
         if panel == "on":
             return [("screen", "off")]
@@ -216,17 +234,43 @@ class PowerKey:
         self.last_panel = state
         return []
 
-    def lock_state(self, text, now):
+    def lock_state(self, text, now, reason="hold"):
         unlocked = text is not None and text.strip() == "b false"
-        if self.menu_open:
-            if not unlocked:
+        if reason == "hold":
+            # a hold always shows when unlocked, also on an open menu (show on
+            # an open menu is harmless), so the menu comes back after the person
+            # closed it
+            if unlocked:
+                self.menu_open = True
+                self.next_lock = now + LOCK_RECHECK_SECS
+                return [("menu", "show")]
+            if self.menu_open:
                 self.menu_open = False
                 return [("menu", "hide")]
-        elif unlocked:
-            self.menu_open = True
-            self.next_lock = now + LOCK_RECHECK_SECS
-            return [("menu", "show")]
-        return []
+            return []
+        # a recheck
+        if unlocked:
+            # still unlocked: ask the menu's own state; only that answer can
+            # close it, the lock state alone must not
+            return [("menu_status",)]
+        self.menu_open = False
+        return [("menu", "hide")]
+
+    def menu_state(self, text):
+        """Feed the `taos-power-menu status` answer back. No action returns.
+
+        Only a JSON object whose "open" is exactly false closes the menu and
+        ends the rechecks. An error, a timeout, empty text, any other shape or
+        any other value leave menu_open as it was, so the rechecks continue.
+        """
+        if text is None:
+            return
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            return
+        if isinstance(data, dict) and data.get("open") is False:
+            self.menu_open = False
 
     def tick(self, now):
         actions = []
@@ -237,9 +281,9 @@ class PowerKey:
             # one press at a time: the first device down owns the hold
             if now - min(self.pressed.values()) >= HOLD_SECS:
                 self.hold_done = True
-                actions.append(("ask_lock",))
+                actions.append(("ask_lock", "hold"))
         if self.menu_open and now >= self.next_lock:
-            actions.append(("ask_lock",))
+            actions.append(("ask_lock", "recheck"))
             self.next_lock = now + LOCK_RECHECK_SECS
         return actions
 
@@ -267,6 +311,17 @@ def ask_lock_state():
         return None
 
 
+def menu_status():
+    """The menu's own state now: its stdout, or None on error or timeout."""
+    try:
+        res = subprocess.run(
+            [POWER_MENU, "status"],
+            capture_output=True, text=True, timeout=BUSCTL_TIMEOUT)
+        return (res.stdout or "").strip()
+    except Exception:
+        return None
+
+
 def perform(pk, action, now):
     """Run one action's I/O. Further actions (lock/menu answers) come back."""
     kind = action[0]
@@ -286,7 +341,11 @@ def perform(pk, action, now):
             log("power menu %s failed: %s" % (action[1], exc))
         return []
     if kind == "ask_lock":
-        return pk.lock_state(ask_lock_state(), now)
+        reason = action[1] if len(action) > 1 else "hold"
+        return pk.lock_state(ask_lock_state(), now, reason)
+    if kind == "menu_status":
+        pk.menu_state(menu_status())
+        return []
     if kind == "sample_panel":
         pk.panel_sample(panel_state(), now)
         return []
@@ -320,8 +379,12 @@ def run(devices):
             ready, _, _ = select.select(list(fds), [], [], timeout)
         except (OSError, ValueError):
             ready = []
+        # One clock for the whole loop: time.monotonic() taken when an event is
+        # read (like taos-kiosk-dt2w), never the event's own wall-clock stamp.
+        # The events that are ready are handled BEFORE tick(), so a release that
+        # is already waiting is seen first and a hold is asked while the key is
+        # still down.
         now = time.monotonic()
-        pending.extend(pk.tick(now))
         for f in ready:
             path = fds[f]
             try:
@@ -350,13 +413,13 @@ def run(devices):
                 data = data[EVENT_SIZE:]
                 if etype != EV_KEY or code != KEY_POWER:
                     continue
-                event_now = _sec + _usec / 1e6
                 if value == 1:
-                    pending.extend(pk.key_down(path, event_now))
+                    pending.extend(pk.key_down(path, now))
                 elif value == 0:
-                    pending.extend(pk.key_up(path, event_now))
+                    pending.extend(pk.key_up(path, now))
                 elif value == 2:
-                    pending.extend(pk.key_repeat(path, event_now))
+                    pending.extend(pk.key_repeat(path, now))
+        pending.extend(pk.tick(now))
         while pending:
             action = pending.pop(0)
             pending.extend(perform(pk, action, now))

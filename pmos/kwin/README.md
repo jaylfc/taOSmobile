@@ -113,11 +113,15 @@ one device may report the key. The decision lives in one class without I/O
 (events and a clock go in, actions come out), the I/O around it: the panel
 state is the last sysfs sample taken before the press (the same reading as
 panel_state() in taos-screen-guard, imported from nowhere), unknown means --on
-so nobody is left with a dark phone; a hold asks
+so nobody is left with a dark phone; a hold, fired while the key is still down,
+asks
 `busctl --user call org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver GetActive`
 with a 3 s limit and only the exact answer `b false` starts `taos-power-menu show`;
-while the menu is open the lock state is asked every 0.5 s and anything but
-`b false` runs `taos-power-menu hide`. Key repeat is ignored, a second device's
+the release after a hold does nothing. While the menu is open the lock state is
+asked every 0.5 s: anything but `b false` runs `taos-power-menu hide`, and while
+still unlocked `taos-power-menu status` is run (3 s limit) and only a JSON object
+whose `"open"` is exactly `false` closes the menu and ends the re-checks, so the
+menu opens again after the person closes it. Key repeat is ignored, a second device's
 press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.

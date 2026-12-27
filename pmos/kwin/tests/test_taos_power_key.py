@@ -8,8 +8,11 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -17,8 +20,17 @@ import pytest
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "bin" / "taos-power-key"
 
-KEY_POWER_BITMAP = ["00"] * 20
-KEY_POWER_BITMAP[14] = "10"  # byte 14, bit 4 == KEY_POWER 116
+# The kernel prints a capability bitmap as hex WORDS of sizeof(long)*8 bits,
+# the highest word first, with leading zero words left out. KEY_POWER 116 is
+# word 1 counted from the right, bit 52. These are the real lines a power
+# button prints (tsk-zn5z3x).
+POWER_KEY_WORDS_3 = ["8000", "10000000000000", "0"]
+POWER_KEY_WORDS_2 = ["10000000000000", "0"]
+# A keyboard bitmap with KEY_POWER cleared, so it must NOT be found. The card's
+# original example had bit 52 of word 1 set (0xfebeffdfffefffff), which would
+# make it a keyboard WITH a power key; bit 52 is cleared here (febe -> feae).
+NO_POWER_KEY_WORDS = ["1000000000007", "ff9f207ac14057ff",
+                      "feaeffdfffefffff", "fffffffffffffffe"]
 
 def _load(env=None):
     env = env or {}
@@ -85,10 +97,13 @@ class Rig:
     def sample(self, state, now=1000.0):
         return self.pk.panel_sample(state, now)
 
-    def lock(self, text, now=None):
+    def lock(self, text, now=None, reason="hold"):
         if now is None:
             now = 1001.5
-        return self.pk.lock_state(text, now)
+        return self.pk.lock_state(text, now, reason)
+
+    def menu_state(self, text):
+        return self.pk.menu_state(text)
 
 
 def test_module_loads():
@@ -147,7 +162,7 @@ def test_hold_asks_lock_then_shows_menu_when_unlocked():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.pk.hold_done
     assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
     assert rig.pk.menu_open
@@ -157,7 +172,7 @@ def test_hold_locked_does_nothing():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.lock(text="b true\n", now=1001.5) == []
     assert not rig.pk.menu_open
 
@@ -168,7 +183,7 @@ def test_lock_state_error_timeout_empty_anything_else_is_nothing(text):
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.lock(text=text, now=1001.5) == []
     assert not rig.pk.menu_open
 
@@ -188,7 +203,7 @@ def test_release_after_a_hold_does_nothing():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
     assert rig.up(now=1002.0) == []
     assert rig.pk.menu_open
@@ -210,7 +225,7 @@ def test_second_device_during_a_press_starts_no_second_hold():
     rig.down(device="event0", now=1000.0)
     rig.down(device="event1", now=1000.5)
     actions = rig.tick(now=1001.5)
-    assert actions == [("ask_lock",)], actions
+    assert actions == [("ask_lock", "hold")], actions
     assert rig.up(device="event1", now=1002.0) == []
     assert rig.up(device="event0", now=1002.5) == []
     assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
@@ -240,18 +255,19 @@ def test_tap_after_a_hold_detected_on_release_is_not_swallowed():
     mod = _load()
     rig = Rig(mod)
     assert rig.down(now=1000.0) == []
-    assert rig.up(now=1002.0) == [("ask_lock",)]
-    assert rig.pk.hold_done, "hold must be recorded for the press that just ended"
+    # the long press returns nothing on release: the hold is asked while the
+    # key is still down, never when it comes up (tsk-zn5z3x defect 3)
+    assert rig.up(now=1002.0) == []
     assert rig.down(now=1003.0) == []
+    # a tap right after it still switches the screen
     assert rig.up(now=1003.2) == [("screen", "on")]
-    assert not rig.pk.hold_done
 
 
 def test_1_5_seconds_is_a_hold():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.up(now=1001.5) == []
     assert rig.lock(text="b true\n", now=1001.5) == []
 
@@ -260,12 +276,12 @@ def test_menu_open_then_locked_hides():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
     assert rig.pk.menu_open
     assert rig.pk.next_lock == 1002.0
-    assert rig.tick(now=1002.0) == [("ask_lock",)]
-    assert rig.lock(text="b true\n", now=1002.0) == [("menu", "hide")]
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide")]
     assert not rig.pk.menu_open
 
 
@@ -273,10 +289,14 @@ def test_menu_stays_open_while_still_unlocked():
     mod = _load()
     rig = Rig(mod)
     rig.down(now=1000.0)
-    assert rig.tick(now=1001.5) == [("ask_lock",)]
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
     assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
-    assert rig.tick(now=1002.0) == [("ask_lock",)]
-    assert rig.lock(text="b false\n", now=1002.0) == []
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    # a recheck that is still unlocked asks the menu's own status, it does not
+    # hide and it does not close the menu on its own (tsk-zn5z3x defect 4)
+    assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
+    rig.pk.menu_state('{"open": true}')
     assert rig.pk.menu_open
     assert rig.pk.next_lock == 1002.5
 
@@ -286,11 +306,11 @@ def test_menu_stays_open_while_still_unlocked():
 def test_find_devices_by_capability(tmp_path):
     mod = _load()
     content = "\n".join([
-        _device_block("AT keyboard", "kbd0 event0", ["3"], ["00"] * 20),
-        _device_block("Power button", "event1", ["3"], KEY_POWER_BITMAP),
-        _device_block("EV_SYN only", "event2", ["1"], KEY_POWER_BITMAP),
-        _device_block("No KEY_POWER", "event3", ["3"], ["00"] * 20),
-        _device_block("Two handlers", "kbd4 event4 event5", ["3"], KEY_POWER_BITMAP),
+        _device_block("AT keyboard", "kbd0 event0", ["3"], NO_POWER_KEY_WORDS),
+        _device_block("Power button", "event1", ["3"], POWER_KEY_WORDS_3),
+        _device_block("EV_SYN only", "event2", ["1"], POWER_KEY_WORDS_3),
+        _device_block("No KEY_POWER", "event3", ["3"], NO_POWER_KEY_WORDS),
+        _device_block("Two handlers", "kbd4 event4 event5", ["3"], POWER_KEY_WORDS_3),
     ]) + "\n"
     p = tmp_path / "devices"
     p.write_text(content)
@@ -298,9 +318,155 @@ def test_find_devices_by_capability(tmp_path):
         "/dev/input/event1", "/dev/input/event4", "/dev/input/event5"]
 
 
+def test_find_devices_reads_the_kernel_word_format(tmp_path):
+    # tsk-zn5z3x defect 1: the kernel prints hex words of sizeof(long)*8 bits,
+    # highest word first. The old code read hex bytes lowest first and found
+    # no power key on a real device.
+    mod = _load()
+    content = "\n".join([
+        _device_block("Power Button", "kbd event2", ["3"],
+                      ["8000", "10000000000000", "0"]),
+        _device_block("Power Button", "event3", ["3"],
+                      ["10000000000000", "0"]),
+        # a keyboard without KEY_POWER (bit 52 of word 1 cleared): not found
+        _device_block("AT Keyboard", "kbd event4", ["3"], NO_POWER_KEY_WORDS),
+    ]) + "\n"
+    p = tmp_path / "devices"
+    p.write_text(content)
+    assert mod.find_devices(path=str(p)) == ["/dev/input/event2", "/dev/input/event3"]
+
+
 def test_find_devices_missing_file(tmp_path):
     mod = _load()
     assert mod.find_devices(path=str(tmp_path / "does-not-exist")) == []
+
+
+# --- the hold fires while the key is still down (one clock) ---
+
+def test_run_hold_fires_while_the_key_is_down(tmp_path, monkeypatch):
+    # tsk-zn5z3x defect 2: run() passed the event's wall-clock stamp to
+    # key_down/key_up but time.monotonic() to tick(), so the hold never fired
+    # while the key was down and only came on the release. One monotonic clock,
+    # taken when the event is read, for every PowerKey call.
+    mod = _load()
+    fifo = tmp_path / "input-event"
+    os.mkfifo(fifo)
+    recorded = []
+    press_written = []
+    release_written = []
+
+    def recorder(pk, action, now):
+        recorded.append((action, time.monotonic()))
+        return []
+
+    monkeypatch.setattr(mod, "perform", recorder)
+
+    def writer():
+        # a press and a release exactly as the kernel writes them: struct
+        # llHHi with a wall-clock timeval stamp
+        with open(fifo, "wb", buffering=0) as f:
+            stamp = time.time()
+            press_written.append(time.monotonic())
+            f.write(struct.pack("llHHi", int(stamp), int((stamp % 1) * 1e6),
+                                mod.EV_KEY, mod.KEY_POWER, 1))
+            time.sleep(2.0)
+            release_written.append(time.monotonic())
+            stamp = time.time()
+            f.write(struct.pack("llHHi", int(stamp), int((stamp % 1) * 1e6),
+                                mod.EV_KEY, mod.KEY_POWER, 0))
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    mod.run([str(fifo)])
+    t.join()
+
+    holds = [(a, at) for a, at in recorded if a[0] == "ask_lock"]
+    assert holds, "the hold must fire while the key is still down"
+    action, at = holds[0]
+    assert release_written, "the release must have been written"
+    assert at < release_written[0], "ask_lock must be recorded before the release"
+    dt = at - press_written[0]
+    assert 1.4 <= dt <= 1.9, "hold fired %.2f s after the press, want 1.4-1.9" % dt
+
+
+def test_late_release_opens_no_menu():
+    # tsk-zn5z3x defect 3: a release of a long press opens nothing; the hold is
+    # asked while the key is still down.
+    mod = _load()
+    rig = Rig(mod)
+    assert rig.down(now=1000.0) == []
+    # no tick in between
+    assert rig.up(now=1002.0) == []
+    assert not rig.pk.menu_open
+
+
+# --- the menu opens again after the person closes it (tsk-zn5z3x defect 4) ---
+
+def test_second_hold_shows_the_menu_again():
+    mod = _load()
+    # the person closed the menu between the holds: a status answer said so
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.up(now=1002.0) == []
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
+    rig.pk.menu_state('{"open": false}')
+    assert not rig.pk.menu_open
+    # the second hold shows the menu again
+    rig.down(now=1003.0)
+    assert rig.tick(now=1004.5) == [("ask_lock", "hold")]
+    assert rig.lock(text="b false\n", now=1004.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+    # and again with no status answer in between: a hold always shows, show on
+    # an open menu is harmless
+    rig2 = Rig(mod)
+    rig2.down(now=1000.0)
+    rig2.tick(now=1001.5)
+    rig2.lock(text="b false\n", now=1001.5)
+    assert rig2.up(now=1002.0) == []
+    assert rig2.pk.menu_open  # stale: nothing confirmed the menu closed
+    rig2.down(now=1003.0)
+    actions = rig2.tick(now=1004.5)
+    assert ("ask_lock", "hold") in actions
+    assert rig2.lock(text="b false\n", now=1004.5) == [("menu", "show")]
+    assert rig2.pk.menu_open
+
+
+def test_closed_menu_ends_the_rechecks():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
+    # only a JSON object whose "open" is exactly false closes the menu
+    rig.pk.menu_state('{"open": false}')
+    assert not rig.pk.menu_open
+    # the rechecks end: nothing more is scheduled
+    assert rig.tick(now=1003.0) == []
+    assert rig.tick(now=1005.0) == []
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "   ", "[]", '{"open": true}', '{"open": "false"}', "garbage"])
+def test_rechecks_do_not_end_without_closed_answer(text):
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    rig.lock(text="b false\n", now=1002.0, reason="recheck")
+    rig.pk.menu_state(text)
+    assert rig.pk.menu_open, "a non-closed answer must keep the rechecks: %r" % (text,)
+    assert rig.pk.next_lock == 1002.5
+    assert rig.tick(now=1002.5) == [("ask_lock", "recheck")]
 
 
 # --- panel_state (same sysfs reading as taos-screen-guard) ---
