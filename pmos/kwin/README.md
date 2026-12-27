@@ -121,7 +121,10 @@ the release after a hold does nothing. While the menu is open the lock state is
 asked every 0.5 s: anything but `b false` runs `taos-power-menu hide`, and while
 still unlocked `taos-power-menu status` is run (3 s limit) and only a JSON object
 whose `"open"` is exactly `false` closes the menu and ends the re-checks, so the
-menu opens again after the person closes it. Key repeat is ignored, a second device's
+menu opens again after the person closes it. A shown menu may take a moment to
+open, so a `{"open": false}` answer is trusted only once the menu has been seen
+open or 10 s have passed since the show, and a menu that opens late is not
+closed by an early answer. Key repeat is ignored, a second device's
 press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.

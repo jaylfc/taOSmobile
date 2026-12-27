@@ -63,6 +63,9 @@ KEY_POWER = 116
 HOLD_SECS = 1.5
 SAMPLE_SECS = 1.0
 LOCK_RECHECK_SECS = 0.5
+# how long a shown menu may take to open before a {"open": false} answer is
+# trusted as "the menu is gone" (a menu that opens late answers false first)
+MENU_OPEN_WAIT = 10.0
 BUSCTL_TIMEOUT = 3
 
 
@@ -95,7 +98,7 @@ def _bit_set(groups, bit):
 
 
 def _bitmap_groups(line):
-    """The hex byte groups of a `B: KEY=...` or `B: EV=...` line."""
+    """The hex word groups of a `B: KEY=...` or `B: EV=...` line."""
     groups = line.split()[1:]
     if groups:
         groups[0] = groups[0].split("=", 1)[1]
@@ -170,7 +173,11 @@ class PowerKey:
         ("screen", "off")     run taos-screen-guard --off
         ("menu", "show")      start taos-power-menu show
         ("menu", "hide")      run taos-power-menu hide
-        ("ask_lock",)         ask busctl for the lock state, feed the answer back
+        ("ask_lock", "hold")      ask busctl for the lock state after a hold,
+                                  feed the answer back
+        ("ask_lock", "recheck")   ask busctl for the lock state while the menu
+                                  is open, feed the answer back
+        ("menu_status",)      run taos-power-menu status, feed the answer back
         ("sample_panel",)     read the panel sysfs nodes, feed the state back
     """
 
@@ -182,6 +189,11 @@ class PowerKey:
         # a hold has already been asked for the press episode in progress
         self.hold_done = False
         self.menu_open = False
+        # the menu-open wait: since when the menu has been shown, and whether
+        # it was ever seen open (a {"open": false} only closes it once it has
+        # been seen open, or once MENU_OPEN_WAIT has passed since the show)
+        self.last_show = None
+        self.menu_seen_open = False
         # last panel sample: "on", "off" or None (unknown)
         self.last_panel = None
         # next time a panel sample is due
@@ -242,6 +254,10 @@ class PowerKey:
             # closed it
             if unlocked:
                 self.menu_open = True
+                # a new show starts a new wait: the menu may need a moment to
+                # open, and an answer before it is up must not close it
+                self.last_show = now
+                self.menu_seen_open = False
                 self.next_lock = now + LOCK_RECHECK_SECS
                 return [("menu", "show")]
             if self.menu_open:
@@ -256,12 +272,17 @@ class PowerKey:
         self.menu_open = False
         return [("menu", "hide")]
 
-    def menu_state(self, text):
+    def menu_state(self, text, now):
         """Feed the `taos-power-menu status` answer back. No action returns.
 
-        Only a JSON object whose "open" is exactly false closes the menu and
-        ends the rechecks. An error, a timeout, empty text, any other shape or
-        any other value leave menu_open as it was, so the rechecks continue.
+        A shown menu may need longer than the recheck interval to open, so an
+        answer of {"open": false} is trusted only once the menu has been seen
+        open, or once MENU_OPEN_WAIT has passed since the show; a menu that
+        opens late answers false before it is up, and trusting that would end
+        the rechecks and leave the menu up with nothing to hide it. {"open":
+        true} marks the menu as seen open. An error, a timeout, empty text, any
+        other shape or any other value leave menu_open as it was, so the
+        rechecks continue.
         """
         if text is None:
             return
@@ -269,8 +290,18 @@ class PowerKey:
             data = json.loads(text)
         except (ValueError, TypeError):
             return
-        if isinstance(data, dict) and data.get("open") is False:
-            self.menu_open = False
+        if not isinstance(data, dict):
+            return
+        if data.get("open") is True:
+            self.menu_seen_open = True
+            return
+        if data.get("open") is False:
+            waited = (
+                self.menu_seen_open
+                or (self.last_show is not None and now - self.last_show >= MENU_OPEN_WAIT)
+            )
+            if waited:
+                self.menu_open = False
 
     def tick(self, now):
         actions = []
@@ -344,7 +375,7 @@ def perform(pk, action, now):
         reason = action[1] if len(action) > 1 else "hold"
         return pk.lock_state(ask_lock_state(), now, reason)
     if kind == "menu_status":
-        pk.menu_state(menu_status())
+        pk.menu_state(menu_status(), now)
         return []
     if kind == "sample_panel":
         pk.panel_sample(panel_state(), now)

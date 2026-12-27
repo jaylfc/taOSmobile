@@ -102,8 +102,10 @@ class Rig:
             now = 1001.5
         return self.pk.lock_state(text, now, reason)
 
-    def menu_state(self, text):
-        return self.pk.menu_state(text)
+    def menu_state(self, text, now=None):
+        if now is None:
+            now = 1002.0
+        return self.pk.menu_state(text, now)
 
 
 def test_module_loads():
@@ -296,7 +298,7 @@ def test_menu_stays_open_while_still_unlocked():
     # a recheck that is still unlocked asks the menu's own status, it does not
     # hide and it does not close the menu on its own (tsk-zn5z3x defect 4)
     assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
-    rig.pk.menu_state('{"open": true}')
+    rig.pk.menu_state('{"open": true}', 1002.0)
     assert rig.pk.menu_open
     assert rig.pk.next_lock == 1002.5
 
@@ -413,7 +415,9 @@ def test_second_hold_shows_the_menu_again():
     assert rig.pk.menu_open
     assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
     assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
-    rig.pk.menu_state('{"open": false}')
+    # the menu is seen open, then the person closes it: the rechecks end
+    rig.pk.menu_state('{"open": true}', 1002.0)
+    rig.pk.menu_state('{"open": false}', 1002.0)
     assert not rig.pk.menu_open
     # the second hold shows the menu again
     rig.down(now=1003.0)
@@ -444,8 +448,10 @@ def test_closed_menu_ends_the_rechecks():
     assert rig.pk.menu_open
     assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
     assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
-    # only a JSON object whose "open" is exactly false closes the menu
-    rig.pk.menu_state('{"open": false}')
+    # the menu is seen open, then only a JSON object whose "open" is exactly
+    # false closes it
+    rig.pk.menu_state('{"open": true}', 1002.0)
+    rig.pk.menu_state('{"open": false}', 1002.0)
     assert not rig.pk.menu_open
     # the rechecks end: nothing more is scheduled
     assert rig.tick(now=1003.0) == []
@@ -463,10 +469,94 @@ def test_rechecks_do_not_end_without_closed_answer(text):
     assert rig.pk.menu_open
     assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
     rig.lock(text="b false\n", now=1002.0, reason="recheck")
-    rig.pk.menu_state(text)
+    rig.pk.menu_state(text, 1002.0)
     assert rig.pk.menu_open, "a non-closed answer must keep the rechecks: %r" % (text,)
     assert rig.pk.next_lock == 1002.5
     assert rig.tick(now=1002.5) == [("ask_lock", "recheck")]
+
+
+# --- the menu-open wait: a slow menu must not be closed by an early answer ---
+
+def test_slow_menu_keeps_the_rechecks():
+    # a menu that needs longer than 0.5 s to open answers {"open": false}
+    # before it is up; that must not end the rechecks, or nothing would hide
+    # the menu when the phone locks (the gap in the card)
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+    # the first recheck at 0.5 s after the show: still opening, still false
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
+    rig.pk.menu_state('{"open": false}', 1002.0)
+    assert rig.pk.menu_open, 'an early {"open": false} must not end the rechecks'
+    # and again at 1.0 s after the show: still rechecking
+    assert rig.tick(now=1002.5) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b false\n", now=1002.5, reason="recheck") == [("menu_status",)]
+    rig.pk.menu_state('{"open": false}', 1002.5)
+    assert rig.pk.menu_open
+    # the phone locks: the recheck hides at once, also during the wait
+    assert rig.tick(now=1003.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1003.0, reason="recheck") == [("menu", "hide")]
+    assert not rig.pk.menu_open
+
+
+def test_menu_seen_open_then_closed_ends_the_rechecks():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b false\n", now=1002.0, reason="recheck") == [("menu_status",)]
+    # the menu is seen open, then the person closes it
+    rig.pk.menu_state('{"open": true}', 1002.0)
+    assert rig.pk.menu_open
+    rig.pk.menu_state('{"open": false}', 1002.0)
+    assert not rig.pk.menu_open
+    # the rechecks end
+    assert rig.tick(now=1003.0) == []
+
+
+def test_menu_that_never_opens_ends_after_the_wait():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)  # show at 1001.5
+    assert rig.pk.menu_open
+    # 9.5 s after the show, still inside the wait: {"open": false} does not end
+    rig.pk.menu_state('{"open": false}', 1001.5 + 9.5)
+    assert rig.pk.menu_open, "9.5 s after the show the wait is not over"
+    assert rig.tick(now=1001.5 + 9.5) == [("ask_lock", "recheck")]
+    # at 10 s or more after the show the wait is over: {"open": false} ends it
+    rig.pk.menu_state('{"open": false}', 1001.5 + 10.0)
+    assert not rig.pk.menu_open, "10 s after the show the menu must be considered gone"
+    assert rig.tick(now=1001.5 + 10.0) == []
+
+
+def test_second_show_starts_a_new_wait():
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)  # first show at 1001.5
+    rig.pk.menu_state('{"open": true}', 1002.0)  # seen open
+    assert rig.pk.menu_open
+    # a second hold shows again: a new wait starts, seen open is cleared
+    rig.up(now=1002.5)
+    rig.down(now=1003.0)
+    actions = rig.tick(now=1004.5)
+    assert ("ask_lock", "hold") in actions
+    assert rig.lock(text="b false\n", now=1004.5) == [("menu", "show")]
+    assert rig.pk.menu_open
+    # 0.5 s later {"open": false} must not end the rechecks: the new wait runs
+    rig.pk.menu_state('{"open": false}', 1005.0)
+    assert rig.pk.menu_open, "a second show starts a new wait"
+    assert rig.tick(now=1005.0) == [("ask_lock", "recheck")]
 
 
 # --- panel_state (same sysfs reading as taos-screen-guard) ---
