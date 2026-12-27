@@ -118,10 +118,11 @@ down, asks
 `busctl --user call org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver GetActive`
 with a 3 s limit and only the exact answer `b false` starts `taos-power-menu show`;
 the release after a hold does nothing. While the menu is open the lock state is
-asked every 0.5 s: anything but `b false` runs `taos-power-menu hide`, and while
+asked every 0.5 s: anything but `b false` runs `taos-power-menu hide` and asks
+the menu's state, and while
 still unlocked `taos-power-menu status` is run (3 s limit) and only a JSON object
 whose `"open"` is exactly `false` closes the menu and ends the re-checks, so the
-menu opens again after the person closes it. A shown menu may take a moment to
+menu opens again after the person closes it; a hide alone never ends them. A shown menu may take a moment to
 open, so a `{"open": false}` answer is trusted only once the menu has been seen
 open or 10 s have passed since the show, and a menu that opens late is not
 closed by an early answer. Key repeat is ignored, a second device's

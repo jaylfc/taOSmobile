@@ -283,8 +283,11 @@ def test_menu_open_then_locked_hides():
     assert rig.pk.menu_open
     assert rig.pk.next_lock == 1002.0
     assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
-    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide")]
-    assert not rig.pk.menu_open
+    # a locked recheck hides but does NOT close the menu: only menu_state()
+    # ends the rechecks (the mirror case), so a menu still opening keeps being
+    # hidden until its status answer says otherwise
+    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open
 
 
 def test_menu_stays_open_while_still_unlocked():
@@ -497,10 +500,12 @@ def test_slow_menu_keeps_the_rechecks():
     assert rig.lock(text="b false\n", now=1002.5, reason="recheck") == [("menu_status",)]
     rig.pk.menu_state('{"open": false}', 1002.5)
     assert rig.pk.menu_open
-    # the phone locks: the recheck hides at once, also during the wait
+    # the phone locks: the recheck hides and asks the menu's state, but does not
+    # close the menu on its own (only menu_state() ends the rechecks), so a menu
+    # still opening keeps getting hidden
     assert rig.tick(now=1003.0) == [("ask_lock", "recheck")]
-    assert rig.lock(text="b true\n", now=1003.0, reason="recheck") == [("menu", "hide")]
-    assert not rig.pk.menu_open
+    assert rig.lock(text="b true\n", now=1003.0, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open
 
 
 def test_menu_seen_open_then_closed_ends_the_rechecks():
@@ -557,6 +562,96 @@ def test_second_show_starts_a_new_wait():
     rig.pk.menu_state('{"open": false}', 1005.0)
     assert rig.pk.menu_open, "a second show starts a new wait"
     assert rig.tick(now=1005.0) == [("ask_lock", "recheck")]
+
+
+# --- the mirror case: only menu_state() ends the rechecks (16544) ---
+
+def test_lock_while_the_menu_is_opening_keeps_hiding():
+    # a menu that needs 1.0 s to open and a phone that locks 0.3 s after the
+    # show: the recheck at 0.5 s hides a menu that is not up yet, and that hide
+    # must NOT end the rechecks, or the menu opens at 1.0 s on a locked phone
+    # with nothing to hide it
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    assert rig.tick(now=1001.5) == [("ask_lock", "hold")]
+    assert rig.lock(text="b false\n", now=1001.5) == [("menu", "show")]  # show at 1001.5
+    assert rig.pk.menu_open
+    # recheck at 0.5 s: the phone is locked, so hide AND ask the menu's state;
+    # the menu is not up yet, so the hide must not close it
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open, "a locked recheck hides a menu still opening, it does not close it"
+    # the menu's own answer is still false (opening): the rechecks go on
+    rig.pk.menu_state('{"open": false}', 1002.0)
+    assert rig.pk.menu_open
+    # the next recheck hides again
+    assert rig.tick(now=1002.5) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1002.5, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open
+    # 10 s after the show the wait is over: {"open": false} ends the rechecks
+    rig.pk.menu_state('{"open": false}', 1001.5 + 10.0)
+    assert not rig.pk.menu_open, "10 s after the show the menu is considered gone"
+    assert rig.tick(now=1001.5 + 10.0) == []
+
+
+def test_hide_of_an_open_menu_ends_the_rechecks():
+    # a menu that is up and a phone that locks: the hide is sent, the menu's own
+    # answer then says it is closed, and only that answer ends the rechecks
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)  # show at 1001.5
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    # the phone is locked: hide and ask the menu's state
+    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open
+    # the menu was seen open, then its answer says closed: only then the
+    # rechecks end
+    rig.pk.menu_state('{"open": true}', 1002.0)
+    rig.pk.menu_state('{"open": false}', 1002.0)
+    assert not rig.pk.menu_open
+    assert rig.tick(now=1003.0) == []
+
+
+def test_hide_that_did_not_work_is_repeated():
+    # a hide of a menu that does not close it: the rechecks go on and hide again
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)
+    assert rig.pk.menu_open
+    # a locked recheck: hide and ask
+    assert rig.tick(now=1002.0) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1002.0, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    # the menu is still open after the hide: the rechecks go on
+    rig.pk.menu_state('{"open": true}', 1002.0)
+    assert rig.pk.menu_open
+    assert rig.tick(now=1002.5) == [("ask_lock", "recheck")]
+    assert rig.lock(text="b true\n", now=1002.5, reason="recheck") == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open
+
+
+def test_locked_hold_on_an_open_menu_keeps_hiding():
+    # a hold while the menu is open and the phone is locked: the same two
+    # actions, and menu_open stays True (only menu_state() closes it)
+    mod = _load()
+    rig = Rig(mod)
+    rig.down(now=1000.0)
+    rig.tick(now=1001.5)
+    rig.lock(text="b false\n", now=1001.5)
+    assert rig.pk.menu_open
+    # a second hold while the menu is open, the phone is locked: hide and ask,
+    # menu_open stays True
+    rig.up(now=1002.5)
+    rig.down(now=1003.0)
+    actions = rig.tick(now=1004.5)
+    assert ("ask_lock", "hold") in actions
+    assert rig.lock(text="b true\n", now=1004.5) == [("menu", "hide"), ("menu_status",)]
+    assert rig.pk.menu_open, "a locked hold on an open menu hides it but keeps the rechecks"
 
 
 # --- panel_state (same sysfs reading as taos-screen-guard) ---
