@@ -1,7 +1,7 @@
 #!/bin/sh
 # run-bundle-headless.sh <bundle> <shots dir>: CI only, in an aarch64 Alpine container WITHOUT Qt, like a phone whose own
 # Qt does not fit. Installs the bundle with the real installer into a fake root, moves the shell to its real place and
-# starts the bar and the home screen on a headless phone-size screen.
+# starts the bar, the home screen and the power menu on a headless phone-size screen.
 set -eu
 bundle=${1:?} shots=${2:?}
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,6 +61,8 @@ for gl in software egl; do
     sleep 8
     for p in $l $b; do kill -0 $p 2>/dev/null || { echo "$gl: a program ended by itself" >&2; rc=1; }; done
     grim "$shots/shell-$gl.png" || rc=1
+    dbus-run-session -- sh "$here/tests/power-menu-headless.sh" "$shots/power-menu-$gl.png" || rc=1
+    cmp -s "$shots/shell-$gl.png" "$shots/power-menu-$gl.png" && { echo "$gl: the power menu drew nothing" >&2; rc=1; }
     cmp -s "$shots/empty.png" "$shots/shell-$gl.png" && { echo "$gl: nothing was drawn" >&2; rc=1; }
     kill $l $b 2>/dev/null || true
     wait $l $b 2>/dev/null || true

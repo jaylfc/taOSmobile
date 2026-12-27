@@ -350,10 +350,10 @@ is_aarch64() {
 printf '%s\n' "$actual_files" | while IFS= read -r f; do
     ! is_elf "$BUNDLE/$f" || is_aarch64 "$BUNDLE/$f" || die "$f is not an aarch64 ELF"
 done
-for f in bin/taos-bar bin/taos-launcher plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
+for f in bin/taos-bar bin/taos-launcher bin/taos-power-menu plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
     [ -f "$BUNDLE/$f" ] && is_aarch64 "$BUNDLE/$f" || die "$f is missing or is not an aarch64 ELF"
 done
-for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher; do
+for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher bin/taos-power-menu; do
     [ -x "$BUNDLE/$f" ] || die "$f is missing or not executable"
 done
 [ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
@@ -670,6 +670,7 @@ sync
 finish
 reload_user
 power_key_access give
+[ -x "$ROOT/usr/bin/setfacl" ] || warn "/usr/bin/setfacl is missing (package acl): the session cannot read the power key, so the key does nothing until it is there and the phone has booted again"
 
 # ---- reports: the install stands whatever they say ------------------------------------------------------------
 if verdict=$(TAOS_ETC="$ROOT/etc" "$ROOT/usr/local/bin/taos-mobile-pin-check" "$uid" 2>&1); then

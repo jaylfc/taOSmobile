@@ -25,7 +25,7 @@ OWN = "home/jay/.local/share/plasma/shells/org.taos.mobileshell"
 RC = "home/jay/.config/plasmashellrc"
 KEY = "ShellPackage=org.taos.mobileshell\n"
 PLASMA = "[PlasmaViews][Panel 2]\nfloating=0\nshell=org.kde.plasma.mobileshell\n\n[Shell]\n" + KEY + "\n[Updates]\nperformed=a.js,b.js\n"
-ELVES = ["bin/taos-bar", "bin/taos-launcher", "bin/taos-overview", "lib/libQt6Core.so.6",
+ELVES = ["bin/taos-bar", "bin/taos-launcher", "bin/taos-power-menu", "bin/taos-overview", "lib/libQt6Core.so.6",
          "plugins/platforms/libqwayland.so", "plugins/wayland-shell-integration/liblayer-shell.so"]
 # The shape of native/kwin/install.sh: same arguments, copies into destdir/prefix.
 KWIN_INSTALL = """#!/bin/sh
@@ -63,6 +63,7 @@ class Rig:
             "etc/pam.d/kde": "auth include base-auth\n",
         }.items():
             write(self.root / name, text)
+        write(self.root / "usr/bin/setfacl", "#!/bin/sh\n", 0o755)
         for d in ("etc/pam.d", "etc/polkit-1/rules.d", "etc/systemd/system", "etc/systemd/user", "usr/local/bin",
                   "var/lib", "opt", "home/jay"):
             (self.root / d).mkdir(parents=True, exist_ok=True)

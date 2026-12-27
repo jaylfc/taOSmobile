@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_install_native_session import Rig
+from test_install_native_session import Rig, manifest
 
 KWIN = Path(__file__).resolve().parents[1]
 RULE = KWIN / "etc" / "70-taos-power-key.rules"
@@ -103,3 +103,20 @@ def test_a_phone_that_cannot_apply_it_now_is_told_so(rig):
     r = rig.install()  # no such device node
     assert r.returncode == 0, r.stderr
     assert "power key" in r.stderr and "next boot" in r.stderr
+
+
+def test_a_phone_without_setfacl_is_told_so(rig):
+    r = rig.install()
+    assert r.returncode == 0 and "setfacl" not in r.stderr, r.stderr
+    (rig.root / "usr/bin/setfacl").unlink()
+    r = rig.install()
+    assert r.returncode == 0, r.stderr
+    assert "/usr/bin/setfacl is missing" in r.stderr
+
+
+def test_a_bundle_without_the_power_menu_is_refused(rig):
+    (rig.bundle / "bin/taos-power-menu").unlink()
+    manifest(rig.bundle)
+    r = rig.install()
+    assert r.returncode != 0
+    assert "taos-power-menu" in r.stderr

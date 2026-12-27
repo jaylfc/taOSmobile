@@ -10,6 +10,8 @@ on:
       - "pmos/kwin/build-shell-bundle.sh"
       - "pmos/kwin/install-native-session.sh"
       - "pmos/kwin/tests/run-bundle-headless.sh"
+      - "pmos/kwin/tests/power-menu-headless.sh"
+      - "pmos/kwin/tests/stand_in_lock.py"
       - ".github/workflows/shell-bundle.yml"
 
 permissions:
@@ -38,12 +40,12 @@ jobs:
           docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
             apk add --no-cache build-base cmake samurai pkgconf rust cargo patchelf linux-headers git coreutils \
               qt6-qtbase-dev qt6-qtdeclarative-dev qt6-qtshadertools-dev qt6-qtsvg-dev qt6-qtwayland-dev \
-              layer-shell-qt-dev extra-cmake-modules wayland-dev wayland-protocols pulseaudio-dev zlib-dev nodejs mesa-egl mesa-gles mesa-dri-gallium
+              layer-shell-qt-dev extra-cmake-modules wayland-dev wayland-protocols pulseaudio-dev zlib-dev mesa-egl mesa-gles mesa-dri-gallium
             sh pmos/kwin/build-shell-bundle.sh taos out/bundle'
       - name: Install and start it without Qt
         run: |
           docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
-            apk add --no-cache sway grim dbus flock font-dejavu python3
+            apk add --no-cache sway grim dbus flock font-dejavu python3 py3-dbus py3-gobject3
             sh pmos/kwin/tests/run-bundle-headless.sh /w/out/bundle /w/out/shots'
       # A tar, because an artifact loses the executable bits.
       - name: Pack
