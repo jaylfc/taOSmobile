@@ -1041,6 +1041,7 @@ def test_the_phone_screen_files_are_there_after_an_install(rig):
     assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
     assert "HandlePowerKey=ignore" in rig.read(LOGIND_DROPIN)
     assert "HandlePowerKeyLongPress=ignore" in rig.read(LOGIND_DROPIN)
+    assert "power key setting for logind counts from the next boot" in r.stdout
     # Never a whole logind.conf: a file of that name in /etc hides /usr/lib/systemd/logind.conf.
     assert not (rig.root / "etc/systemd/logind.conf").exists()
     assert not (rig.root / "etc/systemd/logind.conf").is_symlink()
@@ -1050,7 +1051,7 @@ def test_uninstall_puts_the_earlier_ctrl_alt_del_link_back_byte_for_byte(rig):
     write(rig.root / CAD_LINK, "", 0o644)
     os.remove(rig.root / CAD_LINK)
     os.symlink(CAD_TARGET, rig.root / CAD_LINK)
-    assert rig.install().returncode == 0, rig.stderr
+    assert rig.install().returncode == 0
     assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
     assert rig.run("--uninstall").returncode == 0
     assert os.path.islink(rig.root / CAD_LINK)
@@ -1058,7 +1059,7 @@ def test_uninstall_puts_the_earlier_ctrl_alt_del_link_back_byte_for_byte(rig):
 
 
 def test_uninstall_removes_our_ctrl_alt_del_mask_when_there_was_none(rig):
-    assert rig.install().returncode == 0, rig.stderr
+    assert rig.install().returncode == 0
     assert os.readlink(rig.root / CAD_LINK) == "/dev/null"
     assert rig.run("--uninstall").returncode == 0
     assert not os.path.lexists(rig.root / CAD_LINK)
@@ -1083,7 +1084,7 @@ esac''' % (rig.stubs, rig.stubs))
 
 
 def test_logind_is_never_asked_for_a_restart_reload_or_kill(rig):
-    assert rig.install().returncode == 0, rig.stderr
+    assert rig.install().returncode == 0
     assert rig.run("--uninstall").returncode == 0
     for call in rig.calls():
         low = call.lower()

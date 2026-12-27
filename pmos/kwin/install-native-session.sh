@@ -557,8 +557,8 @@ put "$HERE/etc/pam.d/kde-smartcard" /etc/pam.d/kde-smartcard 644
 # systemd's built-in default then switches the phone off on a short press (see etc/logind-taos-phone.conf).
 put "$HERE/etc/logind-taos-phone.conf" /etc/systemd/logind.conf.d/50-taos-phone.conf 644
 # Mask ctrl-alt-del.target, recorded like every other file, so --uninstall brings back exactly what
-# was there. logind is never restarted, reloaded or killed: that can end the running session, so the
-# drop-in and the mask both count from the next boot.
+# was there. The mask counts from the daemon-reload below. logind is never restarted, reloaded or killed:
+# that can end the running session, so the drop-in counts from the next boot (said at the end).
 keep "/etc/systemd/system/ctrl-alt-del.target"
 ln -s /dev/null "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new"
 mv -f "$ROOT/etc/systemd/system/ctrl-alt-del.target.taos-new" "$ROOT/etc/systemd/system/ctrl-alt-del.target"
@@ -663,4 +663,5 @@ if [ -f "$ROOT$conf" ]; then
     done
 fi
 echo "installed the native session beside the kiosk; nothing was enabled or started"
+echo "the power key setting for logind counts from the next boot; logind was not restarted"
 echo "switch with: taos-session-mode native   undo this install with: $0 --uninstall"

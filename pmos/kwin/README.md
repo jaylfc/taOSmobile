@@ -228,7 +228,8 @@ The installer does not check that they load.
   image's setting completely, and systemd's built-in default then switches the phone off on a short press (the note in
   `pmos/kiosk/etc/sway-kiosk.conf` records a config that did just that). It also masks `ctrl-alt-del.target` with a link
   to `/dev/null`, recorded like every other file, so `--uninstall` brings back exactly what was there. logind is never
-  restarted, reloaded or killed, because that can end the running session: both changes count from the next boot. Stage 0:
+  restarted, reloaded or killed, because that can end the running session: the drop-in counts from the next boot, and the
+  installer says so. The mask counts at once, from the installer's own `daemon-reload`. Stage 0:
   nothing here is installed, enabled or started on a phone; it is tested against a fake root only.
 * The account must have uid 10000, the one `taos-mobile.service` runs as.
 * A running user manager of the account is told to reload its units. A `taos-screen-guard.service` in the account's
