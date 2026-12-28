@@ -319,6 +319,19 @@ SCREEN_UNIT=taos-screen.service
 enabled_word() { case $(systemctl is-enabled "$1" 2>/dev/null || true) in enabled | enabled-runtime | alias) return 0 ;; esac; return 1; }
 
 if [ "$UNINSTALL" = 1 ]; then
+    # `taos-screen-boot on` can switch the kiosk off in between the enabled_word
+    # check below and the removal of the screen files, and then the files are
+    # gone with the kiosk off: no screen at the next boot. So take the boot
+    # lock first, when there is a run folder to lock in. Only -n: busybox flock
+    # may not know -w. Hold it until the installer ends; never record or remove
+    # the lock file. No "$ROOT/run" folder (a --root prefix) means no lock.
+    if [ -d "$ROOT/run" ]; then
+        old_umask=$(umask)
+        umask 077
+        exec 8>"$ROOT/run/taos-screen-boot.lock"
+        umask "$old_umask"
+        flock -n 8 || die "a screen switch is running; try again"
+    fi
     # installed.list means the screen step is on the phone. Taking it away while the kiosk is off
     # leaves nothing to start a screen. A missing list, or an interrupted uninstall that already
     # renamed the list, still goes through to uninstall.

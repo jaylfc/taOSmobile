@@ -70,6 +70,13 @@ SETTING_UNIT = {
 }
 ON_WORDS = ("enabled", "enabled-runtime", "alias")
 TIMEOUT = 30
+# An install that did not finish leaves its journal (txn/undo) open; `on` then
+# refuses, because the next installer run would roll the files back without
+# switching the kiosk on again. A committed run has txn/done, which is fine.
+# `off` never refuses: it is the way back and must not depend on the journal.
+STATE_DIR = "/var/lib/taos-native-session"
+INSTALLED_LIST = STATE_DIR + "/installed.list"
+TXN_UNDO = STATE_DIR + "/txn/undo"
 # The lock of one whole on/off run. Its own file, not the one of
 # taos-screen-set: off is the way back and must not depend on that folder.
 # Never deleted; under() so TAOS_ROOT counts in tests.
@@ -259,6 +266,16 @@ def enable_then_disable(first, second):
 
 
 def cmd_on():
+    # An install that did not finish leaves program, unit and a valid setting
+    # in place with an open journal; `on` would pass, and the next installer
+    # run rolls the files back without switching the kiosk on again. So `on`
+    # refuses unless installed.list is a file AND txn/undo does not exist.
+    # txn/done is fine: that run is committed. `off` never refuses: it is the
+    # way back. This runs inside the lock, before any systemctl call.
+    if not os.path.exists(under(INSTALLED_LIST)) or os.path.exists(under(TXN_UNDO)):
+        print("taos-screen-boot: the install of the screen step is not "
+              "finished; nothing changed", file=sys.stderr)
+        return 1
     if not screen_present():
         print("taos-screen-boot: the screen step is not fully installed; "
               "nothing changed", file=sys.stderr)
@@ -281,12 +298,14 @@ def cmd_off():
 
 
 def main(argv):
-    bad = root_or_fail()
-    if bad is not None:
-        return bad
+    # Arguments first: a wrong call is exit 2 even when not root, so the usage
+    # never depends on the root check.
     if len(argv) != 1 or argv[0] not in ("on", "off", "status"):
         print("usage: taos-screen-boot on|off|status", file=sys.stderr)
         return 2
+    bad = root_or_fail()
+    if bad is not None:
+        return bad
     word = argv[0]
     if word == "status":
         answer = status()

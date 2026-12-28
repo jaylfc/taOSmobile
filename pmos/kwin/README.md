@@ -87,13 +87,19 @@ find only the second change on disk.
 (the shape of the lock in `taos-screen-set`: `O_NOFOLLOW`, `O_CLOEXEC`, mode 0600, 5 s limit), so
 two runs at once cannot leave no screen enabled. Not got in time: one line on stderr, exit 1, no
 systemctl call at all. `status` takes no lock. The lock file is never deleted.
+`--uninstall` takes the same lock before it checks the kiosk, so an `on` in between cannot remove
+the screen files while the kiosk is being switched off; a `--root` prefix without a `run` folder
+takes no lock.
 
 When both units are enabled `taos-screen-start` starts nothing and the kiosk comes up, so a power
 cut in the middle of a switch is harmless. A failing step stops there and says what is on now; it
 does not undo, because both on is the safe state. `on` refuses, and changes nothing, unless the
 screen step is really there: the unit file, `taos-screen-start` and `taos-screen-set` exist, the
 setting holds exactly one of `kiosk`, `native`, `native-once`, `status`, and the unit that setting
-names is loaded. Otherwise the next boot would be dark.
+names is loaded. Otherwise the next boot would be dark. `on` also refuses an install that did not
+finish: unless `installed.list` is a file and the journal `txn/undo` is absent, the next installer
+run would roll the files back without switching the kiosk on again; `off` never refuses, because it
+is the way back.
 
 It reads the printed word of `is-enabled`, never its exit code (a `static` unit exits 0 but is not
 enabled); the words that count as on are `enabled`, `enabled-runtime` and `alias`. It never passes

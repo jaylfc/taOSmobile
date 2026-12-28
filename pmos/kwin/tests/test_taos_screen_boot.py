@@ -37,8 +37,19 @@ for a in "$@"; do case "$a" in *.service) unit="$a" ;; esac; done
 # that word for that unit instead of the state file. It is used by the lock
 # round tests (the enable word, the re-read after the sync).
 word=""
+code=0
+have=0
 if [ -n "$TAOS_TEST_WORDS" ] && [ -f "$TAOS_TEST_WORDS/$1-$unit" ]; then
+    have=1
     word=$(cat "$TAOS_TEST_WORDS/$1-$unit")
+    # An optional second line gives the exit code that does not match the word
+    # (a `static` unit prints `static` and exits 0; a test can also pair a word
+    # with a non-matching code). An empty word file means systemctl gives no
+    # answer at all for this verb and unit.
+    code=0
+    if [ -s "$TAOS_TEST_WORDS/$1-$unit.code" ]; then
+        code=$(cat "$TAOS_TEST_WORDS/$1-$unit.code")
+    fi
 fi
 # A refuse file TAOS_TEST_REFUSE/<verb>-<unit> makes this verb exit 1 for this
 # unit, after the call is logged.
@@ -57,6 +68,7 @@ if [ -z "$word" ] && [ -n "$TAOS_TEST_ANSWERS" ]; then
     ans_file="$TAOS_TEST_ANSWERS/$1-$n-$unit"
     if [ -f "$ans_file" ]; then
         word=$(cat "$ans_file")
+        have=1
     fi
 fi
 case "$1" in
@@ -78,11 +90,8 @@ case "$1" in
             mv "$state_file.new" "$state_file"
         fi ;;
     is-enabled)
-        if [ -n "$word" ]; then
-            if [ "$word" = enabled ] || [ "$word" = enabled-runtime ] || [ "$word" = alias ]; then
-                echo "$word"; exit 0
-            fi
-            echo "$word"; exit 1
+        if [ "$have" = 1 ]; then
+            printf '%s\n' "$word"; exit "$code"
         fi
         if grep -qx "$unit enabled" "$state_file" 2>/dev/null; then
             echo enabled; exit 0
@@ -119,6 +128,10 @@ class Rig:
             (self.root / "usr/local/bin/taos-screen-set").write_text("#!/bin/sh\n")
         if screen is not None:
             (self.root / "var/lib/taos/screen").write_text(screen + "\n")
+        # `on` refuses unless the install finished: installed.list is a file and
+        # txn/undo does not exist. The Rig is a finished install by default.
+        (self.root / "var/lib/taos-native-session").mkdir(parents=True)
+        (self.root / "var/lib/taos-native-session/installed.list").write_text("")
         self.state = tmp_path / "unit.state"
         self.systemctl_log = tmp_path / "systemctl.log"
         self.loaddir = tmp_path / "loaddir"
@@ -187,11 +200,6 @@ class Rig:
 def set_state(rig, *units):
     """Put the stub systemctl into a given enabled state."""
     rig.state.write_text("".join("%s enabled\n" % u for u in units))
-
-
-@pytest.fixture
-def rig(tmp_path):
-    return Rig
 
 
 # 1. on from kiosk: screen on, kiosk off; the log shows enable before disable.
@@ -360,7 +368,11 @@ def test_no_call_uses_now_start_stop_restart_or_isolate(tmp_path):
                            ("off", ("taos-screen.service",))):
         r = Rig(tmp_path / command, screen="kiosk" if command == "on" else "native")
         set_state(r, *start)
-        r.run(command)
+        done = r.run(command)
+        # A run that refuses early would leave an empty log and pass this test
+        # with nothing to check, so the run itself must succeed.
+        assert done.returncode == 0, (command, done.stderr)
+        assert r.calls(), (command, "no systemctl call was logged at all")
         for call in r.calls():
             words = call.split()
             assert words and words[0] in allowed, (
@@ -444,6 +456,9 @@ def test_status_with_no_answer_from_systemctl_is_an_error(tmp_path):
     assert done.returncode == 1
     assert done.stdout == ""
     assert done.stderr.strip() != ""
+    # The error text says systemctl gave no answer; it must never claim none.
+    assert "systemctl gave no answer" in done.stderr
+    assert "none" not in done.stderr
 
 
 # Item 5: a damaged setting file (not valid UTF-8) is refused with the same
@@ -600,3 +615,165 @@ def test_status_answers_while_the_lock_is_held(tmp_path):
         os.close(fd)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "off"
+
+
+# Additions from 16928 (h-k) and 16929 (l-n), one more commit on top of 556f96b.
+
+
+# h. The error texts inside enable_then_disable: when systemctl gives no word
+# for a unit, the text says "systemctl gave no answer" and never claims none.
+# Enable fails and is-enabled gives no word for either unit (so status() is
+# None and on_now_text() falls back): exit 1, that text, no "none".
+@needs_no_root
+def test_a_failing_enable_with_no_answer_says_no_answer_not_none(tmp_path):
+    r = Rig(tmp_path / "enable", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    # The enable of the screen unit fails, and is-enabled gives no word at all
+    # for either unit: the stub prints nothing and exits 1 for both.
+    (r.refuse / "enable-taos-screen.service").write_text("")
+    for unit in ("taos-screen.service", "taos-kiosk.service"):
+        (r.words / ("is-enabled-" + unit)).write_text("")
+        (r.words / ("is-enabled-" + unit + ".code")).write_text("1\n")
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert "systemctl gave no answer" in done.stderr, done.stderr
+    assert "none" not in done.stderr, done.stderr
+    assert "disable" not in " ".join(r.enable_disable_calls())
+
+
+# h, second half: a failing disable whose read-back gives no word says the same.
+@needs_no_root
+def test_a_failing_disable_with_no_answer_says_no_answer_not_none(tmp_path):
+    r = Rig(tmp_path / "disable", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    # The disable of the kiosk unit fails, and is-enabled gives no word for
+    # either unit afterwards: the fallback of on_now_text() must answer.
+    (r.refuse / "disable-taos-kiosk.service").write_text("")
+    for unit in ("taos-screen.service", "taos-kiosk.service"):
+        (r.words / ("is-enabled-" + unit)).write_text("")
+        (r.words / ("is-enabled-" + unit + ".code")).write_text("1\n")
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert "systemctl gave no answer" in done.stderr, done.stderr
+    assert "none" not in done.stderr, done.stderr
+
+
+# k. Arguments are checked before the root check: a wrong call gives exit 2
+# also when not root. One test, no TAOS_ROOT at all: no argument is 2, `on` is
+# 1 (the root check decides a valid call).
+@needs_no_root
+def test_arguments_are_checked_before_the_root_check(tmp_path):
+    r = Rig(tmp_path / "args")
+    e = r.env(TAOS_ROOT=None)
+
+    def run_no_root(*args):
+        return subprocess.run([str(SCRIPT), *args], env=e, capture_output=True,
+                              text=True, timeout=60)
+
+    no_arg = run_no_root()
+    assert no_arg.returncode == 2, (no_arg.returncode, no_arg.stderr)
+    bad_word = run_no_root("banana")
+    assert bad_word.returncode == 2, (bad_word.returncode, bad_word.stderr)
+    two_args = run_no_root("on", "off")
+    assert two_args.returncode == 2, (two_args.returncode, two_args.stderr)
+    # A valid argument gets past the argument check to the root check: 1.
+    done = run_no_root("on")
+    assert done.returncode == 1, (done.returncode, done.stderr)
+
+
+# m. `on` refuses an install that did not finish: installed.list missing, or
+# txn/undo present. `off` works in all three (it is the way back).
+@needs_no_root
+def test_on_refuses_an_unfinished_install(tmp_path):
+    # No installed.list: `on` refuses, the systemctl log stays empty.
+    r = Rig(tmp_path / "nolist", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.root / "var/lib/taos-native-session/installed.list").unlink()
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert "the install of the screen step is not finished" in done.stderr
+    assert r.calls() == [], r.calls()
+    # An open journal (txn/undo): the same refusal.
+    r = Rig(tmp_path / "undo", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.root / "var/lib/taos-native-session/txn").mkdir()
+    (r.root / "var/lib/taos-native-session/txn/undo").write_text("gone\t/etc/x\t.\n")
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert "the install of the screen step is not finished" in done.stderr
+    assert r.calls() == [], r.calls()
+    # txn/done only: that run is committed, `on` works.
+    r = Rig(tmp_path / "done", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.root / "var/lib/taos-native-session/txn").mkdir()
+    (r.root / "var/lib/taos-native-session/txn/done").write_text("")
+    done = r.run("on")
+    assert done.returncode == 0, done.stderr
+    assert r.enable_disable_calls() == [
+        "enable taos-screen.service", "disable taos-kiosk.service"]
+
+
+# m, the way back: `off` works in all three states of the install.
+@needs_no_root
+def test_off_works_with_any_install_state(tmp_path):
+    ns_dir = "var/lib/taos-native-session"
+
+    def drop_list(r):
+        (r.root / ns_dir / "installed.list").unlink()
+
+    def open_journal(r, name):
+        (r.root / ns_dir / "txn").mkdir()
+        (r.root / ns_dir / "txn" / name).write_text("gone\t/etc/x\t.\n")
+
+    for name, prepare in (
+            ("nolist", drop_list),
+            ("undo", lambda r: open_journal(r, "undo")),
+            ("done", lambda r: open_journal(r, "done"))):
+        r = Rig(tmp_path / name, screen="native")
+        set_state(r, "taos-screen.service")
+        prepare(r)
+        done = r.run("off")
+        assert done.returncode == 0, (name, done.stderr)
+        assert r.enable_disable_calls() == [
+            "enable taos-kiosk.service", "disable taos-screen.service"]
+
+
+# n. The stub prints a word of the test's choice with a non-matching exit code.
+# `static` (exit 0) for the first unit after the enable: not exactly enabled,
+# exit 1, no disable call.
+@needs_no_root
+def test_a_static_first_unit_after_enable_is_refused(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.words / "is-enabled-taos-screen.service").write_text("static\n")
+    (r.words / "is-enabled-taos-screen.service.code").write_text("0\n")
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert r.enable_disable_calls() == ["enable taos-screen.service"], (
+        r.enable_disable_calls())
+    assert done.stderr.strip() != ""
+
+
+# n. status reads the word, not the exit code: `static` for both is none, and
+# `alias` for the screen unit with `disabled` for the kiosk is on.
+@needs_no_root
+def test_status_reads_the_word_not_the_exit_code(tmp_path):
+    r = Rig(tmp_path / "static", screen="kiosk")
+    set_state(r)
+    (r.words / "is-enabled-taos-screen.service").write_text("static\n")
+    (r.words / "is-enabled-taos-screen.service.code").write_text("0\n")
+    (r.words / "is-enabled-taos-kiosk.service").write_text("static\n")
+    (r.words / "is-enabled-taos-kiosk.service.code").write_text("0\n")
+    done = r.run("status")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "none"
+
+    r = Rig(tmp_path / "alias", screen="kiosk")
+    set_state(r)
+    (r.words / "is-enabled-taos-screen.service").write_text("alias\n")
+    (r.words / "is-enabled-taos-screen.service.code").write_text("0\n")
+    (r.words / "is-enabled-taos-kiosk.service").write_text("disabled\n")
+    (r.words / "is-enabled-taos-kiosk.service.code").write_text("1\n")
+    done = r.run("status")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "on"
