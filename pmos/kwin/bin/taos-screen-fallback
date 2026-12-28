@@ -27,10 +27,18 @@ prints `loaded`. No answer from systemctl counts as not installed.
 In BOTH rows without the kiosk it first runs `systemctl --no-block stop
 taos-mobile.service`: a session that HANGS is stopped today only because the
 kiosk starts over it (Conflicts=), and without that it would go on with a lit
-panel. It also stops the screen guard, which runs under the person's user
-manager and is not in the session's scope, so it would go on for as long as
-any login of that account exists. The uid is read from User= of
-taos-mobile.service, not written down twice.
+panel. A stop that fails is logged with its exit code and the run goes on. It
+also stops the screen guard, which runs under the person's user manager and is
+not in the session's scope, so it would go on for as long as any login of that
+account exists. The uid is read from User= of taos-mobile.service, not written
+down twice; when User= is missing, unreadable or not a number it still uses
+10000, but logs one line that says so. The guard is stopped only when the
+person's user manager (user@<uid>.service) is up: `inactive` or `failed` means
+no guard runs and a stop could start one, so the guard stop is skipped with no
+log line; every other answer, and no answer, stops the guard as now. A --no-block
+stop or start only queues a job, so it is limited to 10 s. If everything
+hangs up to its limit, the log lines too, a run takes about 111 s; the unit ends
+it at 120 s (TimeoutStartSec=120).
 
 It never starts taos-mobile.service (no loop) and never writes the setting.
 When the chosen start fails: log it, exit 1, and start nothing else.
@@ -60,6 +68,12 @@ taos-status is active or starting:
     - still On: write 4 to bl_power of the backlight, log "the panel could
       not be switched off", exit 1. Every way out logs its line, whether or
       not a write went through (the log must never hang on a write).
+
+The dark row logs around the panel switch: BEFORE it, one line that the native
+session failed, no status page is installed, repair over ssh or USB (the CI
+script waits for "no status page is installed"); AFTER go_dark() returned 0,
+"the screen is dark"; after 1, go_dark()'s own line says why. The old combined
+"the screen stays dark" line is gone.
 
 When another screen unit is up or starting, the panel is left alone: one log
 line that names the unit, exit 0. When systemctl gives no answer for one of
@@ -93,7 +107,10 @@ STATUS_UNIT = "taos-status.service"
 PLASMA_UNIT = "plasma-mobile.service"
 GUARD_UNIT = "taos-screen-guard.service"
 QUERY_TIMEOUT = 5
-STOP_TIMEOUT = 30
+# A --no-block stop or start only queues a job; it does not wait for it, so the
+# limit is short. All limits together, the log lines too, are about 111 s (the sum
+# is in the test); the unit ends the run at 120 s.
+STOP_TIMEOUT = 10
 SETTLE_TIMEOUT = 30
 GUARD_TIMEOUT = 5
 LOG_TIMEOUT = 5
@@ -243,7 +260,8 @@ def status_installed():
 
 def session_uid():
     """The uid the session runs as, read from User= of taos-mobile.service. Not
-    written down twice. Falls back to 10000 when the file cannot be read."""
+    written down twice. When User= is missing, unreadable or not a number, it
+    still uses 10000, but logs one line that says so (tsk-lnhst2 point 4)."""
     try:
         with open(unit_file(), "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -251,9 +269,42 @@ def session_uid():
                     word = line.split("=", 1)[1].strip()
                     if word.isdigit():
                         return word
+                    break
     except OSError:
         pass
+    # Missing, unreadable or not a number: use 10000, and say so.
+    _log("could not read User= from taos-mobile.service, using 10000")
     return "10000"
+
+
+def user_manager_up(uid):
+    """True when the person's user manager (user@<uid>.service) is up or coming
+    up. First ask is-active user@<uid>.service (5 s). `inactive` or `failed`:
+    False, and the caller skips the guard stop, because without that manager no
+    guard runs and a stop could start a manager. Every other answer, and no
+    answer: True, stop the guard as now (tsk-lnhst2 point 3)."""
+    word = _output(["systemctl", "is-active", "user@%s.service" % uid],
+                   GUARD_TIMEOUT)
+    return word not in ("inactive", "failed")
+
+
+def stop_session_and_guard():
+    """Stop the hung session and the screen guard. Both rows without the kiosk do
+    this first. A session stop that fails is logged with its exit code and the
+    run goes on (tsk-lnhst2 point 2). The guard is stopped only when the person's
+    user manager is up (point 3); a guard stop that fails is only logged."""
+    code = _run(["systemctl", "--no-block", "stop", MOBILE_UNIT], STOP_TIMEOUT)
+    if code != 0:
+        _log("could not stop taos-mobile.service (%d); going on" % code)
+    uid = session_uid()
+    if not user_manager_up(uid):
+        # The user manager is not up: no guard runs under it, and a stop could
+        # start one. Skip the guard stop, no log line about a failure.
+        return
+    code = _run(["systemctl", "--user", "--machine=%s@.host" % uid,
+                 "stop", GUARD_UNIT], GUARD_TIMEOUT)
+    if code != 0:
+        _log("could not stop the screen guard (%d); it goes on for now" % code)
 
 
 def up_unit():
@@ -267,17 +318,6 @@ def up_unit():
         if word in UP_STATES:
             return unit
     return None
-
-
-def stop_session_and_guard():
-    """Stop the hung session and the screen guard. Both rows without the kiosk do
-    this first. A guard stop that fails is only logged."""
-    _run(["systemctl", "--no-block", "stop", MOBILE_UNIT], STOP_TIMEOUT)
-    uid = session_uid()
-    code = _run(["systemctl", "--user", "--machine=%s@.host" % uid,
-                 "stop", GUARD_UNIT], GUARD_TIMEOUT)
-    if code != 0:
-        _log("could not stop the screen guard (%d); it goes on for now" % code)
 
 
 def wait_for_session_settled():
@@ -439,9 +479,17 @@ def main():
         # line that names it, exit 0.
         _log("%s is up; the panel is left alone" % up)
         return 0
+    # Before the panel is switched off: the failure, no status page, repair line.
+    # (The CI script waits for "no status page is installed": keep those words.)
     _log("the native session failed, no status page is installed, "
-         "the screen stays dark, repair over ssh or USB")
-    return go_dark()
+         "repair over ssh or USB")
+    code = go_dark()
+    if code == 0:
+        # go_dark() returned 0: the screen is dark.
+        _log("the screen is dark")
+    # After 1, go_dark() already logged its own line that says why (the panel
+    # could not be switched off, or the panel state could not be read).
+    return code
 
 
 if __name__ == "__main__":
