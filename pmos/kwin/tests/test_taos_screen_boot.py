@@ -693,6 +693,11 @@ def test_on_refuses_an_unfinished_install(tmp_path):
     assert done.returncode == 1, done.stderr
     assert "the install of the screen step is not finished" in done.stderr
     assert r.calls() == [], r.calls()
+    # A folder of that name is not the list either.
+    (r.root / "var/lib/taos-native-session/installed.list").mkdir()
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert r.calls() == [], r.calls()
     # An open journal (txn/undo): the same refusal.
     r = Rig(tmp_path / "undo", screen="kiosk")
     set_state(r, "taos-kiosk.service")

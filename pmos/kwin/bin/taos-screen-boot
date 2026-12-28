@@ -137,8 +137,8 @@ def lock():
         except OSError:
             if time.monotonic() >= deadline:
                 os.close(fd)
-                print("taos-screen-boot: another taos-screen-boot holds the "
-                      "lock; try again", file=sys.stderr)
+                print("taos-screen-boot: another screen switch or an uninstall "
+                      "is running; try again", file=sys.stderr)
                 return None
             time.sleep(LOCK_RETRY)
 
@@ -161,10 +161,6 @@ def is_enabled_word(unit):
     """
     _code, word = systemctl(["is-enabled", unit])
     return word
-
-
-def is_on(unit):
-    return is_enabled_word(unit) in ON_WORDS
 
 
 def load_state(unit):
@@ -272,7 +268,7 @@ def cmd_on():
     # refuses unless installed.list is a file AND txn/undo does not exist.
     # txn/done is fine: that run is committed. `off` never refuses: it is the
     # way back. This runs inside the lock, before any systemctl call.
-    if not os.path.exists(under(INSTALLED_LIST)) or os.path.exists(under(TXN_UNDO)):
+    if not os.path.isfile(under(INSTALLED_LIST)) or os.path.exists(under(TXN_UNDO)):
         print("taos-screen-boot: the install of the screen step is not "
               "finished; nothing changed", file=sys.stderr)
         return 1

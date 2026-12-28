@@ -87,8 +87,8 @@ find only the second change on disk.
 (the shape of the lock in `taos-screen-set`: `O_NOFOLLOW`, `O_CLOEXEC`, mode 0600, 5 s limit), so
 two runs at once cannot leave no screen enabled. Not got in time: one line on stderr, exit 1, no
 systemctl call at all. `status` takes no lock. The lock file is never deleted.
-`--uninstall` takes the same lock before it checks the kiosk, so an `on` in between cannot remove
-the screen files while the kiosk is being switched off; a `--root` prefix without a `run` folder
+`--uninstall` takes the same lock before it checks the kiosk, so no `on` can switch the kiosk
+off while the screen files are being removed; a `--root` prefix without a `run` folder
 takes no lock.
 
 When both units are enabled `taos-screen-start` starts nothing and the kiosk comes up, so a power
