@@ -695,11 +695,11 @@ class TestNoPanel:
             r.bl_power.chmod(0o644)
 
 
-# ---- the numeric overrides count as root too (item 5) ------------------------------------------
+# ---- the numeric overrides count only when not root (item 5) -----------------------------------
 class TestOverrideRule:
     """The docstring says all TAOS_SCREEN_FALLBACK_* count only when not root.
-    The number ones (tries, retry, query, settle) count as root too. Same rule
-    for all. The tests run as a normal user, so this checks the code reads the
+    The number ones (tries, retry, query, settle) once counted as root too. Same rule
+    for all now. The tests run as a normal user, so this checks the code reads the
     same way for paths and numbers: the numeric getters gate on euid."""
 
     def test_numeric_getters_gate_on_euid(self):

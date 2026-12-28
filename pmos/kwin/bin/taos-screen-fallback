@@ -55,7 +55,6 @@ taos-status is active or starting:
       panel_state() in taos-screen-guard (writeback and disconnected ones are
       not panels): "on", "off" or None (no panel whose dpms can be read);
       5 tries, 1 s apart, until it no longer says On;
-    - no panel to read: exit 0, as if dark;
     - none can be read after the tries: write bl_power too, log that the
       panel state could not be read, exit 1;
     - still On: write 4 to bl_power of the backlight, log "the panel could
@@ -75,9 +74,9 @@ Every systemctl question is limited to 5 s: the unit is killed at 120 s
 without a log line.
 
 TAOS_SCREEN_FILE and the TAOS_SCREEN_FALLBACK_* overrides change the paths and
-the numbers for tests. The paths count ONLY when the program does not run as
-root (euid not 0); the numbers (tries, retry, query, settle) count as root
-too, same rule for all.
+the numbers (tries, retry, query, settle) for tests. All of them count ONLY
+when the program does not run as root (euid not 0). As root the fixed paths and
+numbers are used.
 """
 from __future__ import annotations
 

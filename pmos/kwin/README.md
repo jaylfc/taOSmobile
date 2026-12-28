@@ -112,8 +112,8 @@ writes nothing, exit 1. When another screen unit is up or starting, the panel is
 log line that names the unit, exit 0. It never writes `brightness`: that would stay for the next
 session. Which of the two ways works on this phone is not known; it is proven in the forced
 failure on the real phone (tsk-hyipxi). The `TAOS_SCREEN_FALLBACK_*` overrides change the paths
-and the numbers for tests; the paths count only when the program does not run as root, the
-numbers (tries, retry, query, settle) count as root too, same rule for all. Every systemctl
+and the numbers (tries, retry, query, settle) for tests; all of them count only when the program
+does not run as root. Every systemctl
 question is limited to 5 s, and the unit is killed at 120 s (`TimeoutStartSec=120`), so a
 question can never end the unit without a log line.
 
