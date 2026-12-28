@@ -307,17 +307,22 @@ class TestKioskEnabled:
 
 @needs_no_root
 class TestSystemctlFailure:
-    """A start that fails is a fault (exit 1), but the phone still gets the kiosk."""
+    """A start that fails is a fault (exit 1). For native and status the way back
+    is the fallback, not the kiosk: the setting says native is the phone's normal
+    screen, so the fallback decides (tsk-7hzida). For native-once and kiosk the
+    kiosk still comes back."""
 
     @pytest.mark.parametrize("value,unit", [
         ("native", "taos-mobile.service"), ("status", "taos-status.service")])
-    def test_unit_missing_is_kiosk(self, tmp_path, value, unit):
-        # systemctl exits 5 for a unit that is not installed.
+    def test_unit_missing_asks_the_fallback(self, tmp_path, value, unit):
+        # systemctl exits 5 for a unit that is not installed. The fallback is
+        # asked instead of the kiosk, and never the kiosk.
         r = Rig(tmp_path, screen=value + "\n")
         done = r.run(TAOS_TEST_START_FAIL=5, TAOS_TEST_START_FAIL_UNIT=unit)
         assert done.returncode == 1
         assert r.starts() == ["--no-block start " + unit,
-                              "--no-block start taos-kiosk.service"]
+                              "--no-block start taos-screen-fallback.service"]
+        assert not [c for c in r.starts() if "taos-kiosk.service" in c]
 
     def test_kiosk_fails_is_asked_once(self, tmp_path):
         r = Rig(tmp_path, screen="kiosk\n")

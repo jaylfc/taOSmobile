@@ -26,9 +26,12 @@ def unit(name="taos-mobile"):
     return c
 
 
-def test_unit_gives_the_kiosk_back_and_never_starts_at_boot():
+def test_unit_gives_the_screen_step_back_and_never_starts_at_boot():
+    # tsk-7hzida: the way back is the fallback, not the kiosk. The fallback reads
+    # the setting and starts the kiosk for a trial, or a status page for native.
     u = unit()
-    assert u["Unit"]["OnFailure"] == "taos-kiosk.service"
+    assert u["Unit"]["OnFailure"] == "taos-screen-fallback.service"
+    assert "taos-kiosk.service" not in u["Unit"]["OnFailure"]
     assert set(u["Unit"]["Conflicts"].split()) == {"taos-kiosk.service", "plasma-mobile.service", "getty@tty1.service"}
     assert u["Service"]["Restart"] == "no"
     assert not u.has_section("Install")
@@ -48,9 +51,11 @@ def test_only_the_session_opens_a_login():
     assert not [k for k in ready if k.startswith(("PAM", "TTY", "Standard", "Utmp"))]
 
 
-def test_ready_check_brings_the_kiosk_back_but_not_on_top_of_a_switch():
+def test_ready_check_brings_the_screen_step_back_but_not_on_top_of_a_switch():
+    # tsk-7hzida: OnFailure names the fallback, not the kiosk.
     u, s = unit("taos-mobile-ready"), unit("taos-mobile-ready")["Service"]
-    assert u["Unit"]["OnFailure"] == "taos-kiosk.service"
+    assert u["Unit"]["OnFailure"] == "taos-screen-fallback.service"
+    assert "taos-kiosk.service" not in u["Unit"]["OnFailure"]
     assert u["Unit"]["After"] == u["Unit"]["PartOf"] == "taos-mobile.service"
     assert u["Unit"]["Conflicts"] == unit()["Unit"]["Conflicts"]
     assert u["Unit"]["StartLimitIntervalSec"] == "0"

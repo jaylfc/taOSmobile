@@ -21,8 +21,10 @@ the setting says: asking twice for the kiosk is still one screen.
 
 `--no-block` is needed: a blocking start inside a unit that the boot waits for can
 hang the boot. A `systemctl start` that fails (a unit that is not installed) is a
-fault: it is logged, the kiosk is started so that the phone is never without a
-screen, and the exit is 1.
+fault: it is logged and the exit is 1. For native and status the way back is
+taos-screen-fallback.service, which reads the setting and decides (tsk-7hzida).
+For native-once and kiosk the kiosk is started instead, so that the phone is never
+without a screen; the default for a missing setting changes later, in tsk-hyipxi.
 
 TAOS_SCREEN_FILE changes the path for tests and counts ONLY when the program does
 not run as root (euid not 0). As root the path is always /var/lib/taos/screen.
@@ -37,6 +39,7 @@ FIXED = "/var/lib/taos/screen"
 UNITS = {"kiosk": "taos-kiosk.service", "native": "taos-mobile.service",
          "status": "taos-status.service"}
 KIOSK_UNIT = "taos-kiosk.service"
+FALLBACK_UNIT = "taos-screen-fallback.service"
 # What `systemctl is-enabled` prints when something starts the unit at boot. The
 # exit code is no use here: it is 0 for "static" too.
 ENABLED = ("enabled", "enabled-runtime", "alias")
@@ -137,8 +140,10 @@ def main():
              "(graphical.target starts the kiosk already)")
         return 1
 
-    if word == "native-once":
+    trial = word == "native-once"
+    if trial:
         # The set runs first, and the file is read back before anything starts.
+        # native-once is a trial: a failed start still brings the kiosk.
         word = "native"
         if _run(["taos-screen-set", "kiosk"], SET_TIMEOUT) != 0:
             _log("taos-screen-set kiosk failed; starting the kiosk")
@@ -149,9 +154,18 @@ def main():
 
     if _start(UNITS[word]):
         return 0
-    if word != "kiosk":
+    if word == "kiosk":
+        return 1  # the kiosk itself failed: asked once, no second screen
+    if trial:
+        # native-once is a trial: the kiosk still comes back (tsk-7hzida keeps
+        # this; only native and status go to the fallback).
         _log("starting the kiosk instead")
         _start(KIOSK_UNIT)
+    else:
+        # native or status: the setting says this is the phone's normal screen,
+        # so the fallback decides the way back, not the kiosk.
+        _log("starting %s instead" % FALLBACK_UNIT)
+        _start(FALLBACK_UNIT)
     return 1
 
 

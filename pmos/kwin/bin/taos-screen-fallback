@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""taos-screen-fallback: the way back that is not always the kiosk.
+
+    (no arguments)
+
+"Native only, no kiosk fallback on phone" (Jay 12-27). Today every failure of
+the native session starts the kiosk. Trials must still go back to the kiosk.
+The screen setting already tells the two apart: during a start by hand and
+during `native-once` it says `kiosk` (taos-screen-start writes `kiosk` BEFORE
+it starts native). It says `native` only when native is the phone's normal
+screen.
+
+This reads the screen setting and starts at most one unit with
+`systemctl --no-block start`:
+
+    kiosk, native-once, missing, empty, unreadable, unknown
+        -> taos-kiosk.service
+    native or status, and taos-status.service is installed
+        -> taos-status.service
+    native or status, and it is not installed
+        -> starts NOTHING, switches the panel off (dark must be dark), logs one
+           line, exit 0
+
+Installed means `systemctl show -p LoadState --value taos-status.service`
+prints `loaded`. No answer from systemctl counts as not installed.
+
+In BOTH rows without the kiosk it first runs `systemctl --no-block stop
+taos-mobile.service`: a session that HANGS is stopped today only because the
+kiosk starts over it (Conflicts=), and without that it would go on with a lit
+panel. It also stops the screen guard, which runs under the person's user
+manager and is not in the session's scope, so it would go on for as long as
+any login of that account exists. The uid is read from User= of
+taos-mobile.service, not written down twice.
+
+It never starts taos-mobile.service (no loop) and never writes the setting.
+When the chosen start fails: log it, exit 1, and start nothing else.
+
+DARK MUST BE DARK (OLED), only in the row without a status page. After the
+stop it waits until taos-mobile.service is neither active nor deactivating (at
+most 30 s; its own limit is 20 s): switched off earlier, the panel comes back
+when KWin gives up the display and the text console takes over. Then, only
+when none of taos-mobile, taos-kiosk, plasma-mobile and taos-status is active
+or starting:
+
+    - tell the console on /dev/tty1 to go dark by itself after a minute
+      (ESC [ 9 ; 1 ]), because a key press lights a dark console again;
+    - write 4 to /sys/class/graphics/fb0/blank;
+    - read the dpms file of every connected real panel, the same rule as
+      panel_state() in taos-screen-guard (writeback and disconnected ones are
+      not panels); 5 tries, 1 s apart, until it no longer says On;
+    - still On: write 4 to bl_power of the backlight, log "the panel could not
+      be switched off", exit 1.
+
+Never write brightness: that would stay for the next session. Which of the two
+ways works on this phone is NOT known; it is proven in the forced failure on
+the real phone (tsk-hyipxi).
+
+TAOS_SCREEN_FILE and the TAOS_SCREEN_FALLBACK_* overrides change the paths for
+tests and count ONLY when the program does not run as root (euid not 0). As
+root the paths are always the fixed ones.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import subprocess
+import sys
+import time
+
+FIXED = "/var/lib/taos/screen"
+MOBILE_UNIT = "taos-mobile.service"
+KIOSK_UNIT = "taos-kiosk.service"
+STATUS_UNIT = "taos-status.service"
+PLASMA_UNIT = "plasma-mobile.service"
+GUARD_UNIT = "taos-screen-guard.service"
+FALLBACK_TIMEOUT = 30
+STOP_TIMEOUT = 30
+SETTLE_TIMEOUT = 30
+GUARD_TIMEOUT = 5
+LOG_TIMEOUT = 5
+PANEL_TRIES = 5
+PANEL_RETRY = 1
+
+# The words that mean a unit is up or coming up.
+UP_STATES = ("active", "activating", "starting", "reloading", "deactivating")
+
+
+def _override(name, fixed):
+    """An override path, only when the program does not run as root."""
+    if os.geteuid() == 0:
+        return fixed
+    val = os.environ.get(name)
+    return val if val else fixed
+
+
+def screen_file():
+    return _override("TAOS_SCREEN_FILE", FIXED)
+
+
+def console_file():
+    return _override("TAOS_SCREEN_FALLBACK_CONSOLE", "/dev/tty1")
+
+
+def fb_blank_file():
+    return _override("TAOS_SCREEN_FALLBACK_FB_BLANK", "/sys/class/graphics/fb0/blank")
+
+
+def dpms_glob():
+    return _override("TAOS_SCREEN_FALLBACK_DPMS_GLOB", "/sys/class/drm/*/dpms")
+
+
+def blpower_glob():
+    return _override("TAOS_SCREEN_FALLBACK_BLPOWER_GLOB",
+                     "/sys/class/backlight/*/bl_power")
+
+
+def unit_file():
+    return _override("TAOS_SCREEN_FALLBACK_UNIT",
+                     "/etc/systemd/system/" + MOBILE_UNIT)
+
+
+def _env_int(name, default):
+    val = os.environ.get(name)
+    try:
+        return int(val) if val else default
+    except ValueError:
+        return default
+
+
+def panel_tries():
+    return _env_int("TAOS_SCREEN_FALLBACK_PANEL_TRIES", PANEL_TRIES)
+
+
+def panel_retry():
+    """Seconds between panel reads. A float so tests can keep it short but real,
+    which gives a stand-in panel time to turn off between reads."""
+    val = os.environ.get("TAOS_SCREEN_FALLBACK_PANEL_RETRY")
+    try:
+        return float(val) if val else float(PANEL_RETRY)
+    except ValueError:
+        return float(PANEL_RETRY)
+
+
+def query_timeout():
+    """The limit for one systemctl question. Tests make it short."""
+    return _env_int("TAOS_SCREEN_FALLBACK_QUERY", FALLBACK_TIMEOUT)
+
+
+def settle_timeout():
+    """The limit for waiting the session down. Tests make it short."""
+    return _env_int("TAOS_SCREEN_FALLBACK_SETTLE", SETTLE_TIMEOUT)
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+
+
+def _log(message):
+    """Log one line. A logger that cannot run or hangs is reported, not fatal."""
+    try:
+        subprocess.run(["logger", "-t", "taos-screen", message],
+                       timeout=LOG_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-fallback: could not log: %s" % exc, file=sys.stderr)
+
+
+def _read(path):
+    """The screen setting: "ok" plus the stripped word, or "missing" or
+    "unreadable" with no word."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return "ok", handle.read().strip()
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError:
+        return "unreadable", ""
+
+
+def _run(argv, timeout):
+    """Run one command. Returns its exit code; a command that cannot run or hangs
+    is reported and read as exit 1."""
+    try:
+        done = subprocess.run(argv, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-fallback: %s: %s" % (" ".join(argv), exc),
+              file=sys.stderr)
+        return 1
+    return done.returncode
+
+
+def _output(argv, timeout):
+    """Run one command and return its stripped stdout, or None when it cannot
+    run, hangs, or gives no answer."""
+    try:
+        done = subprocess.run(argv, stdout=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("taos-screen-fallback: %s: %s" % (" ".join(argv), exc),
+              file=sys.stderr)
+        return None
+    word = done.stdout.decode("utf-8", "replace").strip()
+    return word or None
+
+
+def status_installed():
+    """True only when LoadState of taos-status.service is exactly `loaded`. No
+    answer counts as not installed."""
+    word = _output(["systemctl", "show", "-p", "LoadState", "--value",
+                    STATUS_UNIT], query_timeout())
+    return word == "loaded"
+
+
+def session_uid():
+    """The uid the session runs as, read from User= of taos-mobile.service. Not
+    written down twice. Falls back to 10000 when the file cannot be read."""
+    try:
+        with open(unit_file(), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("User="):
+                    word = line.split("=", 1)[1].strip()
+                    if word.isdigit():
+                        return word
+    except OSError:
+        pass
+    return "10000"
+
+
+def is_unit_state(unit, *words):
+    """True when `systemctl is-active <unit>` prints one of words."""
+    word = _output(["systemctl", "is-active", unit], FALLBACK_TIMEOUT)
+    return word in words if word else False
+
+
+def any_up():
+    """True when any of the four screen units is active or starting."""
+    for unit in (MOBILE_UNIT, KIOSK_UNIT, PLASMA_UNIT, STATUS_UNIT):
+        word = _output(["systemctl", "is-active", unit], query_timeout())
+        if word in UP_STATES:
+            return True
+    return False
+
+
+def stop_session_and_guard():
+    """Stop the hung session and the screen guard. Both rows without the kiosk do
+    this first. A guard stop that fails is only logged."""
+    _run(["systemctl", "--no-block", "stop", MOBILE_UNIT], STOP_TIMEOUT)
+    uid = session_uid()
+    code = _run(["systemctl", "--user", "--machine=%s@.host" % uid,
+                 "stop", GUARD_UNIT], GUARD_TIMEOUT)
+    if code != 0:
+        _log("could not stop the screen guard (%d); it goes on for now" % code)
+
+
+def wait_for_session_settled():
+    """Wait until taos-mobile.service is neither active nor deactivating, at most
+    settle_timeout() seconds. Switched off earlier, the panel comes back when
+    KWin gives up the display and the text console takes over."""
+    deadline = time.monotonic() + settle_timeout()
+    while time.monotonic() < deadline:
+        word = _output(["systemctl", "is-active", MOBILE_UNIT], query_timeout())
+        if word not in ("active", "deactivating"):
+            return True
+        _sleep(1)
+    return False
+
+
+def _is_panel(node):
+    """False for a DRM connector that is no screen: Writeback, or nothing
+    connected. The same rule as panel_state() in taos-screen-guard."""
+    if "Writeback" in os.path.basename(node):
+        return False
+    try:
+        with open(os.path.join(node, "status")) as f:
+            return f.read().strip() != "disconnected"
+    except OSError:
+        return True
+
+
+def panel_lit():
+    """True when any connected real panel's dpms still says On."""
+    for path in glob.glob(dpms_glob()):
+        if not _is_panel(os.path.dirname(path)):
+            continue
+        try:
+            with open(path) as f:
+                value = f.read().strip()
+        except OSError:
+            continue
+        if value == "On":
+            return True
+    return False
+
+
+def write_dark(path, value="4"):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(value)
+        return True
+    except OSError as exc:
+        print("taos-screen-fallback: could not write %s: %s" % (path, exc),
+              file=sys.stderr)
+        return False
+
+
+def go_dark():
+    """Switch the panel off. Dark must be dark. Returns the exit code: 0 when a
+    panel reads Off, 1 when it stayed On and bl_power had to be written."""
+    # Tell the console to go dark by itself after a minute: a key press lights a
+    # dark console again.
+    try:
+        with open(console_file(), "w", encoding="utf-8") as f:
+            f.write("\x1b[9;1]")
+    except OSError as exc:
+        print("taos-screen-fallback: could not write the console: %s" % exc,
+              file=sys.stderr)
+    # fb0/blank: 4 = console blank, the console goes dark on its own.
+    write_dark(fb_blank_file())
+    # Read the dpms of every connected real panel until none says On.
+    for _ in range(panel_tries()):
+        if not panel_lit():
+            return 0
+        _sleep(panel_retry())
+    if not panel_lit():
+        return 0
+    # Still On: write bl_power of the backlight, log, exit 1.
+    wrote = False
+    for path in glob.glob(blpower_glob()):
+        if write_dark(path):
+            wrote = True
+    if wrote:
+        _log("the panel could not be switched off")
+    return 1
+
+
+def main():
+    path = screen_file()
+    status, word = _read(path)
+    if status != "ok" or not word or word not in ("kiosk", "native", "status",
+                                                   "native-once"):
+        word = "kiosk"
+
+    if word in ("kiosk", "native-once"):
+        # A trial (native-once says kiosk BEFORE it starts native), or a setting
+        # that is not the phone's normal screen: the kiosk comes back. Nothing
+        # else to do.
+        code = _run(["systemctl", "--no-block", "start", KIOSK_UNIT],
+                    STOP_TIMEOUT)
+        if code != 0:
+            _log("systemctl --no-block start %s failed (%d)" % (KIOSK_UNIT, code))
+            return 1
+        return 0
+
+    # native or status: the phone's normal screen. The status page is the way
+    # back when there is one; without it the screen goes dark. BOTH rows stop
+    # the hung session and the guard first: without that a session that hangs
+    # would go on with a lit panel (the kiosk's start used to stop it).
+    stop_session_and_guard()
+    if status_installed():
+        code = _run(["systemctl", "--no-block", "start", STATUS_UNIT],
+                    STOP_TIMEOUT)
+        if code != 0:
+            _log("systemctl --no-block start %s failed (%d)" % (STATUS_UNIT, code))
+            return 1
+        return 0
+
+    # No status page: wait for the session to settle, then switch the panel dark.
+    # Dark must be dark (OLED).
+    wait_for_session_settled()
+    if any_up():
+        # Something else (the kiosk, Plasma Mobile, the status page) is up or
+        # starting: the panel is left alone, nothing is written.
+        return 0
+    _log("the native session failed, no status page is installed, "
+         "the screen stays dark, repair over ssh or USB")
+    return go_dark()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

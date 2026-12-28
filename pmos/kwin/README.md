@@ -48,8 +48,11 @@ is installed, enabled or started on a phone: stage 0, simulator and test machine
 `taos-mobile.service`, `status` is `taos-status.service`. A missing, empty, unreadable or
 unknown value is the kiosk, with a log line that says which it was. `--no-block` is needed:
 a blocking start inside a unit that the boot waits for can hang the boot. A `systemctl
-start` that fails (a unit that is not installed) is a fault: it is logged, the kiosk is started so
-that the phone is never without a screen, and the exit is 1.
+start` that fails (a unit that is not installed) is a fault: it is logged and the exit is 1.
+For `native` and `status` the way back is `taos-screen-fallback.service`, which reads the
+setting and decides (the kiosk for a trial, the status page for native, or a dark panel when
+there is no status page). For `native-once` and `kiosk` the kiosk is started instead, so the
+phone is never without a screen; the default for a missing setting changes later, in tsk-hyipxi.
 
 `native-once` calls `taos-screen-set kiosk` FIRST, reads the file back, and only when it
 says `kiosk` starts `taos-mobile.service`. When that set fails, or the file still says
@@ -64,6 +67,44 @@ not answer whether it is enabled, only the kiosk is started, whatever the settin
 that stays active so that it runs once per boot.
 This card neither installs nor enables it; the kiosk stays what the phone boots. `TAOS_SCREEN_FILE`
 changes the path for tests and counts only when the program does not run as root (euid not 0).
+
+## taos-screen-fallback: the way back that is not always the kiosk
+
+`bin/taos-screen-fallback` reads the screen setting and starts at most one unit with
+`systemctl --no-block start`. It is what `OnFailure=` of `taos-mobile.service` and
+`taos-mobile-ready.service` now starts, in place of the kiosk, and what a failing `native` or
+`status` start asks for. "Native only, no kiosk fallback on phone" (Jay 12-27): trials must still
+go back to the kiosk, and the setting tells the two apart, because `taos-screen-start` writes
+`kiosk` before it starts native and says `native` only when native is the phone's normal screen.
+
+| setting | what it does |
+|---|---|
+| `kiosk`, `native-once`, missing, empty, unreadable, unknown | `taos-kiosk.service` |
+| `native` or `status`, and `taos-status.service` is installed | `taos-status.service` |
+| `native` or `status`, and it is not installed | starts nothing, switches the panel off, logs one line, exit 0 |
+
+Installed means `systemctl show -p LoadState --value taos-status.service` prints `loaded`; no
+answer counts as not installed. In both rows without the kiosk it first runs
+`systemctl --no-block stop taos-mobile.service` (a session that hangs is stopped today only
+because the kiosk starts over it), and stops the screen guard under the person's user manager,
+`systemctl --user --machine=<uid>@.host stop taos-screen-guard.service`, the uid read from
+`User=` of `taos-mobile.service`, not written down twice. It never starts `taos-mobile.service`
+(no loop) and never writes the setting. When the chosen start fails: log it, exit 1, start nothing
+else. Both session units may fail for the same reason, so the fallback may run twice; that does no
+harm (`StartLimitIntervalSec=0`, no `RemainAfterExit`).
+
+Dark must be dark (OLED), only in the row without a status page. After the stop it waits until
+`taos-mobile.service` is neither active nor deactivating (at most 30 s; its own limit is 20 s),
+then, only when none of `taos-mobile`, `taos-kiosk`, `plasma-mobile` and `taos-status` is active
+or starting: tells the console on `/dev/tty1` to go dark by itself after a minute
+(`ESC [ 9 ; 1 ]`), writes `4` to `/sys/class/graphics/fb0/blank`, and reads the `dpms` file of
+every connected real panel (the same rule as `panel_state()` in `taos-screen-guard`: writeback and
+disconnected ones are not panels), 5 tries 1 s apart, until it no longer says `On`. Still `On`:
+write `4` to `bl_power` of the backlight, log `the panel could not be switched off`, exit 1. It
+never writes `brightness`: that would stay for the next session. Which of the two ways works on
+this phone is not known; it is proven in the forced failure on the real phone (tsk-hyipxi). The
+`TAOS_SCREEN_FALLBACK_*` overrides change the paths for tests and count only when the program does
+not run as root.
 
 ## taos-screen-boot: which unit the phone starts at boot
 
@@ -197,8 +238,12 @@ a phone. See `pmos/kwin/tests/test_taos_power_key.py` and `test_taos_power_key_a
 The native taOS shell on KWin, as a system unit for the phone's own account. It is never enabled: the phone boots into
 the kiosk, and `taos-session-mode native` starts this by hand (`taos-session-mode kiosk` goes back).
 
-* **The way back:** any failure of the unit starts `taos-kiosk.service` (`OnFailure=`, `Restart=no`). After the start,
-  `taos-kwin-session` (taOS) watches the panel, the screen guard and KWin, and ends as a failure when one of them is stuck.
+* **The way back:** any failure of the unit starts `taos-screen-fallback.service` (`OnFailure=`, `Restart=no`), which
+  reads the screen setting and decides. The kiosk comes back for a trial (`native-once`, `kiosk`) and for a missing or
+  unknown setting. For `native` it starts the status page when one is installed, and when there is none it starts
+  nothing, switches the panel dark and logs that the screen stays dark. It stops the hung session and the screen guard
+  first, in both rows without the kiosk. After the start, `taos-kwin-session` (taOS) watches the panel, the screen guard
+  and KWin, and ends as a failure when one of them is stuck.
 * **`taos-mobile-pin-check`** runs first, as root. It refuses an account with no PIN or a locked password, refuses when
   `/etc/pam.d/kde` (which takes the PIN) has no login rule, and refuses
   unless `/etc/pam.d/kde-fingerprint` and `kde-smartcard` (in `etc/pam.d/`) hold only `auth required pam_deny.so`.
@@ -246,8 +291,8 @@ The installer does not check that they load.
 | `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
 | a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
-| `taos-screen-set`, `taos-screen-boot`, `taos-screen-start` | `/usr/local/bin` |
-| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service` | `/etc/systemd/system`, `/etc/systemd/user` |
+| `taos-screen-set`, `taos-screen-boot`, `taos-screen-start`, `taos-screen-fallback` | `/usr/local/bin` |
+| `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service`, `taos-screen-fallback.service` | `/etc/systemd/system`, `/etc/systemd/user` |
 | `logind-taos-phone.conf` (the drop-in), the `ctrl-alt-del.target` mask | `/etc/systemd/logind.conf.d/50-taos-phone.conf`, `/etc/systemd/system` |
 | the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
 
@@ -268,10 +313,16 @@ The installer does not check that they load.
   out before the package is moved, and Plasma Mobile uses its own shell. `--uninstall` puts the key back once the package is
   back; anything else written to that file since then stays. A settings file that is a link is refused.
 * It warns, and carries on, when the PIN check fails or `~/.config/taos/sway.d/20-display.conf` saves a scale of 1.
-* The power keys of the phone are left to the session. The installer puts a drop-in,
+* The power keys of the phone are left to the session, and a stopped session leaves nothing of its
+  processes behind. The installer puts a drop-in,
   `etc/logind-taos-phone.conf`, at `/etc/systemd/logind.conf.d/50-taos-phone.conf`: a drop-in is merged with the
   image's own `/usr/lib/systemd/logind.conf`, so it names `HandlePowerKey=ignore` and `HandlePowerKeyLongPress=ignore`
-  and hides nothing. It never writes a whole `/etc/systemd/logind.conf`: a file of that name in `/etc` hides the
+  and hides nothing. It also names `KillUserProcesses=yes`, so logind ends what the stopped session left running
+  (shell parts, apps): `PAMName=login` moves the session into its own scope, so `KillMode=` of the unit does not reach
+  KWin's children, and on the phone this setting is on today only as a built-in default, nothing of ours says so. It
+  also ends things somebody left running after an ssh logout. The person's user manager
+  (`taos-screen-guard`, `taos-power-key`) is not in that scope: those units go on for as long as any login of the
+  account exists, for example a repair over ssh. It never writes a whole `/etc/systemd/logind.conf`: a file of that name in `/etc` hides the
   image's setting completely, and systemd's built-in default then switches the phone off on a short press (the note in
   `pmos/kiosk/etc/sway-kiosk.conf` records a config that did just that). It also masks `ctrl-alt-del.target` with a link
   to `/dev/null`, recorded like every other file, so `--uninstall` brings back exactly what was there. logind is never

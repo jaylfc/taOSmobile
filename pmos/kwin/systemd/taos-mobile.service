@@ -6,14 +6,19 @@ Documentation=https://github.com/jaylfc/taOSmobile
 Conflicts=taos-kiosk.service plasma-mobile.service getty@tty1.service
 After=taos-kiosk.service plasma-mobile.service getty@tty1.service systemd-user-sessions.service dbus.socket
 Wants=dbus.socket
-# KWin can hang without exiting while it starts. This unit checks that, and brings the kiosk back. Required: a session
-# without its check must not start.
+# KWin can hang without exiting while it starts. This unit checks that, and the
+# screen fallback brings the way back. Required: a session without its check must
+# not start.
 Requires=taos-mobile-ready.service
 
-# The way back: when this unit fails, the kiosk returns. The unit cannot see a KWin that hangs later or a panel that
-# stays lit: taos-kwin-session watches both and then ends as a failure. No WatchdogSec here, because the login moves
-# the session out of this unit's cgroup and systemd would not accept its keep-alive messages.
-OnFailure=taos-kiosk.service
+# The way back: when this unit fails, the screen fallback decides. It reads the
+# screen setting: the kiosk for a trial (native-once or kiosk), the status page
+# for native when it is installed, or nothing with a dark panel when it is not.
+# The unit cannot see a KWin that hangs later or a panel that stays lit:
+# taos-kwin-session watches both and then ends as a failure. No WatchdogSec here,
+# because the login moves the session out of this unit's cgroup and systemd would
+# not accept its keep-alive messages.
+OnFailure=taos-screen-fallback.service
 
 ConditionPathExists=/dev/tty0
 

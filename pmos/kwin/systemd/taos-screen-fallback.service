@@ -1,0 +1,20 @@
+[Unit]
+Description=taOS screen fallback: the way back that is not always the kiosk
+Documentation=https://github.com/jaylfc/taOSmobile
+
+# The native session failed. taos-screen-fallback reads the screen setting and
+# starts the one unit the setting asks for: the kiosk for a trial, the status
+# page for native when it is installed, or nothing with a dark panel when it is
+# not. StartLimitIntervalSec=0: both session units may fail for the same reason,
+# so the fallback may run twice, and that must do no harm.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/taos-screen-fallback
+# The unit must run again at the next failure, so it is not told to stay active
+# after it finished. It is only ever started by OnFailure= of the session units;
+# nothing enables it and there is no install section.
+# The dark row waits for the session to settle (30 s) and retries the panel, so
+# the start limit is longer than the session's own stop limit.
+TimeoutStartSec=60
