@@ -86,12 +86,19 @@ go back to the kiosk, and the setting tells the two apart, because `taos-screen-
 Installed means `systemctl show -p LoadState --value taos-status.service` prints `loaded`; no
 answer counts as not installed. In both rows without the kiosk it first runs
 `systemctl --no-block stop taos-mobile.service` (a session that hangs is stopped today only
-because the kiosk starts over it), and stops the screen guard under the person's user manager,
+because the kiosk starts over it); a stop that fails is logged with its exit code and the run
+goes on. It then stops the screen guard under the person's user manager,
 `systemctl --user --machine=<uid>@.host stop taos-screen-guard.service`, the uid read from
-`User=` of `taos-mobile.service`, not written down twice. It never starts `taos-mobile.service`
-(no loop) and never writes the setting. When the chosen start fails: log it, exit 1, start nothing
-else. Both session units may fail for the same reason, so the fallback may run twice; that does no
-harm (`StartLimitIntervalSec=0`, no `RemainAfterExit`).
+`User=` of `taos-mobile.service`, not written down twice; when `User=` is missing, unreadable or
+not a number it still uses `10000`, but logs one line that says so. The guard is stopped only
+when the person's user manager (`user@<uid>.service`) is up: `inactive` or `failed` means no
+guard runs and a stop could start one, so the guard stop is skipped with no log line; every other
+answer, and no answer, stops the guard. A `--no-block` stop or start only queues a job, so it is
+limited to 10 s; the worst case with the other limits stays under 100 s and the unit keeps
+`TimeoutStartSec=120`. It never starts `taos-mobile.service` (no loop) and never writes the
+setting. When the chosen start fails: log it, exit 1, start nothing else. Both session units may
+fail for the same reason, so the fallback may run twice; that does no harm (`StartLimitIntervalSec=0`,
+no `RemainAfterExit`).
 
 Dark must be dark (OLED), only in the row without a status page. After the stop it waits until
 `taos-mobile.service` is settled (at most 30 s; its own limit is 20 s). Settled means the answer
@@ -107,13 +114,16 @@ and disconnected ones are not panels), 5 tries 1 s apart. `off`: dark, exit 0. `
 tries (no panel whose dpms can be read): write `4` to `bl_power` too, log `the panel state could
 not be read`, exit 1. Still `On`: write `4` to `bl_power` of the backlight, log `the panel could
 not be switched off`, exit 1. Every way out logs its line, whether or not a write went through.
-When systemctl gives no answer for one of the four units, that is not known: the program logs it,
-writes nothing, exit 1. When another screen unit is up or starting, the panel is left alone: one
-log line that names the unit, exit 0. It never writes `brightness`: that would stay for the next
-session. Which of the two ways works on this phone is not known; it is proven in the forced
-failure on the real phone (tsk-hyipxi). The `TAOS_SCREEN_FALLBACK_*` overrides change the paths
-and the numbers (tries, retry, query, settle) for tests; all of them count only when the program
-does not run as root. Every systemctl
+The dark row logs around the panel switch: before it, one line that the native session failed, no
+status page is installed, repair over ssh or USB (the CI script waits for `no status page is
+installed`); after the panel went dark, `the screen is dark`; after a failure, the panel's own
+line says why. When systemctl gives no answer for one of the four units, that is not known: the
+program logs it, writes nothing, exit 1. When another screen unit is up or starting, the panel is
+left alone: one log line that names the unit, exit 0. It never writes `brightness`: that would
+stay for the next session. Which of the two ways works on this phone is not known; it is proven in
+the forced failure on the real phone (tsk-hyipxi). The `TAOS_SCREEN_FALLBACK_*` overrides change
+the paths and the numbers (tries, retry, query, settle) for tests; all of them count only when the
+program does not run as root. Every systemctl
 question is limited to 5 s, and the unit is killed at 120 s (`TimeoutStartSec=120`), so a
 question can never end the unit without a log line.
 

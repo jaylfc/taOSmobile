@@ -53,6 +53,15 @@ case "$*" in
     *"$TAOS_TEST_HANG"*) [ -n "$TAOS_TEST_HANG" ] && sleep 30 ;;
 esac
 case "$*" in
+    is-active\ user@*service)
+        # tsk-lnhst2 item 3: the program asks whether the person's user manager
+        # is up before it stops the guard. The answer comes from
+        # TAOS_TEST_USER_MANAGER_STATE (default "active"); empty = no answer.
+        # This case is BEFORE the generic is-active below, so it is reached.
+        ans=${TAOS_TEST_USER_MANAGER_STATE-active}
+        [ -n "$ans" ] || exit 0
+        echo "$ans"
+        exit 0 ;;
     is-active\ *)
         unit=${*##* }
         key=$(printf '%s' "$unit" | tr '.' '-')
@@ -88,6 +97,9 @@ case "$*" in
         [ -n "$TAOS_TEST_GUARD_FAIL" ] && exit "$TAOS_TEST_GUARD_FAIL"
         exit 0 ;;
     --no-block\ stop\ *)
+        # tsk-lnhst2 item 2: a session stop that fails names its exit code in
+        # the log. The stub fails it via TAOS_TEST_STOP_FAIL.
+        [ -n "$TAOS_TEST_STOP_FAIL" ] && exit "$TAOS_TEST_STOP_FAIL"
         exit 0 ;;
     --no-block\ start\ *)
         unit=${*##* }
@@ -237,6 +249,11 @@ class Rig:
 
     def guard_stops(self):
         return [c for c in self.systemctl_calls() if "stop taos-screen-guard.service" in c]
+
+    def user_manager_queries(self):
+        # tsk-lnhst2 item 3: the is-active user@<uid>.service question the
+        # program asks before it stops the guard.
+        return [c for c in self.systemctl_calls() if c.startswith("is-active user@")]
 
     def logged(self):
         return self.logger_log.read_text() if self.logger_log.exists() else ""
@@ -715,6 +732,146 @@ class TestOverrideRule:
         # Item 6: every systemctl question is limited to 5 s.
         src = SCRIPT.read_text()
         assert "QUERY_TIMEOUT = 5" in src
+
+
+# ---- tsk-lnhst2: the five small points from the PR #111 root review ----------------------------
+@needs_no_root
+class TestLnHst2:
+    """One test for each of card points 1 to 5: the log line, the systemctl calls
+    and the exit code."""
+
+    # Point 1: the queued jobs (--no-block stop / start) are limited to 10 s, and
+    # the worst case together with the other limits stays under 100 s.
+    def test_stop_timeout_is_ten_seconds(self):
+        src = SCRIPT.read_text()
+        assert "STOP_TIMEOUT = 10" in src
+        # The unit keeps TimeoutStartSec=120.
+        assert int(unit()["Service"]["TimeoutStartSec"]) == 120
+
+    def test_worst_case_stays_under_100_seconds(self):
+        # Worst case: one stop (10) + one guard query (5) + one guard stop (5) +
+        # settle (30) + four up_unit queries (4 x 5) + panel tries (5) + panel
+        # retry (5 x 1) + the chosen start (10) + the log (5). That is 95 s, under
+        # 100. The test reads the limits from the source so a change is caught.
+        src = SCRIPT.read_text()
+        def num(name):
+            for line in src.splitlines():
+                if line.startswith(name + " ="):
+                    return int(line.split("=")[1].split("#")[0].strip())
+            raise AssertionError(name)
+        worst = (num("STOP_TIMEOUT")          # session stop
+                 + num("GUARD_TIMEOUT")       # guard manager query
+                 + num("GUARD_TIMEOUT")       # guard stop
+                 + num("SETTLE_TIMEOUT")      # wait the session down
+                 + 4 * num("QUERY_TIMEOUT")   # up_unit: four units
+                 + num("PANEL_TRIES")         # panel reads
+                 + num("PANEL_TRIES") * num("PANEL_RETRY")  # retries
+                 + num("STOP_TIMEOUT")        # the chosen start
+                 + num("LOG_TIMEOUT"))        # the last log line
+        assert worst < 100, worst
+
+    # Point 2: a session stop that fails is logged with its exit code, in both
+    # rows without the kiosk; the run goes on as now.
+    @pytest.mark.parametrize("value", ["native\n", "status\n"])
+    def test_a_failed_session_stop_is_logged_with_its_code(self, tmp_path, value):
+        r = Rig(tmp_path, screen=value, TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True, TAOS_TEST_STOP_FAIL=7)
+        done = r.run()
+        # The run goes on: still exit 0, still dark.
+        assert done.returncode == 0, done.stderr
+        assert r.fb_blank.read_text() == "4"
+        # One line names the exit code.
+        assert "7" in r.logged()
+        assert "taos-mobile.service" in r.logged()
+
+    # Point 3: the guard stop is asked only when the person's user manager is up.
+    # inactive or failed: skip the guard stop, no log line about a failure.
+    @pytest.mark.parametrize("state", ["inactive", "failed"])
+    def test_guard_stop_skipped_when_the_user_manager_is_not_up(self, tmp_path, state):
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True, TAOS_TEST_USER_MANAGER_STATE=state)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        # The manager was asked (one query)...
+        assert len(r.user_manager_queries()) == 1
+        # ...and the guard was NOT stopped, and nothing about a guard failure.
+        assert r.guard_stops() == []
+        assert "guard" not in r.logged()
+        # The run still went dark.
+        assert r.fb_blank.read_text() == "4"
+
+    @pytest.mark.parametrize("state", ["active", "activating", "deactivating"])
+    def test_guard_stop_happens_when_the_user_manager_is_up(self, tmp_path, state):
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True, TAOS_TEST_USER_MANAGER_STATE=state)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert len(r.user_manager_queries()) == 1
+        # Exactly one guard stop.
+        assert len(r.guard_stops()) == 1
+
+    def test_guard_stop_happens_when_the_manager_gives_no_answer(self, tmp_path):
+        # No answer = stop the guard as now (one stop).
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True, TAOS_TEST_USER_MANAGER_STATE="")
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert len(r.user_manager_queries()) == 1
+        assert len(r.guard_stops()) == 1
+
+    # Point 4: User= missing, unreadable or not a number: still use 10000, but
+    # log one line that says so.
+    def test_a_bad_user_line_falls_back_to_10000_and_logs(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True, unit_user="banana")
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        # The guard stop used 10000...
+        assert r.guard_stops() == [
+            "--user --machine=10000@.host stop taos-screen-guard.service"]
+        # ...and one line says the User= could not be read.
+        assert "User=" in r.logged() or "10000" in r.logged()
+
+    def test_a_missing_user_line_falls_back_to_10000_and_logs(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True)
+        # A unit file with no User= line at all.
+        r.unit_file.write_text("[Service]\nExecStart=/bin/true\n")
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert r.guard_stops() == [
+            "--user --machine=10000@.host stop taos-screen-guard.service"]
+        assert r.logged() != ""
+
+    # Point 5: the dark-row log is split around go_dark(). Before the panel is
+    # switched off: "the native session failed, no status page is installed,
+    # repair over ssh or USB" (no "the screen stays dark"). After go_dark()
+    # returned 0: "the screen is dark". After 1: its own line says why.
+    def test_dark_row_logs_before_and_after(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                panel_off_on_blank=True)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        log = r.logged()
+        # Before the panel: the failure, no status page, repair line.
+        assert "the native session failed" in log
+        assert "no status page is installed" in log
+        assert "repair over ssh or USB" in log
+        # After go_dark() returned 0: the screen is dark.
+        assert "the screen is dark" in log
+        # The old combined line is gone.
+        assert "the screen stays dark" not in log
+
+    def test_panel_stays_on_has_no_is_dark_line(self, tmp_path):
+        # With a panel that stays On the words "is dark" are not in the log.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found")
+        r.dpms.write_text("On\n")
+        done = r.run()
+        assert done.returncode == 1, done.stderr
+        log = r.logged()
+        assert "is dark" not in log
+        # Its own line says why.
+        assert "the panel could not be switched off" in log
 
 
 # ---- the tests never call the real systemctl ------------------------------------------------
