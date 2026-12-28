@@ -280,8 +280,8 @@ def enable_then_disable(first, second):
         print("taos-screen-boot: %s is still enabled after disable; both are "
               "on now, which is safe" % second, file=sys.stderr)
         return 1
-    # Sync once more after the disable read-back says off: a power cut right
-    # after success can still boot the kiosk (tsk-p4xyqp point 1).
+    # Sync once more after the disable read-back says off: without it a power
+    # cut right after success could still boot the unit just switched off.
     os.sync()
     return 0
 
