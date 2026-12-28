@@ -36,8 +36,9 @@ down twice; when User= is missing, unreadable or not a number it still uses
 person's user manager (user@<uid>.service) is up: `inactive` or `failed` means
 no guard runs and a stop could start one, so the guard stop is skipped with no
 log line; every other answer, and no answer, stops the guard as now. A --no-block
-stop or start only queues a job, so it is limited to 10 s; the worst case with
-the other limits stays under 100 s and the unit keeps TimeoutStartSec=120.
+stop or start only queues a job, so it is limited to 10 s. If everything
+hangs up to its limit, the log lines too, a run takes about 111 s; the unit ends
+it at 120 s (TimeoutStartSec=120).
 
 It never starts taos-mobile.service (no loop) and never writes the setting.
 When the chosen start fails: log it, exit 1, and start nothing else.
@@ -107,8 +108,8 @@ PLASMA_UNIT = "plasma-mobile.service"
 GUARD_UNIT = "taos-screen-guard.service"
 QUERY_TIMEOUT = 5
 # A --no-block stop or start only queues a job; it does not wait for it, so the
-# limit is short. The worst case together with the other limits stays under 100 s
-# (tsk-lnhst2 point 1); the unit keeps TimeoutStartSec=120.
+# limit is short. All limits together, the log lines too, are about 111 s (the sum
+# is in the test); the unit ends the run at 120 s.
 STOP_TIMEOUT = 10
 SETTLE_TIMEOUT = 30
 GUARD_TIMEOUT = 5

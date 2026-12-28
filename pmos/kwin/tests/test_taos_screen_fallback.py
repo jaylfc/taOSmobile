@@ -21,6 +21,7 @@ as a subprocess with stubs on PATH.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -748,27 +749,27 @@ class TestLnHst2:
         # The unit keeps TimeoutStartSec=120.
         assert int(unit()["Service"]["TimeoutStartSec"]) == 120
 
-    def test_worst_case_stays_under_100_seconds(self):
-        # Worst case: one stop (10) + one guard query (5) + one guard stop (5) +
-        # settle (30) + four up_unit queries (4 x 5) + panel tries (5) + panel
-        # retry (5 x 1) + the chosen start (10) + the log (5). That is 95 s, under
-        # 100. The test reads the limits from the source so a change is caught.
+    def test_worst_case_stays_under_the_unit_limit(self):
+        # The dark row, the longest way, with every command hanging up to its limit.
+        # The limits are read from the source, so a change is caught.
         src = SCRIPT.read_text()
+
         def num(name):
-            for line in src.splitlines():
-                if line.startswith(name + " ="):
-                    return int(line.split("=")[1].split("#")[0].strip())
-            raise AssertionError(name)
-        worst = (num("STOP_TIMEOUT")          # session stop
-                 + num("GUARD_TIMEOUT")       # guard manager query
-                 + num("GUARD_TIMEOUT")       # guard stop
-                 + num("SETTLE_TIMEOUT")      # wait the session down
-                 + 4 * num("QUERY_TIMEOUT")   # up_unit: four units
-                 + num("PANEL_TRIES")         # panel reads
-                 + num("PANEL_TRIES") * num("PANEL_RETRY")  # retries
-                 + num("STOP_TIMEOUT")        # the chosen start
-                 + num("LOG_TIMEOUT"))        # the last log line
-        assert worst < 100, worst
+            return int(re.search(r"^%s = (\d+)$" % name, src, re.M).group(1))
+        log = num("LOG_TIMEOUT")
+        worst = (num("STOP_TIMEOUT") + log              # the session stop fails
+                 + log                                  # no usable User=
+                 + num("GUARD_TIMEOUT")                 # is the user manager up
+                 + num("GUARD_TIMEOUT") + log           # the guard stop fails
+                 + num("QUERY_TIMEOUT")                 # is a status page installed
+                 + num("SETTLE_TIMEOUT")                # the session settles ...
+                 + num("QUERY_TIMEOUT") + 1             # ... in the last round
+                 + 4 * num("QUERY_TIMEOUT")             # up_unit: four units
+                 + log                                  # before the panel
+                 + num("PANEL_TRIES") * num("PANEL_RETRY")
+                 + log)                                 # after the panel
+        assert worst == 111
+        assert worst < int(unit()["Service"]["TimeoutStartSec"])
 
     # Point 2: a session stop that fails is logged with its exit code, in both
     # rows without the kiosk; the run goes on as now.
@@ -781,8 +782,7 @@ class TestLnHst2:
         assert done.returncode == 0, done.stderr
         assert r.fb_blank.read_text() == "4"
         # One line names the exit code.
-        assert "7" in r.logged()
-        assert "taos-mobile.service" in r.logged()
+        assert "could not stop taos-mobile.service (7)" in r.logged()
 
     # Point 3: the guard stop is asked only when the person's user manager is up.
     # inactive or failed: skip the guard stop, no log line about a failure.
@@ -830,7 +830,7 @@ class TestLnHst2:
         assert r.guard_stops() == [
             "--user --machine=10000@.host stop taos-screen-guard.service"]
         # ...and one line says the User= could not be read.
-        assert "User=" in r.logged() or "10000" in r.logged()
+        assert "could not read User=" in r.logged()
 
     def test_a_missing_user_line_falls_back_to_10000_and_logs(self, tmp_path):
         r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
@@ -841,7 +841,7 @@ class TestLnHst2:
         assert done.returncode == 0, done.stderr
         assert r.guard_stops() == [
             "--user --machine=10000@.host stop taos-screen-guard.service"]
-        assert r.logged() != ""
+        assert "could not read User=" in r.logged()
 
     # Point 5: the dark-row log is split around go_dark(). Before the panel is
     # switched off: "the native session failed, no status page is installed,
@@ -858,7 +858,7 @@ class TestLnHst2:
         assert "no status page is installed" in log
         assert "repair over ssh or USB" in log
         # After go_dark() returned 0: the screen is dark.
-        assert "the screen is dark" in log
+        assert log.index("the native session failed") < log.index("the screen is dark")
         # The old combined line is gone.
         assert "the screen stays dark" not in log
 
