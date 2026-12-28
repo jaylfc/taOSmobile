@@ -646,14 +646,16 @@ def test_a_failing_enable_with_no_answer_says_no_answer_not_none(tmp_path):
 def test_a_failing_disable_with_no_answer_says_no_answer_not_none(tmp_path):
     r = Rig(tmp_path / "disable", screen="kiosk")
     set_state(r, "taos-kiosk.service")
-    # The disable of the kiosk unit fails, and is-enabled gives no word for
-    # either unit afterwards: the fallback of on_now_text() must answer.
+    # The two reads of the screen unit before the disable say enabled. The
+    # disable of the kiosk unit fails, and the third read, the one for the
+    # error text, gives no word: the fallback of on_now_text() must answer.
     (r.refuse / "disable-taos-kiosk.service").write_text("")
-    for unit in ("taos-screen.service", "taos-kiosk.service"):
-        (r.words / ("is-enabled-" + unit)).write_text("")
-        (r.words / ("is-enabled-" + unit + ".code")).write_text("1\n")
+    (r.answers / "is-enabled-3-taos-screen.service").write_text("")
     done = r.run("on")
     assert done.returncode == 1, done.stderr
+    assert r.enable_disable_calls() == [
+        "enable taos-screen.service", "disable taos-kiosk.service"]
+    assert "could not disable taos-kiosk.service" in done.stderr, done.stderr
     assert "systemctl gave no answer" in done.stderr, done.stderr
     assert "none" not in done.stderr, done.stderr
 
