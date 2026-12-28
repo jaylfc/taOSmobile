@@ -60,23 +60,34 @@ case "$*" in
         n=$(cat "$cnt_file" 2>/dev/null || echo 0)
         n=$((n + 1))
         echo "$n" >"$cnt_file"
+        # A unit that must give no answer: the program has to treat no answer as
+        # not settled (and, in up_unit(), as not known).
+        if [ -n "$TAOS_TEST_NO_ANSWER_UNIT" ] && [ "$unit" = "$TAOS_TEST_NO_ANSWER_UNIT" ]; then
+            exit 0
+        fi
         # Env names cannot hold hyphens, so the lookup mangles . and - to _.
         envkey=$(printf '%s' "$unit" | tr '.-' '__')
         limit=$(printenv "TAOS_TEST_ACTIVE_CALLS_$envkey")
         if [ -n "$limit" ] && [ "$n" -le "$limit" ]; then
-            echo active
+            answer=active
         else
-            resp=$(printenv "TAOS_TEST_AFTER_ACTIVE_$envkey")
-            echo "${resp:-inactive}"
+            answer=$(printenv "TAOS_TEST_AFTER_ACTIVE_$envkey")
+            answer=${answer:-inactive}
+        fi
+        echo "$answer"
+        # Record the order: an "active" answer is a marker the order test (item
+        # 14) compares against the first panel write in the same log.
+        if [ "$answer" = active ] && [ -n "$TAOS_TEST_ORDER_LOG" ]; then
+            echo "ACTIVE $unit" >>"$TAOS_TEST_ORDER_LOG"
         fi
         exit 0 ;;
     show\ -p\ LoadState\ --value\ taos-status.service)
         echo "${TAOS_TEST_STATUS_LOADSTATE-loaded}"
         exit 0 ;;
+    --user\ --machine=*stop\ taos-screen-guard.service)
+        [ -n "$TAOS_TEST_GUARD_FAIL" ] && exit "$TAOS_TEST_GUARD_FAIL"
+        exit 0 ;;
     --no-block\ stop\ *)
-        if [ -n "$TAOS_TEST_GUARD_FAIL" ] && [ "$*" != *taos-mobile.service* ]; then
-            exit "$TAOS_TEST_GUARD_FAIL"
-        fi
         exit 0 ;;
     --no-block\ start\ *)
         unit=${*##* }
@@ -139,6 +150,10 @@ class Rig:
         self.backlight.mkdir(parents=True)
         self.bl_power = self.backlight / "bl_power"
         self.bl_power.write_text("0\n")
+        # A real brightness stand-in next to bl_power: the program must never
+        # write it (item 14). Its bytes must stay the same after a run.
+        self.brightness = self.backlight / "brightness"
+        self.brightness.write_text("123\n")
 
     def env(self, **extra):
         e = dict(os.environ)
@@ -152,10 +167,14 @@ class Rig:
         e["TAOS_SCREEN_FALLBACK_DPMS_GLOB"] = str(self.drm_dir) + "/*/dpms"
         e["TAOS_SCREEN_FALLBACK_BLPOWER_GLOB"] = str(self.backlight.parent) + "/*/bl_power"
         e["TAOS_SCREEN_FALLBACK_UNIT"] = str(self.unit_file)
+        # The order log: the systemctl stub appends an "ACTIVE <unit>" line for
+        # every "active" answer, and the run() watcher appends a "WRITE fb0"
+        # line when fb0/blank is written. The order test compares them.
+        self.order_log = self.dir / "order.log"
+        e["TAOS_TEST_ORDER_LOG"] = str(self.order_log)
         # Keep the panel retries quick in tests; the real limits stay the card's.
         # A small positive retry lets the stand-in panel (flipped by the watcher
         # when fb0/blank is written) turn off between reads, deterministically.
-        e["TAOS_SCREEN_FALLBACK_TIMEOUT"] = "5"
         e["TAOS_SCREEN_FALLBACK_PANEL_TRIES"] = "3"
         e["TAOS_SCREEN_FALLBACK_PANEL_RETRY"] = "0.05"
         e["TAOS_SCREEN_FALLBACK_QUERY"] = "2"
@@ -181,6 +200,15 @@ class Rig:
                     try:
                         if self.fb_blank.read_text() != "":
                             self.dpms.write_text("Off\n")
+                            # Record the write in the order log, so the order
+                            # test can compare the last active answer against
+                            # the first panel write.
+                            try:
+                                with open(self.order_log, "a",
+                                          encoding="utf-8") as fh:
+                                    fh.write("WRITE fb0\n")
+                            except OSError:
+                                pass
                             return
                     except OSError:
                         pass
@@ -323,7 +351,8 @@ class TestStopBeforeDark:
 
     def test_a_guard_stop_that_fails_is_only_logged(self, tmp_path):
         # The guard stop failing must not change the outcome: still exit 0, still
-        # dark. The stop is asked and its failure only goes to the log.
+        # dark. The stop is asked, it fails, and its failure goes to the log as
+        # one line (the stub makes the guard stop fail via TAOS_TEST_GUARD_FAIL).
         r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
                 panel_off_on_blank=True, TAOS_TEST_GUARD_FAIL=5)
         done = r.run()
@@ -331,6 +360,8 @@ class TestStopBeforeDark:
         # The guard was asked to stop (and failed), the session was stopped.
         assert r.guard_stops() != []
         assert r.stops() == ["--no-block stop taos-mobile.service"]
+        # The failure is logged as one line.
+        assert "could not stop the screen guard" in r.logged()
 
     def test_never_starts_the_session(self, tmp_path):
         # No loop: taos-mobile.service is never started, only stopped.
@@ -416,8 +447,10 @@ class TestUnitFile:
         assert "RemainAfterExit" not in u["Service"]
         # No [Install]: it is only started by OnFailure.
         assert not u.has_section("Install")
-        # The dark row can wait for the session and retry the panel.
-        assert int(u["Service"]["TimeoutStartSec"]) >= 60
+        # The dark row can wait for the session and retry the panel; every
+        # systemctl question is limited to 5 s, so the unit is killed at 120 s
+        # (item 6, replaces the 60 of the card).
+        assert int(u["Service"]["TimeoutStartSec"]) >= 120
 
 
 # ---- the dark row: OLED, dark must be dark --------------------------------------------------
@@ -457,13 +490,14 @@ class TestDark:
 
     def test_never_writes_brightness(self, tmp_path):
         # The card forbids writing brightness (it would stay for the next
-        # session). There is no brightness stand-in, so assert no file named
-        # brightness exists anywhere under the rig, and the only sys files
-        # written are blank and bl_power.
+        # session). A real brightness stand-in sits next to bl_power; its bytes
+        # must stay the same after a run, and the only sys files written are
+        # blank and bl_power.
         r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
                 panel_off_on_blank=True)
+        bright_before = r.brightness.read_bytes()
         r.run()
-        assert not [p for p in r.dir.rglob("*") if p.name == "brightness"]
+        assert r.brightness.read_bytes() == bright_before
         written = []
         sys_root = r.dir / "sys"
         for p in r.dir.rglob("*"):
@@ -471,7 +505,8 @@ class TestDark:
             # systemctl.log, which also starts with "sys", is not caught).
             if p.is_file() and sys_root in p.parents:
                 try:
-                    if p.read_text() not in ("", "0\n", "On\n", "Off\n", "connected\n"):
+                    if p.read_text() not in ("", "0\n", "On\n", "Off\n",
+                                             "connected\n", "123\n"):
                         written.append(p.name)
                 except OSError:
                     pass
@@ -489,15 +524,21 @@ class TestDark:
 
     def test_writes_only_after_the_session_settles(self, tmp_path):
         # The session is active for two polls, then settles. The program waits,
-        # then writes the panel. Order: the is-active polls come first.
+        # then writes the panel. The card asks for the ORDER: the last `active`
+        # answer must come before the first panel write. The order log records
+        # an ACTIVE line per active answer and a WRITE line per fb0/blank write,
+        # in the order they happened.
         r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
                 panel_off_on_blank=True)
         done = r.run(TAOS_TEST_ACTIVE_CALLS_taos_mobile_service="2")
         assert done.returncode == 0, done.stderr
         assert r.fb_blank.read_text() == "4"
-        # The log shows the session was polled (is-active) before the dark writes.
-        calls = r.systemctl_calls()
-        assert any("is-active taos-mobile.service" in c for c in calls)
+        lines = r.order_log.read_text().splitlines()
+        first_write = next(i for i, ln in enumerate(lines) if ln.startswith("WRITE"))
+        last_active = max(i for i, ln in enumerate(lines) if ln.startswith("ACTIVE"))
+        # The last active answer is before the first write: the write did not
+        # come first (the old check passed when it did).
+        assert last_active < first_write, lines
 
     def test_kiosk_starting_writes_nothing(self, tmp_path):
         # The session settled, but taos-kiosk is starting: nothing is written.
@@ -529,6 +570,151 @@ class TestDark:
         r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found")
         r.run()
         assert "repair over ssh or USB" in r.logged()
+
+
+# ---- the session never settles (item 1) ------------------------------------------------------
+@needs_no_root
+class TestNeverSettles:
+    """A session that never settles: the program writes nothing, logs that it did
+    not stop and the screen may still be lit, repair over ssh or USB, exit 1."""
+
+    def test_session_never_settles_writes_nothing_logs_and_exits_one(self, tmp_path):
+        # is-active taos-mobile.service always says active: the settle window
+        # runs out and the program must not write the panel.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_ACTIVE_CALLS_taos_mobile_service="100000")
+        done = r.run(TAOS_SCREEN_FALLBACK_SETTLE="1")
+        assert done.returncode == 1, done.stderr
+        assert not r.panel_written()
+        assert "the session did not stop" in r.logged()
+        assert "the screen may still be lit" in r.logged()
+        assert "repair over ssh or USB" in r.logged()
+
+    def test_a_deactivating_session_never_settles(self, tmp_path):
+        # is-active says deactivating for ever: also not settled.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_AFTER_ACTIVE_taos_mobile_service="deactivating",
+                TAOS_TEST_ACTIVE_CALLS_taos_mobile_service="100000")
+        done = r.run(TAOS_SCREEN_FALLBACK_SETTLE="1")
+        assert done.returncode == 1, done.stderr
+        assert not r.panel_written()
+        assert "the session did not stop" in r.logged()
+
+
+# ---- settled means exactly inactive or failed; no answer is not settled (item 2) --------------
+@needs_no_root
+class TestSettledWords:
+    """wait_for_session_settled() takes every word except active/deactivating as
+    settled, so NO ANSWER counts as stopped (and it then writes blank and
+    bl_power), and `activating` too. Settled = only `inactive` or `failed`."""
+
+    def test_no_answer_is_not_settled(self, tmp_path):
+        # systemctl gives no answer for taos-mobile.service: not settled, so the
+        # program writes nothing, logs, exit 1.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_NO_ANSWER_UNIT="taos-mobile.service")
+        done = r.run(TAOS_SCREEN_FALLBACK_SETTLE="1")
+        assert done.returncode == 1, done.stderr
+        assert not r.panel_written()
+        assert "the session did not stop" in r.logged()
+
+    def test_activating_is_not_settled(self, tmp_path):
+        # is-active says activating for ever: not settled.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_AFTER_ACTIVE_taos_mobile_service="activating",
+                TAOS_TEST_ACTIVE_CALLS_taos_mobile_service="100000")
+        done = r.run(TAOS_SCREEN_FALLBACK_SETTLE="1")
+        assert done.returncode == 1, done.stderr
+        assert not r.panel_written()
+        assert "the session did not stop" in r.logged()
+
+    def test_failed_counts_as_settled(self, tmp_path):
+        # is-active says failed: settled, the dark row runs.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_AFTER_ACTIVE_taos_mobile_service="failed",
+                panel_off_on_blank=True)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert r.fb_blank.read_text() == "4"
+
+    def test_up_unit_no_answer_writes_nothing_logs_and_exits_one(self, tmp_path):
+        # In any_up() no answer = not known = write nothing, log it, exit 1. The
+        # session settles (inactive), but one of the other three units gives no
+        # answer: the program must not write the panel.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_NO_ANSWER_UNIT="taos-kiosk.service")
+        done = r.run()
+        assert done.returncode == 1, done.stderr
+        assert not r.panel_written()
+        assert "systemctl gave no answer" in r.logged()
+
+    def test_another_screen_unit_up_logs_it_and_exits_zero(self, tmp_path):
+        # When another screen unit really is up: exit 0 as now, plus one log line
+        # that names it.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found",
+                TAOS_TEST_AFTER_ACTIVE_taos_kiosk_service="active")
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert not r.panel_written()
+        assert "taos-kiosk.service is up" in r.logged()
+        assert "the panel is left alone" in r.logged()
+
+
+# ---- no panel whose dpms can be read (item 3) --------------------------------------------------
+@needs_no_root
+class TestNoPanel:
+    """panel_state() has three answers (on / off / None). The old code read no
+    panel as dark (exit 0); now None after the tries writes bl_power too, logs
+    that the panel state could not be read, and exits 1. Still On and bl_power
+    missing or refused: exit 1 but the log line still goes out (the log must
+    never hang on a write)."""
+
+    def test_dpms_unreadable_writes_bl_power_logs_and_exits_one(self, tmp_path):
+        # The dpms file is removed before the run: panel_state() reads None for
+        # every try (no panel whose dpms can be read). The program writes bl_power
+        # too, logs that the panel state could not be read, exit 1. (The old code
+        # exited 0 here, as if dark.)
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found")
+        r.dpms.unlink()
+        done = r.run()
+        assert done.returncode == 1, done.stderr
+        assert r.bl_power.read_text() == "4"
+        assert "the panel state could not be read" in r.logged()
+
+    def test_still_on_and_bl_power_refused_still_logs(self, tmp_path):
+        # dpms stays On and bl_power is read-only: the write is refused, but the
+        # log line still goes out (the log must never hang on a write), exit 1.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_STATUS_LOADSTATE="not-found")
+        r.dpms.write_text("On\n")
+        r.bl_power.chmod(0o444)
+        try:
+            done = r.run()
+            assert done.returncode == 1, done.stderr
+            assert "the panel could not be switched off" in r.logged()
+        finally:
+            r.bl_power.chmod(0o644)
+
+
+# ---- the numeric overrides count as root too (item 5) ------------------------------------------
+class TestOverrideRule:
+    """The docstring says all TAOS_SCREEN_FALLBACK_* count only when not root.
+    The number ones (tries, retry, query, settle) count as root too. Same rule
+    for all. The tests run as a normal user, so this checks the code reads the
+    same way for paths and numbers: the numeric getters gate on euid."""
+
+    def test_numeric_getters_gate_on_euid(self):
+        # Read the program source and check the numeric override helpers gate on
+        # geteuid() == 0, the same as the path overrides.
+        src = SCRIPT.read_text()
+        for fn in ("_env_int", "_env_float"):
+            start = src.index("def %s(" % fn)
+            body = src[start:src.index("\n\n\n", start)]
+            assert "os.geteuid() == 0" in body, fn
+
+    def test_query_limit_is_five_seconds(self):
+        # Item 6: every systemctl question is limited to 5 s.
+        src = SCRIPT.read_text()
+        assert "QUERY_TIMEOUT = 5" in src
 
 
 # ---- the tests never call the real systemctl ------------------------------------------------

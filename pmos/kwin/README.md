@@ -94,17 +94,28 @@ else. Both session units may fail for the same reason, so the fallback may run t
 harm (`StartLimitIntervalSec=0`, no `RemainAfterExit`).
 
 Dark must be dark (OLED), only in the row without a status page. After the stop it waits until
-`taos-mobile.service` is neither active nor deactivating (at most 30 s; its own limit is 20 s),
-then, only when none of `taos-mobile`, `taos-kiosk`, `plasma-mobile` and `taos-status` is active
-or starting: tells the console on `/dev/tty1` to go dark by itself after a minute
-(`ESC [ 9 ; 1 ]`), writes `4` to `/sys/class/graphics/fb0/blank`, and reads the `dpms` file of
-every connected real panel (the same rule as `panel_state()` in `taos-screen-guard`: writeback and
-disconnected ones are not panels), 5 tries 1 s apart, until it no longer says `On`. Still `On`:
-write `4` to `bl_power` of the backlight, log `the panel could not be switched off`, exit 1. It
-never writes `brightness`: that would stay for the next session. Which of the two ways works on
-this phone is not known; it is proven in the forced failure on the real phone (tsk-hyipxi). The
-`TAOS_SCREEN_FALLBACK_*` overrides change the paths for tests and count only when the program does
-not run as root.
+`taos-mobile.service` is settled (at most 30 s; its own limit is 20 s). Settled means the answer
+is exactly `inactive` or `failed`: anything else, including no answer, is not settled, so a hang
+is never read as stopped. A session that never settles: the program writes nothing, logs that it
+did not stop and the screen may still be lit, repair over ssh or USB, exit 1. Then, only when
+none of `taos-mobile`, `taos-kiosk`, `plasma-mobile` and `taos-status` is active or starting:
+tells the console on `/dev/tty1` to go dark by itself after a minute (`ESC [ 9 ; 1 ]`, opened
+with `O_WRONLY | O_NOCTTY` so the console never becomes the controlling terminal), writes `4` to
+`/sys/class/graphics/fb0/blank`, and reads the `dpms` file of every connected real panel (the
+same three answers as `panel_state()` in `taos-screen-guard`: `on`, `off` or `None`, writeback
+and disconnected ones are not panels), 5 tries 1 s apart. `off`: dark, exit 0. `None` after the
+tries (no panel whose dpms can be read): write `4` to `bl_power` too, log `the panel state could
+not be read`, exit 1. Still `On`: write `4` to `bl_power` of the backlight, log `the panel could
+not be switched off`, exit 1. Every way out logs its line, whether or not a write went through.
+When systemctl gives no answer for one of the four units, that is not known: the program logs it,
+writes nothing, exit 1. When another screen unit is up or starting, the panel is left alone: one
+log line that names the unit, exit 0. It never writes `brightness`: that would stay for the next
+session. Which of the two ways works on this phone is not known; it is proven in the forced
+failure on the real phone (tsk-hyipxi). The `TAOS_SCREEN_FALLBACK_*` overrides change the paths
+and the numbers for tests; the paths count only when the program does not run as root, the
+numbers (tries, retry, query, settle) count as root too, same rule for all. Every systemctl
+question is limited to 5 s, and the unit is killed at 120 s (`TimeoutStartSec=120`), so a
+question can never end the unit without a log line.
 
 ## taos-screen-boot: which unit the phone starts at boot
 

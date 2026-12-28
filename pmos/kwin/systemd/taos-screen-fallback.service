@@ -16,5 +16,7 @@ ExecStart=/usr/local/bin/taos-screen-fallback
 # after it finished. It is only ever started by OnFailure= of the session units;
 # nothing enables it and there is no install section.
 # The dark row waits for the session to settle (30 s) and retries the panel, so
-# the start limit is longer than the session's own stop limit.
-TimeoutStartSec=60
+# the start limit is longer than the session's own stop limit. Every systemctl
+# question is limited to 5 s; the unit is killed at 120 s (this replaces the 60
+# of the card), so a question can never end it without a log line.
+TimeoutStartSec=120

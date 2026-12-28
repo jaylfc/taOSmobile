@@ -36,28 +36,48 @@ It never starts taos-mobile.service (no loop) and never writes the setting.
 When the chosen start fails: log it, exit 1, and start nothing else.
 
 DARK MUST BE DARK (OLED), only in the row without a status page. After the
-stop it waits until taos-mobile.service is neither active nor deactivating (at
-most 30 s; its own limit is 20 s): switched off earlier, the panel comes back
-when KWin gives up the display and the text console takes over. Then, only
-when none of taos-mobile, taos-kiosk, plasma-mobile and taos-status is active
-or starting:
+stop it waits until taos-mobile.service is neither active nor deactivating
+(at most 30 s; its own limit is 20 s): switched off earlier, the panel comes
+back when KWin gives up the display and the text console takes over. Settled
+means the answer is exactly `inactive` or `failed`; anything else, including
+no answer, is not settled. A session that never settles: log that it did not
+stop and the screen may still be lit, repair over ssh or USB, write nothing,
+exit 1. Then, only when none of taos-mobile, taos-kiosk, plasma-mobile and
+taos-status is active or starting:
 
     - tell the console on /dev/tty1 to go dark by itself after a minute
       (ESC [ 9 ; 1 ]), because a key press lights a dark console again;
+      the console is opened with O_WRONLY | O_NOCTTY: this unit's process is
+      a session leader, and a plain open can make the console the controlling
+      terminal, which is hung up when the program ends;
     - write 4 to /sys/class/graphics/fb0/blank;
     - read the dpms file of every connected real panel, the same rule as
       panel_state() in taos-screen-guard (writeback and disconnected ones are
-      not panels); 5 tries, 1 s apart, until it no longer says On;
-    - still On: write 4 to bl_power of the backlight, log "the panel could not
-      be switched off", exit 1.
+      not panels): "on", "off" or None (no panel whose dpms can be read);
+      5 tries, 1 s apart, until it no longer says On;
+    - no panel to read: exit 0, as if dark;
+    - none can be read after the tries: write bl_power too, log that the
+      panel state could not be read, exit 1;
+    - still On: write 4 to bl_power of the backlight, log "the panel could
+      not be switched off", exit 1. Every way out logs its line, whether or
+      not a write went through (the log must never hang on a write).
 
-Never write brightness: that would stay for the next session. Which of the two
-ways works on this phone is NOT known; it is proven in the forced failure on
-the real phone (tsk-hyipxi).
+When another screen unit is up or starting, the panel is left alone: one log
+line that names the unit, exit 0. When systemctl gives no answer for one of
+the four, that is not known: log it, write nothing, exit 1.
 
-TAOS_SCREEN_FILE and the TAOS_SCREEN_FALLBACK_* overrides change the paths for
-tests and count ONLY when the program does not run as root (euid not 0). As
-root the paths are always the fixed ones.
+Never write brightness: that would stay for the next session. Which of the
+two ways works on this phone is NOT known; it is proven in the forced failure
+on the real phone (tsk-hyipxi).
+
+Every systemctl question is limited to 5 s: the unit is killed at 120 s
+(TimeoutStartSec=120), and a question that took 30 s would end the unit
+without a log line.
+
+TAOS_SCREEN_FILE and the TAOS_SCREEN_FALLBACK_* overrides change the paths and
+the numbers for tests. The paths count ONLY when the program does not run as
+root (euid not 0); the numbers (tries, retry, query, settle) count as root
+too, same rule for all.
 """
 from __future__ import annotations
 
@@ -73,16 +93,18 @@ KIOSK_UNIT = "taos-kiosk.service"
 STATUS_UNIT = "taos-status.service"
 PLASMA_UNIT = "plasma-mobile.service"
 GUARD_UNIT = "taos-screen-guard.service"
-FALLBACK_TIMEOUT = 30
+QUERY_TIMEOUT = 5
 STOP_TIMEOUT = 30
 SETTLE_TIMEOUT = 30
 GUARD_TIMEOUT = 5
 LOG_TIMEOUT = 5
 PANEL_TRIES = 5
 PANEL_RETRY = 1
-
 # The words that mean a unit is up or coming up.
 UP_STATES = ("active", "activating", "starting", "reloading", "deactivating")
+# Settled means exactly these: anything else, including no answer, is not
+# settled (a hang must not read as stopped).
+SETTLED_STATES = ("inactive", "failed")
 
 
 def _override(name, fixed):
@@ -120,11 +142,25 @@ def unit_file():
 
 
 def _env_int(name, default):
+    # The numeric overrides follow the same rule as the paths: they count ONLY
+    # when the program does not run as root (card point 5).
+    if os.geteuid() == 0:
+        return default
     val = os.environ.get(name)
     try:
         return int(val) if val else default
     except ValueError:
         return default
+
+
+def _env_float(name, default):
+    if os.geteuid() == 0:
+        return default
+    val = os.environ.get(name)
+    try:
+        return float(val) if val else float(default)
+    except ValueError:
+        return float(default)
 
 
 def panel_tries():
@@ -134,16 +170,13 @@ def panel_tries():
 def panel_retry():
     """Seconds between panel reads. A float so tests can keep it short but real,
     which gives a stand-in panel time to turn off between reads."""
-    val = os.environ.get("TAOS_SCREEN_FALLBACK_PANEL_RETRY")
-    try:
-        return float(val) if val else float(PANEL_RETRY)
-    except ValueError:
-        return float(PANEL_RETRY)
+    return _env_float("TAOS_SCREEN_FALLBACK_PANEL_RETRY", PANEL_RETRY)
 
 
 def query_timeout():
-    """The limit for one systemctl question. Tests make it short."""
-    return _env_int("TAOS_SCREEN_FALLBACK_QUERY", FALLBACK_TIMEOUT)
+    """The limit for one systemctl question: 5 s. A question that took 30 s
+    would end the unit at TimeoutStartSec without a log line."""
+    return _env_int("TAOS_SCREEN_FALLBACK_QUERY", QUERY_TIMEOUT)
 
 
 def settle_timeout():
@@ -224,19 +257,17 @@ def session_uid():
     return "10000"
 
 
-def is_unit_state(unit, *words):
-    """True when `systemctl is-active <unit>` prints one of words."""
-    word = _output(["systemctl", "is-active", unit], FALLBACK_TIMEOUT)
-    return word in words if word else False
-
-
-def any_up():
-    """True when any of the four screen units is active or starting."""
+def up_unit():
+    """The first screen unit that is up or coming up, or None. Returns the unit
+    name for a real "up", and the string "unknown" when systemctl gives no
+    answer for one of the four (no answer is not known, not "not up")."""
     for unit in (MOBILE_UNIT, KIOSK_UNIT, PLASMA_UNIT, STATUS_UNIT):
         word = _output(["systemctl", "is-active", unit], query_timeout())
+        if word is None:
+            return "unknown"
         if word in UP_STATES:
-            return True
-    return False
+            return unit
+    return None
 
 
 def stop_session_and_guard():
@@ -252,12 +283,14 @@ def stop_session_and_guard():
 
 def wait_for_session_settled():
     """Wait until taos-mobile.service is neither active nor deactivating, at most
-    settle_timeout() seconds. Switched off earlier, the panel comes back when
-    KWin gives up the display and the text console takes over."""
+    settle_timeout() seconds. Settled means the answer is exactly `inactive` or
+    `failed`: anything else, including no answer, is not settled, so a hang is
+    never read as stopped. Switched off earlier, the panel comes back when KWin
+    gives up the display and the text console takes over."""
     deadline = time.monotonic() + settle_timeout()
     while time.monotonic() < deadline:
         word = _output(["systemctl", "is-active", MOBILE_UNIT], query_timeout())
-        if word not in ("active", "deactivating"):
+        if word in SETTLED_STATES:
             return True
         _sleep(1)
     return False
@@ -275,8 +308,11 @@ def _is_panel(node):
         return True
 
 
-def panel_lit():
-    """True when any connected real panel's dpms still says On."""
+def panel_state():
+    """"on" when any connected real panel's dpms says On, "off" when all read a
+    word that is not On, None when no panel's dpms can be read. The same three
+    answers as panel_state() in taos-screen-guard."""
+    state = None
     for path in glob.glob(dpms_glob()):
         if not _is_panel(os.path.dirname(path)):
             continue
@@ -286,8 +322,10 @@ def panel_lit():
         except OSError:
             continue
         if value == "On":
-            return True
-    return False
+            return "on"
+        if value:
+            state = "off"
+    return state
 
 
 def write_dark(path, value="4"):
@@ -302,32 +340,52 @@ def write_dark(path, value="4"):
 
 
 def go_dark():
-    """Switch the panel off. Dark must be dark. Returns the exit code: 0 when a
-    panel reads Off, 1 when it stayed On and bl_power had to be written."""
+    """Switch the panel off. Dark must be dark. Uses the three answers of
+    panel_state() ("on" / "off" / None, the same as panel_state() in
+    taos-screen-guard). Returns the exit code: 0 when a panel reads Off; 1 when
+    it stayed On, or when no panel's dpms could be read. Every way out logs its
+    line, whether or not a write went through (the log must never hang on a
+    write)."""
     # Tell the console to go dark by itself after a minute: a key press lights a
-    # dark console again.
+    # dark console again. O_NOCTTY: this unit's process is a session leader, and
+    # a plain open of /dev/tty1 can make it the controlling terminal, which is
+    # hung up when the program ends.
     try:
-        with open(console_file(), "w", encoding="utf-8") as f:
-            f.write("\x1b[9;1]")
+        fd = os.open(console_file(), os.O_WRONLY | os.O_NOCTTY)
+        try:
+            os.write(fd, b"\x1b[9;1]")
+        finally:
+            os.close(fd)
     except OSError as exc:
         print("taos-screen-fallback: could not write the console: %s" % exc,
               file=sys.stderr)
     # fb0/blank: 4 = console blank, the console goes dark on its own.
     write_dark(fb_blank_file())
-    # Read the dpms of every connected real panel until none says On.
+    # Read the dpms of every connected real panel until none says On. The loop
+    # also retries while the state is None (a dpms that cannot be read may
+    # become readable); only "off" ends it early.
+    state = None
     for _ in range(panel_tries()):
-        if not panel_lit():
-            return 0
+        state = panel_state()
+        if state == "off":
+            break
         _sleep(panel_retry())
-    if not panel_lit():
+    if state == "off":
+        # A panel reads Off: dark, exit 0. bl_power is left alone.
         return 0
-    # Still On: write bl_power of the backlight, log, exit 1.
-    wrote = False
+    if state is None:
+        # No panel whose dpms could be read, after the tries: write bl_power too,
+        # log that the panel state could not be read, exit 1. The log line goes
+        # out whether or not a write went through.
+        for path in glob.glob(blpower_glob()):
+            write_dark(path)
+        _log("the panel state could not be read")
+        return 1
+    # Still On after the tries: write bl_power of the backlight, log, exit 1.
+    # The log line goes out whether or not a write went through.
     for path in glob.glob(blpower_glob()):
-        if write_dark(path):
-            wrote = True
-    if wrote:
-        _log("the panel could not be switched off")
+        write_dark(path)
+    _log("the panel could not be switched off")
     return 1
 
 
@@ -364,10 +422,23 @@ def main():
 
     # No status page: wait for the session to settle, then switch the panel dark.
     # Dark must be dark (OLED).
-    wait_for_session_settled()
-    if any_up():
-        # Something else (the kiosk, Plasma Mobile, the status page) is up or
-        # starting: the panel is left alone, nothing is written.
+    if not wait_for_session_settled():
+        # The session never settled: it did not stop. Write nothing, log that
+        # the screen may still be lit, exit 1.
+        _log("the session did not stop, the screen may still be lit, "
+             "repair over ssh or USB")
+        return 1
+    up = up_unit()
+    if up == "unknown":
+        # systemctl gave no answer for one of the four: not known. Write nothing,
+        # log it, exit 1.
+        _log("systemctl gave no answer about the screen units; "
+             "nothing was written, repair over ssh or USB")
+        return 1
+    if up is not None:
+        # Another screen unit is up or starting: the panel is left alone, one log
+        # line that names it, exit 0.
+        _log("%s is up; the panel is left alone" % up)
         return 0
     _log("the native session failed, no status page is installed, "
          "the screen stays dark, repair over ssh or USB")

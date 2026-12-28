@@ -9,8 +9,11 @@
 #   4. the screen fallback (tsk-7hzida): with setting `kiosk` a failing session brings the kiosk stand-in; with
 #      setting `native` and no status unit neither the kiosk nor any other screen unit is active, and the log line
 #      is in the journal; with `native` and a status stand-in that one is active and neither the kiosk nor the
-#      session is. Every mode of part 2 is repeated with setting `native`, and the session's child (sleep 98765)
-#      is gone within 10 s of the stop (the logind drop-in's KillUserProcesses=yes; RED without it).
+#      session is. Every mode of part 2 is repeated with setting `native`, and the session's child (setsid sleep
+#      98765, off the terminal so only KillUserProcesses can end it) is gone within 10 s of the stop.
+#   5. the counter proof: with the drop-in set to KillUserProcesses=no the child MUST be left behind, so the
+#      child_gone checks above are not vacuous. This runs in every run, not only on request; CI shows both
+#      directions and the output goes in the PR text.
 set -u
 STARTS=${STARTS:-20}
 KWIN=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,9 +36,12 @@ wait_for() {
     return 1
 }
 # child_alive: exact match on the whole command line, so sleep 987654 does not count.
+# A process that exits between the glob and the read makes the shell print
+# "cannot open /proc/N/cmdline": the whole read is wrapped in 2>/dev/null so the
+# check stays quiet (item 11).
 child_alive() {
     for d in /proc/[0-9]*/cmdline; do
-        cl=$(tr '\0' ' ' <"$d" 2>/dev/null) || continue
+        cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
         [ "${cl% }" = "$CHILD_CMD" ] && return 0
     done
     return 1
@@ -81,8 +87,14 @@ echo "MAIN session=${XDG_SESSION_ID:-none} vt=${XDG_VTNR:-none} rt=${XDG_RUNTIME
 # RED without it). This proves the session's scope only, NOT the user manager's
 # units (taos-screen-guard, taos-power-key): those run under the person's user
 # manager and go on for as long as any login of the account exists.
-sleep 98765 &
-echo "CHILD started $!" >>/run/taos-start-test
+# setsid (item 8): the unit has TTYVHangup=yes, so a child on that terminal is
+# ended by the hang-up when the session stops, and the check would pass without
+# the drop-in proving nothing. setsid moves the child off the terminal, so only
+# KillUserProcesses=yes can end it.
+setsid sleep 98765 &
+# The CHILD line goes to a file of its own (item 10): the old checks in part 2
+# want exactly "MAIN MAIN READY" in $LOG, and this line would break them.
+echo "CHILD started $!" >/run/taos-start-test.child
 case $(cat /run/taos-start-test.mode) in
 ends) exit 0 ;;
 ends-later) sleep 2; echo "MAIN ends" >>/run/taos-start-test; exit 0 ;;
@@ -127,7 +139,10 @@ printf '[Unit]\nStartLimitIntervalSec=0\n' >/etc/systemd/system/taos-mobile.serv
 # tsk-7hzida: install the logind drop-in and reload logind (throwaway machine, so that is allowed).
 # KillUserProcesses=yes makes logind end what the stopped session left behind; the
 # sleep 98765 child in the stand-in session proves it. RED without the drop-in.
-cp "$KWIN"/etc/logind-taos-phone.conf /etc/systemd/logind.conf.d/50-taos-phone.conf
+# The folder may not exist on the runner (item 7): mkdir -p first, and stop when
+# the copy fails, or the rest of the run proves nothing.
+mkdir -p /etc/systemd/logind.conf.d || { echo "refused: cannot make /etc/systemd/logind.conf.d" >&2; exit 2; }
+cp "$KWIN"/etc/logind-taos-phone.conf /etc/systemd/logind.conf.d/50-taos-phone.conf || { echo "refused: cannot copy the logind drop-in" >&2; exit 2; }
 systemctl daemon-reload
 systemctl reload-or-restart systemd-logind.service 2>/dev/null || systemctl restart systemd-logind.service
 sleep 1
@@ -229,6 +244,7 @@ for m in hangs ends ends-later fails-later; do
     [ "$(state taos-kiosk)" != active ] || fail "native/no-status $m: the kiosk came back (it must not)"
     [ "$(state taos-mobile)" != active ] || fail "native/no-status $m: the session is still active"
     [ "$(state plasma-mobile)" != active ] || fail "native/no-status $m: Plasma Mobile is active"
+    [ "$(state taos-status)" != active ] || fail "native/no-status $m: the status page is active (it must not be installed)"
     child_gone || fail "native/no-status $m: the session's child is still running"
     echo "native/no-status $m: kiosk=$(state taos-kiosk) session=$(state taos-mobile) status=$(state taos-status)"
     # 4b: setting native, a status stand-in installed: that one is active, and
@@ -250,36 +266,44 @@ done
 systemctl stop taos-status.service
 systemctl reset-failed
 
-# ---- 4c: the RED run for KillUserProcesses=yes (optional, TAOS_RED=1) ------------------------------------------
-# Without the drop-in's KillUserProcesses=yes the session's child must be left
-# behind: the child_gone check then FAILS, and that failure output is what goes
-# into the PR text. On a CI machine that has KillUserProcesses on by default, set
-# it to no there first (the card's instruction); the run then proves the setting,
-# not the machine's default. This run exits 1 on purpose: it is the RED proof.
-if [ "${TAOS_RED:-}" = 1 ]; then
-    echo "RED run: KillUserProcesses=no; the child_gone check must FAIL (paste this output in the PR)"
-    printf '[Login]\nKillUserProcesses=no\n' >/etc/systemd/logind.conf.d/50-taos-phone.conf
-    systemctl daemon-reload
-    systemctl reload-or-restart systemd-logind.service 2>/dev/null || systemctl restart systemd-logind.service
-    sleep 1
-    mode hangs; reset; setting native
-    rm -f /etc/systemd/system/taos-status.service
-    systemctl daemon-reload
-    systemctl start --no-block taos-mobile.service
-    child_up 5 || { echo "RED control failed: the session's child never started"; exit 1; }
-    n=200
-    while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do
-        sleep 0.2; n=$((n - 1))
+# ---- 5: the counter proof (item 9, part of every run) ------------------------------------------
+# With KillUserProcesses=no the session's child must be left behind: that proves
+# the child_gone checks above are not vacuous, they really prove the drop-in.
+# Write the drop-in with KillUserProcesses=no, restart logind, run once, the child
+# MUST still be there (else fail), kill it by its pid, put the real drop-in back,
+# restart logind, then the normal parts above have already run. CI shows both
+# directions and the output goes in the PR text.
+echo "counter: writing KillUserProcesses=no"
+printf '[Login]\nKillUserProcesses=no\n' >/etc/systemd/logind.conf.d/50-taos-phone.conf || { echo "refused: cannot write the counter drop-in" >&2; exit 2; }
+systemctl daemon-reload
+systemctl reload-or-restart systemd-logind.service 2>/dev/null || systemctl restart systemd-logind.service
+sleep 1
+mode hangs; reset; setting kiosk
+systemctl start --no-block taos-mobile.service
+child_up 5 || { echo "FAIL: counter: the session's child never started"; bad=1; }
+# The session fails and the kiosk comes back (setting kiosk); the child must be
+# left behind, because KillUserProcesses=no.
+wait_for 25 taos-kiosk active || echo "counter: the kiosk did not come back (not fatal for the counter)"
+sleep 10
+if child_alive; then
+    echo "counter: the child (sleep 98765) is still running with KillUserProcesses=no, as it must be"
+    # Kill it by its pid so the machine is clean.
+    for d in /proc/[0-9]*/cmdline; do
+        cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+        if [ "${cl% }" = "$CHILD_CMD" ]; then
+            pid=${d#/proc/}; pid=${pid%/cmdline}
+            kill "$pid" 2>/dev/null
+        fi
     done
-    sleep 10
-    if child_alive; then
-        echo "RED (as it must be): the session's child (sleep 98765) is still running without KillUserProcesses=yes"
-        echo "RED: FAIL: native/no-status hangs: the session's child (sleep 98765) is still running after the stop"
-        exit 1
-    fi
-    echo "RED could not be shown: the child is gone even with KillUserProcesses=no (the machine has it on by default; set it to no)" >&2
-    exit 1
+else
+    fail "counter: the child is gone even with KillUserProcesses=no; the child_gone checks prove nothing"
 fi
+# Put the real drop-in back and restart logind, so the machine is clean.
+cp "$KWIN"/etc/logind-taos-phone.conf /etc/systemd/logind.conf.d/50-taos-phone.conf || { echo "refused: cannot restore the logind drop-in" >&2; exit 2; }
+systemctl daemon-reload
+systemctl reload-or-restart systemd-logind.service 2>/dev/null || systemctl restart systemd-logind.service
+sleep 1
+reset
 
 [ "$bad" = 0 ] || { journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -60; exit 1; }
 echo "session start: ok"

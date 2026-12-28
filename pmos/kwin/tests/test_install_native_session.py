@@ -1312,19 +1312,27 @@ def test_a_first_install_gets_the_fallback_program_and_unit(rig):
 
 def test_a_phone_with_the_old_units_gets_the_new_ones_by_running_the_installer_again(rig):
     """tsk-7hzida first-install rule, the upgrade side: a phone that has the OLD
-    units (OnFailure=taos-kiosk.service) gets the new ones by running the
-    installer again."""
-    # Install once with the current (old) units, then hand-edit the two units back
-    # to the kiosk OnFailure, then install again and check they are replaced.
+    units (OnFailure=taos-kiosk.service) and neither the fallback program nor its
+    unit gets both, and the new units, by running the installer again."""
+    # An old phone has the OLD units and no fallback program or unit. Install
+    # once, then put the phone back to that state: the two units hand-edited to
+    # the kiosk OnFailure, and the fallback program and unit removed. Running the
+    # installer again must bring all of them.
     assert rig.install().returncode == 0
     for name in ("taos-mobile.service", "taos-mobile-ready.service"):
         p = rig.root / "etc/systemd/system" / name
         text = p.read_text().replace("OnFailure=taos-screen-fallback.service",
                                      "OnFailure=taos-kiosk.service")
         p.write_text(text)
-    # The fallback program is gone after a fresh uninstall would remove it; put it
-    # back by hand to prove the reinstall replaces the units, not just adds files.
+    (rig.root / "usr/local/bin/taos-screen-fallback").unlink()
+    (rig.root / "etc/systemd/system/taos-screen-fallback.service").unlink()
+    # The phone is now old: no fallback program, no fallback unit, kiosk OnFailure.
+    assert not (rig.root / "usr/local/bin/taos-screen-fallback").exists()
+    assert not (rig.root / "etc/systemd/system/taos-screen-fallback.service").exists()
+    # Install again: the program, its unit and the new units all come back.
     assert rig.install().returncode == 0
+    assert (rig.root / "usr/local/bin/taos-screen-fallback").exists()
+    assert (rig.root / "etc/systemd/system/taos-screen-fallback.service").exists()
     for name in ("taos-mobile.service", "taos-mobile-ready.service"):
         text = (rig.root / "etc/systemd/system" / name).read_text()
         onfailure = [ln for ln in text.splitlines() if ln.startswith("OnFailure=")]
