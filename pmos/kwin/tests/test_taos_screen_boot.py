@@ -7,7 +7,9 @@ the tests can replay the log and check that no step ever left both units off.
 """
 from __future__ import annotations
 
+import fcntl
 import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -31,18 +33,57 @@ printf "%s\\n" "$*" >> "$TAOS_TEST_SYSTEMCTL_LOG"
 state_file="$TAOS_TEST_STATE"
 unit=""
 for a in "$@"; do case "$a" in *.service) unit="$a" ;; esac; done
+# A word override file TAOS_TEST_WORDS/<verb>-<unit> makes this verb answer
+# that word for that unit instead of the state file. It is used by the lock
+# round tests (the enable word, the re-read after the sync).
+word=""
+if [ -n "$TAOS_TEST_WORDS" ] && [ -f "$TAOS_TEST_WORDS/$1-$unit" ]; then
+    word=$(cat "$TAOS_TEST_WORDS/$1-$unit")
+fi
+# A refuse file TAOS_TEST_REFUSE/<verb>-<unit> makes this verb exit 1 for this
+# unit, after the call is logged.
+if [ -n "$TAOS_TEST_REFUSE" ] && [ -f "$TAOS_TEST_REFUSE/$1-$unit" ]; then
+    exit 1
+fi
+# An answer file TAOS_TEST_ANSWERS/<verb>-<n>-<unit> answers the n-th call of
+# this verb for this unit; the counter file beside it counts the calls. Used
+# for the f test (first enabled, second disabled).
+n_file="$TAOS_TEST_ANSWERS/$1-$unit-n"
+if [ -z "$word" ] && [ -n "$TAOS_TEST_ANSWERS" ]; then
+    n=0
+    [ -f "$n_file" ] && n=$(cat "$n_file")
+    n=$((n + 1))
+    printf "%s" "$n" > "$n_file"
+    ans_file="$TAOS_TEST_ANSWERS/$1-$n-$unit"
+    if [ -f "$ans_file" ]; then
+        word=$(cat "$ans_file")
+    fi
+fi
 case "$1" in
     enable)
-        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"
-        printf "%s enabled\\n" "$unit" >> "$state_file.new"
-        mv "$state_file.new" "$state_file" ;;
+        if [ -n "$word" ]; then
+            : # the override word stands in for the enable result
+        else
+            grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"
+            printf "%s enabled\\n" "$unit" >> "$state_file.new"
+            mv "$state_file.new" "$state_file"
+        fi ;;
     disable)
-        if [ -n "$TAOS_TEST_KEEP" ] && [ -f "$TAOS_TEST_KEEP/$unit" ]; then
+        if [ -n "$word" ]; then
+            : # the override word stands in for the disable result
+        elif [ -n "$TAOS_TEST_KEEP" ] && [ -f "$TAOS_TEST_KEEP/$unit" ]; then
             exit 0
-        fi
-        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"
-        mv "$state_file.new" "$state_file" ;;
+        else
+            grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"
+            mv "$state_file.new" "$state_file"
+        fi ;;
     is-enabled)
+        if [ -n "$word" ]; then
+            if [ "$word" = enabled ] || [ "$word" = enabled-runtime ] || [ "$word" = alias ]; then
+                echo "$word"; exit 0
+            fi
+            echo "$word"; exit 1
+        fi
         if grep -qx "$unit enabled" "$state_file" 2>/dev/null; then
             echo enabled; exit 0
         fi
@@ -84,6 +125,16 @@ class Rig:
         self.loaddir.mkdir()
         self.disable_faildir = tmp_path / "disable-faildir"
         self.disable_faildir.mkdir()
+        # The lock the program takes lives under /run through under(), so the
+        # fake root needs a run folder (the real /run is not writable by the
+        # test user). words/ and answers/ drive the stub's per-unit answers.
+        (self.root / "run").mkdir()
+        self.words = tmp_path / "words"
+        self.words.mkdir()
+        self.answers = tmp_path / "answers"
+        self.answers.mkdir()
+        self.refuse = tmp_path / "refuse"
+        self.refuse.mkdir()
         self.bindir = tmp_path / "stub-bin"
         self.bindir.mkdir()
         systemctl = self.bindir / "systemctl"
@@ -98,6 +149,9 @@ class Rig:
         e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
         e["TAOS_TEST_LOADDIR"] = str(self.loaddir)
         e["TAOS_TEST_KEEP"] = str(self.disable_faildir)
+        e["TAOS_TEST_WORDS"] = str(self.words)
+        e["TAOS_TEST_ANSWERS"] = str(self.answers)
+        e["TAOS_TEST_REFUSE"] = str(self.refuse)
         for key, val in extra.items():
             if val is None:
                 e.pop(key, None)
@@ -124,6 +178,10 @@ class Rig:
         if not self.state.exists():
             return set()
         return {line.split()[0] for line in self.state.read_text().splitlines() if line.strip()}
+
+    def lock_path(self):
+        """The lock file the program takes, under the fake root's run folder."""
+        return self.root / "run" / "taos-screen-boot.lock"
 
 
 def set_state(rig, *units):
@@ -192,11 +250,8 @@ def test_every_step_leaves_at_least_one_unit_on(tmp_path):
 def test_enable_fails_leaves_the_other_unit_untouched(tmp_path):
     r = Rig(tmp_path / "a", screen="kiosk")
     set_state(r, "taos-kiosk.service")
-    # A stub that refuses the enable of the screen unit.
-    (r.bindir / "systemctl").write_text(SYSTEMCTL_STUB.replace(
-        '    enable)\n        grep -vx',
-        '    enable)\n        [ "$unit" = taos-screen.service ] && exit 1\n'
-        '        grep -vx'))
+    # The stub refuses the enable of the screen unit (exit 1, logged).
+    (r.refuse / "enable-taos-screen.service").write_text("")
     done = r.run("on")
     assert done.returncode == 1
     assert "disable" not in " ".join(r.enable_disable_calls())
@@ -207,12 +262,9 @@ def test_enable_fails_leaves_the_other_unit_untouched(tmp_path):
 def test_enable_says_ok_but_not_enabled_leaves_the_other_untouched(tmp_path):
     r = Rig(tmp_path / "b", screen="kiosk")
     set_state(r, "taos-kiosk.service")
-    # enable exits 0 but the state file is NOT written, so is-enabled says disabled.
-    (r.bindir / "systemctl").write_text(SYSTEMCTL_STUB.replace(
-        '    enable)\n        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"\n'
-        '        printf "%s enabled\\n" "$unit" >> "$state_file.new"\n'
-        '        mv "$state_file.new" "$state_file" ;;',
-        '    enable)\n        exit 0 ;;'))
+    # enable exits 0 but the state file is NOT written, so is-enabled says
+    # disabled: the override word makes the stub's enable branch a no-op.
+    (r.words / "enable-taos-screen.service").write_text("noop\n")
     done = r.run("on")
     assert done.returncode == 1
     assert "disable" not in " ".join(r.enable_disable_calls())
@@ -224,19 +276,13 @@ def test_enable_says_ok_but_not_enabled_leaves_the_other_untouched(tmp_path):
 def test_disable_fails_leaves_both_on_and_says_so(tmp_path):
     r = Rig(tmp_path, screen="kiosk")
     set_state(r, "taos-kiosk.service")
-    (r.bindir / "systemctl").write_text(SYSTEMCTL_STUB.replace(
-        '    disable)\n'
-        '        if [ -n "$TAOS_TEST_KEEP" ] && [ -f "$TAOS_TEST_KEEP/$unit" ]; then\n'
-        '            exit 0\n'
-        '        fi\n'
-        '        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"\n'
-        '        mv "$state_file.new" "$state_file" ;;',
-        '    disable)\n        exit 1 ;;'))
+    # The stub refuses the disable of the kiosk unit (exit 1, logged).
+    (r.refuse / "disable-taos-kiosk.service").write_text("")
     done = r.run("on")
     assert done.returncode == 1
     # The screen unit was enabled and the kiosk disable failed: both are on.
     assert r.state_units() == {"taos-screen.service", "taos-kiosk.service"}
-    assert "both are on" in done.stderr
+    assert "on now: both" in done.stderr
 
 
 # 6. on with a missing, empty or unknown setting, with each of the three files
@@ -411,3 +457,146 @@ def test_on_with_a_damaged_setting_file_changes_nothing(tmp_path):
     assert done.returncode == 1
     assert "the screen setting is missing, empty or unknown" in done.stderr
     assert r.enable_disable_calls() == []
+
+
+# Lock round from the root read of 0a5e881 (taOS-dev 16924, taosmobile-dev
+# 16925). Each of these is red against 0a5e881, except b and g, which cannot
+# be red there because that version takes no lock at all (said in the PR text).
+
+
+def hold_lock(rig):
+    """Take the program's lock file from the test side and return the fd."""
+    rig.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(rig.lock_path()),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+# a. The test holds the lock: on and off each exit 1, the systemctl log is
+# empty, stderr is not empty. Release it: on works.
+@needs_no_root
+def test_on_and_off_refuse_while_the_lock_is_held(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    fd = hold_lock(r)
+    try:
+        for command in ("on", "off"):
+            done = r.run(command)
+            assert done.returncode == 1, (command, done.stdout, done.stderr)
+            assert r.calls() == [], (command, r.calls())
+            assert done.stderr.strip() != "", command
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    done = r.run("on")
+    assert done.returncode == 0, done.stderr
+    assert r.enable_disable_calls() == [
+        "enable taos-screen.service", "disable taos-kiosk.service"]
+
+
+# b. The lock of taos-screen-set (var/lib/taos/screen.lock) is held: on still
+# works. This one cannot be red on 0a5e881, which takes no lock at all.
+@needs_no_root
+def test_on_works_while_the_screen_set_lock_is_held(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    set_lock = r.root / "var/lib/taos/screen.lock"
+    fd = os.open(str(set_lock),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        done = r.run("on")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert done.returncode == 0, done.stderr
+    assert r.enable_disable_calls() == [
+        "enable taos-screen.service", "disable taos-kiosk.service"]
+
+
+# c. The lock path is a symlink: exit 1, no systemctl call, the link target is
+# untouched.
+@needs_no_root
+def test_a_symlinked_lock_path_is_refused(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    target = tmp_path / "lock-target"
+    target.write_text("keep me\n")
+    r.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(target), str(r.lock_path()))
+    done = r.run("on")
+    assert done.returncode == 1
+    assert r.calls() == []
+    assert done.stderr.strip() != ""
+    assert target.read_text() == "keep me\n"
+
+
+# d. The lock file existed with 0644: afterwards 0600.
+@needs_no_root
+def test_the_lock_file_is_chmod_0600(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    r.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    r.lock_path().write_text("")
+    os.chmod(r.lock_path(), 0o644)
+    done = r.run("on")
+    assert done.returncode == 0, done.stderr
+    assert stat.S_IMODE(r.lock_path().stat().st_mode) == 0o600
+    # Never deleted: the file is still there after the run.
+    assert r.lock_path().exists()
+
+
+# e. enable exits 0 but the word is enabled-runtime (or alias): exit 1, no
+# disable call. For on and for off. The three ON_WORDS stay for the question
+# after the disable and for status.
+@needs_no_root
+@pytest.mark.parametrize("word", ["enabled-runtime", "alias"])
+def test_a_first_unit_that_is_not_exactly_enabled_is_refused(tmp_path, word):
+    for command, screen, start, first, second in (
+            ("on", "kiosk", ("taos-kiosk.service",),
+             "taos-screen.service", "taos-kiosk.service"),
+            ("off", "native", ("taos-screen.service",),
+             "taos-kiosk.service", "taos-screen.service")):
+        r = Rig(tmp_path / (command + word), screen=screen)
+        set_state(r, *start)
+        # enable exits 0 (the stub always does), but the word that comes back
+        # for the unit is enabled-runtime or alias, never the exact enabled.
+        (r.words / ("is-enabled-" + first)).write_text(word + "\n")
+        done = r.run(command)
+        assert done.returncode == 1, (command, word, done.stderr)
+        assert r.enable_disable_calls() == ["enable " + first], (
+            command, word, r.enable_disable_calls())
+        assert done.stderr.strip() != ""
+
+
+# f. The first is-enabled of the first unit says enabled, the second (the re-read
+# after the sync) says disabled: exit 1, no disable call.
+@needs_no_root
+def test_a_first_unit_that_changes_before_the_disable_is_refused(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    # First is-enabled of the screen unit: enabled. Second: disabled.
+    (r.answers / "is-enabled-1-taos-screen.service").write_text("enabled\n")
+    (r.answers / "is-enabled-2-taos-screen.service").write_text("disabled\n")
+    done = r.run("on")
+    assert done.returncode == 1, done.stderr
+    assert r.enable_disable_calls() == ["enable taos-screen.service"], (
+        r.enable_disable_calls())
+    assert done.stderr.strip() != ""
+
+
+# g. status while the lock is held answers as usual. This one cannot be red on
+# 0a5e881 either: status takes no lock there, and none here.
+@needs_no_root
+def test_status_answers_while_the_lock_is_held(tmp_path):
+    r = Rig(tmp_path)
+    set_state(r, "taos-kiosk.service")
+    fd = hold_lock(r)
+    try:
+        done = r.run("status")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "off"

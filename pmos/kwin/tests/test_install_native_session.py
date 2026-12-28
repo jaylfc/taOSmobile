@@ -65,7 +65,7 @@ class Rig:
             write(self.root / name, text)
         write(self.root / "usr/bin/setfacl", "#!/bin/sh\n", 0o755)
         for d in ("etc/pam.d", "etc/polkit-1/rules.d", "etc/systemd/system", "etc/systemd/user", "usr/local/bin",
-                  "var/lib", "opt", "home/jay"):
+                  "var/lib", "opt", "home/jay", "run"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         for f in ELVES:
             write(self.bundle / f, AARCH64 + f.encode(), 0o755)
@@ -977,10 +977,13 @@ show) echo loaded ;;
 esac''' % (rig.log, state))
     write(state, "taos-kiosk.service\n", 0o644)
     env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"]), "TAOS_ROOT": str(rig.root)}
+    # Only the part of the log written after the program started counts: the
+    # installer run above logged its own systemctl calls to the same file.
+    n_before = len(rig.calls())
     r = subprocess.run(["python3", str(installed), "on"], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     # `on` enabled the screen unit first, read it back, then disabled the kiosk unit.
-    log = rig.calls()
+    log = rig.calls()[n_before:]
     assert "enable taos-screen.service" in log and "disable taos-kiosk.service" in log
     assert log.index("enable taos-screen.service") < log.index("disable taos-kiosk.service")
     now = state.read_text().split()

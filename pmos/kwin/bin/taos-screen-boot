@@ -9,7 +9,12 @@ moves the boot choice between the two, in the one order that is safe: at every
 moment at least one of the two units stays enabled. When both are enabled
 taos-screen-start starts nothing and the kiosk comes up, so a power cut in the
 middle of a switch is harmless. A failing step stops there and says what is on
-now; it does not undo, because both on is the safe state.
+now; it does not undo, because both on is the safe state. `on` and `off` run
+as a whole under one exclusive lock of their own
+(/run/taos-screen-boot.lock, the shape of the lock in taos-screen-set), so two
+runs at once cannot leave no screen enabled. `status` takes no lock. The unit
+switched to must read back the exact word `enabled` before the other one is
+disabled, and is read once more after the sync, directly before the disable.
 
     on   the screen setting decides what starts at boot: enable
          taos-screen.service first, then disable taos-kiosk.service.
@@ -43,9 +48,11 @@ is skipped. As root it is ignored, like TAOS_SCREEN_FILE in taos-screen-set.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
+import time
 
 SCREEN_UNIT = "taos-screen.service"
 KIOSK_UNIT = "taos-kiosk.service"
@@ -63,6 +70,12 @@ SETTING_UNIT = {
 }
 ON_WORDS = ("enabled", "enabled-runtime", "alias")
 TIMEOUT = 30
+# The lock of one whole on/off run. Its own file, not the one of
+# taos-screen-set: off is the way back and must not depend on that folder.
+# Never deleted; under() so TAOS_ROOT counts in tests.
+LOCK_FILE = "/run/taos-screen-boot.lock"
+LOCK_TIMEOUT = 5.0
+LOCK_RETRY = 0.05
 
 
 def root_or_fail():
@@ -89,6 +102,38 @@ def taos_root():
 
 def under(path):
     return taos_root() + path
+
+
+def lock():
+    """Take the lock file or None. Mode 0600 even when it already existed.
+
+    The shape of _lock in taos-screen-set: O_RDWR, O_CREAT, O_NOFOLLOW,
+    O_CLOEXEC, fchmod 0600, LOCK_EX with LOCK_NB, retry 0.05 s, limit 5 s.
+    Not opened or not got in time: one line on stderr and None.
+    """
+    try:
+        fd = os.open(under(LOCK_FILE),
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as exc:
+        print("taos-screen-boot: %s" % exc, file=sys.stderr)
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                print("taos-screen-boot: another taos-screen-boot holds the "
+                      "lock; try again", file=sys.stderr)
+                return None
+            time.sleep(LOCK_RETRY)
 
 
 def systemctl(args):
@@ -168,23 +213,38 @@ def enable_then_disable(first, second):
 
     Returns 0 when both steps landed, else 1. A failing step stops there and
     says what is on now; it does not undo, because both on is the safe state.
+
+    The unit switched to must read back the exact word `enabled`:
+    enabled-runtime is gone at the next boot and alias does not say the boot
+    wants the unit. The three ON_WORDS stay for the question after the
+    disable (is the other one still on) and for status. The first unit is read
+    once more after the sync, directly before the disable: the installer or a
+    person can call systemctl without our lock.
     """
     code, _word = systemctl(["enable", first])
     if code != 0:
         print("taos-screen-boot: could not enable %s; on now: %s"
               % (first, on_now_text()), file=sys.stderr)
         return 1
-    if not is_on(first):
-        print("taos-screen-boot: %s is not enabled after enable; on now: %s"
-              % (first, on_now_text()), file=sys.stderr)
+    word = is_enabled_word(first)
+    if word != "enabled":
+        print("taos-screen-boot: %s is not exactly enabled after enable "
+              "(word: %s); on now: %s" % (first, word or "no answer",
+                                          on_now_text()), file=sys.stderr)
         return 1
     # Sync before the disable: a power cut must not find only the second
     # change on disk.
     os.sync()
+    word = is_enabled_word(first)
+    if word != "enabled":
+        print("taos-screen-boot: %s is not exactly enabled before the disable "
+              "(word: %s); nothing else changed" % (first, word or "no answer"),
+              file=sys.stderr)
+        return 1
     code, _word = systemctl(["disable", second])
     if code != 0:
-        print("taos-screen-boot: could not disable %s; both are on now, which "
-              "is safe" % second, file=sys.stderr)
+        print("taos-screen-boot: could not disable %s; on now: %s"
+              % (second, on_now_text()), file=sys.stderr)
         return 1
     word = is_enabled_word(second)
     if not word:
@@ -236,9 +296,15 @@ def main(argv):
             return 1
         print(answer)
         return 0
-    if word == "on":
-        return cmd_on()
-    return cmd_off()
+    lock_fd = lock()
+    if lock_fd is None:
+        return 1
+    try:
+        if word == "on":
+            return cmd_on()
+        return cmd_off()
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
