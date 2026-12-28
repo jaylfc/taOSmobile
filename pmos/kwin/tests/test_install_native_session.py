@@ -951,6 +951,7 @@ def test_the_boot_command_is_installed_755_and_uninstall_removes_it(rig):
     assert not installed.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="TAOS_ROOT counts only when not root")
 def test_a_first_install_gets_the_boot_command_and_on_works_right_after(rig):
     """tsk-qdfpc4 first-install rule: an empty root gets the program and `on` works with nothing set by hand."""
     assert rig.install().returncode == 0
