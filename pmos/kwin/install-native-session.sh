@@ -603,6 +603,9 @@ put "$HERE/bin/taos-screen-set" /usr/local/bin/taos-screen-set 755
 put "$HERE/bin/taos-screen-boot" /usr/local/bin/taos-screen-boot 755
 put "$HERE/bin/taos-screen-start" /usr/local/bin/taos-screen-start 755
 put "$HERE/systemd/taos-screen.service" /etc/systemd/system/taos-screen.service 644
+# tsk-7hzida: the screen fallback, the way back that is not always the kiosk.
+put "$HERE/bin/taos-screen-fallback" /usr/local/bin/taos-screen-fallback 755
+put "$HERE/systemd/taos-screen-fallback.service" /etc/systemd/system/taos-screen-fallback.service 644
 
 # The screen step needs its setting's folder and a default. The folder was guarded above; now make it
 # (root 755, journaled) when it is missing, then write the default `kiosk` through the installed

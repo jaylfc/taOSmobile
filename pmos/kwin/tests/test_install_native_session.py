@@ -1269,3 +1269,88 @@ def test_the_powerdevil_check_fails_on_a_made_up_unit(tmp_path):
     bad = run(check)
     assert bad.returncode == 1
     assert line in bad.stderr and "made-up.service names a Plasma power service" in bad.stderr
+
+
+# ---- tsk-7hzida: the screen fallback, the logind drop-in, and the first install -------------
+def test_the_fallback_program_and_unit_are_installed_755_644_and_uninstall_removes_them(rig):
+    """tsk-7hzida point 5: the installer puts taos-screen-fallback (755) and its unit
+    (644) with `put`, so the journal and --uninstall handle them like every other
+    file. taos-status.service is NOT part of this card."""
+    assert rig.install().returncode == 0
+    program = rig.root / "usr/local/bin/taos-screen-fallback"
+    unit_file = rig.root / "etc/systemd/system/taos-screen-fallback.service"
+    assert program.exists() and stat.S_IMODE(program.stat().st_mode) == 0o755
+    assert os.access(program, os.X_OK)
+    assert unit_file.exists() and stat.S_IMODE(unit_file.stat().st_mode) == 0o644
+    # The unit names the program and is the OnFailure target of the session.
+    text = unit_file.read_text()
+    assert "ExecStart=/usr/local/bin/taos-screen-fallback" in text
+    assert "Type=oneshot" in text
+    assert "StartLimitIntervalSec=0" in text
+    assert "RemainAfterExit" not in text
+    assert "[Install]" not in text
+    # taos-status.service is not installed by this card.
+    assert not (rig.root / "etc/systemd/system/taos-status.service").exists()
+    # Both files are in the journal, so --uninstall takes them away.
+    assert rig.run("--uninstall").returncode == 0
+    assert not program.exists()
+    assert not unit_file.exists()
+
+
+def test_a_first_install_gets_the_fallback_program_and_unit(rig):
+    """tsk-7hzida first-install rule: a phone flashed for the first time gets the
+    program, its unit and both changed units with nothing set by hand."""
+    assert rig.install().returncode == 0
+    assert (rig.root / "usr/local/bin/taos-screen-fallback").exists()
+    assert (rig.root / "etc/systemd/system/taos-screen-fallback.service").exists()
+    # Both changed units name the fallback in OnFailure and not the kiosk there.
+    for name in ("taos-mobile.service", "taos-mobile-ready.service"):
+        text = (rig.root / "etc/systemd/system" / name).read_text()
+        onfailure = [ln for ln in text.splitlines() if ln.startswith("OnFailure=")]
+        assert onfailure == ["OnFailure=taos-screen-fallback.service"], (name, onfailure)
+
+
+def test_a_phone_with_the_old_units_gets_the_new_ones_by_running_the_installer_again(rig):
+    """tsk-7hzida first-install rule, the upgrade side: a phone that has the OLD
+    units (OnFailure=taos-kiosk.service) and neither the fallback program nor its
+    unit gets both, and the new units, by running the installer again."""
+    # An old phone has the OLD units and no fallback program or unit. Install
+    # once, then put the phone back to that state: the two units hand-edited to
+    # the kiosk OnFailure, and the fallback program and unit removed. Running the
+    # installer again must bring all of them.
+    assert rig.install().returncode == 0
+    for name in ("taos-mobile.service", "taos-mobile-ready.service"):
+        p = rig.root / "etc/systemd/system" / name
+        text = p.read_text().replace("OnFailure=taos-screen-fallback.service",
+                                     "OnFailure=taos-kiosk.service")
+        p.write_text(text)
+    (rig.root / "usr/local/bin/taos-screen-fallback").unlink()
+    (rig.root / "etc/systemd/system/taos-screen-fallback.service").unlink()
+    # The phone is now old: no fallback program, no fallback unit, kiosk OnFailure.
+    assert not (rig.root / "usr/local/bin/taos-screen-fallback").exists()
+    assert not (rig.root / "etc/systemd/system/taos-screen-fallback.service").exists()
+    # Install again: the program, its unit and the new units all come back.
+    assert rig.install().returncode == 0
+    assert (rig.root / "usr/local/bin/taos-screen-fallback").exists()
+    assert (rig.root / "etc/systemd/system/taos-screen-fallback.service").exists()
+    for name in ("taos-mobile.service", "taos-mobile-ready.service"):
+        text = (rig.root / "etc/systemd/system" / name).read_text()
+        onfailure = [ln for ln in text.splitlines() if ln.startswith("OnFailure=")]
+        assert onfailure == ["OnFailure=taos-screen-fallback.service"], (name, onfailure)
+
+
+def test_the_logind_drop_in_names_killuserprocesses_and_logind_is_never_restarted(rig):
+    """tsk-7hzida point 7: the drop-in now names three settings (both power keys
+    and KillUserProcesses=yes), and the installer never restarts logind."""
+    assert rig.install().returncode == 0
+    dropin = rig.root / "etc/systemd/logind.conf.d/50-taos-phone.conf"
+    assert dropin.exists()
+    text = dropin.read_text()
+    assert "KillUserProcesses=yes" in text
+    assert "HandlePowerKey=ignore" in text
+    assert "HandlePowerKeyLongPress=ignore" in text
+    # The installer never restarts, reloads or kills logind.
+    assert not [c for c in rig.calls() if "logind" in c]
+    # And it says so at the end.
+    out = rig.install()
+    assert "logind was not restarted" in out.stdout
