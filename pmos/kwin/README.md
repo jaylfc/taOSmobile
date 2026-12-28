@@ -134,7 +134,9 @@ one order that is safe: at every moment at least one of `taos-screen.service` an
 `taos-kiosk.service` stays enabled. `on` makes the screen setting decide what starts at boot: it
 enables `taos-screen.service` first, reads it back, and only then disables `taos-kiosk.service`.
 `off` is the reverse: it enables `taos-kiosk.service` first, then disables `taos-screen.service`.
-`status` prints `on`, `off`, `both` or `none` and changes nothing.
+`status` prints `on`, `off`, `both` or `none` and changes nothing. `both` counts `enabled-runtime`
+as on, and that one is gone after a restart, so `both` with such a kiosk is no promise that the
+kiosk comes up.
 
 Every step is read back with the printed word of `is-enabled`, including the disable: only a word
 that is not empty and not one of the three on-words is a success. The unit switched to must read
@@ -142,8 +144,9 @@ back the exact word `enabled` before the other one is disabled (`enabled-runtime
 next boot, `alias` does not say the boot wants the unit), and it is read once more after the sync,
 directly before the disable. When systemctl gives no word for
 one of the two units, `status` prints one line on stderr and exits 1, and the other error texts
-never claim `none` either. Before the disable the program syncs the disk, so a power cut cannot
-find only the second change on disk.
+never claim `none` either. Before the disable the program syncs the disk, and once more after the
+disable reads back off, so a power cut cannot find only the second change on disk or boot the
+kiosk right after a success.
 
 `on` and `off` run as a whole under one exclusive lock of their own, `/run/taos-screen-boot.lock`
 (the shape of the lock in `taos-screen-set`: `O_NOFOLLOW`, `O_CLOEXEC`, mode 0600, 5 s limit), so

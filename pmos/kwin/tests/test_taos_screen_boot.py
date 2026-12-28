@@ -784,3 +784,80 @@ def test_status_reads_the_word_not_the_exit_code(tmp_path):
     done = r.run("status")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "on"
+
+
+# ---- tsk-p4xyqp: five small remarks from the PR #110 review ------------------------------------
+# Point 2: status() re-reads both units before it answers none. A switch that
+# runs between the two reads must not look like a phone without a screen.
+@needs_no_root
+def test_status_re_reads_before_answering_none(tmp_path):
+    """The stub answers off, off (the first read of both units), then on for the
+    screen unit (the re-read): a switch landed between the two reads, so the
+    answer is `on`, not `none`."""
+    r = Rig(tmp_path / "switch", screen="kiosk")
+    set_state(r)  # both units off to start
+    # First read: both off. Re-read: screen on, kiosk off -> `on`.
+    answers = r.answers
+    # is-enabled taos-screen.service: call 1 = disabled, call 2 = enabled
+    (answers / "is-enabled-1-taos-screen.service").write_text("disabled\n")
+    (answers / "is-enabled-2-taos-screen.service").write_text("enabled\n")
+    # is-enabled taos-kiosk.service: call 1 = disabled, call 2 = disabled
+    (answers / "is-enabled-1-taos-kiosk.service").write_text("disabled\n")
+    (answers / "is-enabled-2-taos-kiosk.service").write_text("disabled\n")
+    done = r.run("status")
+    assert done.returncode == 0, done.stderr
+    # The re-read caught the switch: `on`, not `none`.
+    assert done.stdout.strip() == "on", done.stdout
+    # status still takes no lock: no enable or disable was asked.
+    assert r.enable_disable_calls() == []
+
+
+# Point 5: the two syncs are testable. The Rig runs the script as a subprocess,
+# so os.sync is observed with a sitecustomize that counts the calls. A test that
+# goes red when either os.sync() is removed: `on` from kiosk syncs twice (once
+# before the disable re-read, once after the disable read-back), `status` never.
+@needs_no_root
+def test_the_two_syncs_in_a_switch(tmp_path):
+    r = Rig(tmp_path / "syncs", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    sync_log = tmp_path / "sync.log"
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os\n"
+        "_real = os.sync\n"
+        "def _counting_sync():\n"
+        "    with open(%r, 'a') as fh:\n"
+        "        fh.write('sync\\n')\n"
+        "    return _real()\n"
+        "os.sync = _counting_sync\n" % str(sync_log))
+    env = r.env(PYTHONPATH=str(site))
+    done = subprocess.run([str(SCRIPT), "on"], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    syncs = sync_log.read_text().count("sync") if sync_log.exists() else 0
+    # Two syncs: before the disable re-read and after the disable read-back.
+    assert syncs == 2, "expected two os.sync() calls in a switch, got %d" % syncs
+
+
+@needs_no_root
+def test_status_never_syncs(tmp_path):
+    r = Rig(tmp_path / "nosync", screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    sync_log = tmp_path / "sync.log"
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os\n"
+        "_real = os.sync\n"
+        "def _counting_sync():\n"
+        "    with open(%r, 'a') as fh:\n"
+        "        fh.write('sync\\n')\n"
+        "    return _real()\n"
+        "os.sync = _counting_sync\n" % str(sync_log))
+    env = r.env(PYTHONPATH=str(site))
+    done = subprocess.run([str(SCRIPT), "status"], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    # status changes nothing and never syncs.
+    assert not sync_log.exists() or sync_log.read_text().count("sync") == 0
