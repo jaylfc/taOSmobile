@@ -15,7 +15,9 @@ now; it does not undo, because both on is the safe state.
          taos-screen.service first, then disable taos-kiosk.service.
     off  the reverse: enable taos-kiosk.service first, then disable
          taos-screen.service.
-    status   prints on, off, both or none. Changes nothing.
+    status   prints on, off, both or none. Changes nothing. When systemctl
+             gives no word for one of the two units: one line on stderr and
+             exit 1, nothing on stdout.
 
 `on` refuses, and changes nothing, unless the screen step is really there: the
 unit file, taos-screen-start and taos-screen-set exist, the setting holds
@@ -24,7 +26,10 @@ names is loaded. Otherwise the next boot would be dark.
 
 It reads the printed word of `is-enabled`, never its exit code (a `static` unit
 exits 0 but is not enabled). The words that count as on are enabled,
-enabled-runtime and alias. It never passes --now, start, stop, restart or
+enabled-runtime and alias. The same word is read back after the disable too:
+only a word that is not empty and not one of the three on-words is a success.
+When systemctl gives no word for a unit, the program says so and refuses; it
+never claims none. It never passes --now, start, stop, restart or
 isolate: the screen that is running stays. It does not write the setting;
 taos-screen-set is the only writer. Running it twice is safe and ends the same.
 Every systemctl call has a 30 second limit.
@@ -96,14 +101,18 @@ def systemctl(args):
     return done.returncode, done.stdout.strip()
 
 
-def is_enabled(unit):
-    """The printed word of is-enabled, never its exit code."""
+def is_enabled_word(unit):
+    """The printed word of is-enabled, never its exit code.
+
+    An empty string means systemctl gave no answer at all (missing, timeout,
+    silence).
+    """
     _code, word = systemctl(["is-enabled", unit])
     return word
 
 
 def is_on(unit):
-    return is_enabled(unit) in ON_WORDS
+    return is_enabled_word(unit) in ON_WORDS
 
 
 def load_state(unit):
@@ -116,7 +125,7 @@ def read_setting():
     try:
         with open(under(SCREEN_FILE), encoding="utf-8") as handle:
             word = handle.read().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     return word if word in VALUES else None
 
@@ -128,16 +137,30 @@ def screen_present():
 
 
 def status():
-    """on, off, both or none: which of the two units are enabled now."""
-    screen = is_on(SCREEN_UNIT)
-    kiosk = is_on(KIOSK_UNIT)
-    if screen and kiosk:
+    """on, off, both or none: which of the two units are enabled now.
+
+    None when systemctl gave no word for one of the two units: the program
+    cannot say what is on then, and must not claim none.
+    """
+    screen = is_enabled_word(SCREEN_UNIT)
+    kiosk = is_enabled_word(KIOSK_UNIT)
+    if not screen or not kiosk:
+        return None
+    screen_on = screen in ON_WORDS
+    kiosk_on = kiosk in ON_WORDS
+    if screen_on and kiosk_on:
         return "both"
-    if screen:
+    if screen_on:
         return "on"
-    if kiosk:
+    if kiosk_on:
         return "off"
     return "none"
+
+
+def on_now_text():
+    """What is on now for the error texts; never claims none when unsure."""
+    word = status()
+    return word if word is not None else "systemctl gave no answer"
 
 
 def enable_then_disable(first, second):
@@ -148,17 +171,29 @@ def enable_then_disable(first, second):
     """
     code, _word = systemctl(["enable", first])
     if code != 0:
-        print("taos-screen-boot: could not enable %s; %s is on now"
-              % (first, status()), file=sys.stderr)
+        print("taos-screen-boot: could not enable %s; on now: %s"
+              % (first, on_now_text()), file=sys.stderr)
         return 1
     if not is_on(first):
-        print("taos-screen-boot: %s is not enabled after enable; %s is on now"
-              % (first, status()), file=sys.stderr)
+        print("taos-screen-boot: %s is not enabled after enable; on now: %s"
+              % (first, on_now_text()), file=sys.stderr)
         return 1
+    # Sync before the disable: a power cut must not find only the second
+    # change on disk.
+    os.sync()
     code, _word = systemctl(["disable", second])
     if code != 0:
         print("taos-screen-boot: could not disable %s; both are on now, which "
               "is safe" % second, file=sys.stderr)
+        return 1
+    word = is_enabled_word(second)
+    if not word:
+        print("taos-screen-boot: systemctl gave no answer for %s after "
+              "disable" % second, file=sys.stderr)
+        return 1
+    if word in ON_WORDS:
+        print("taos-screen-boot: %s is still enabled after disable; both are "
+              "on now, which is safe" % second, file=sys.stderr)
         return 1
     return 0
 
@@ -194,7 +229,12 @@ def main(argv):
         return 2
     word = argv[0]
     if word == "status":
-        print(status())
+        answer = status()
+        if answer is None:
+            print("taos-screen-boot: systemctl gave no answer for the two "
+                  "units", file=sys.stderr)
+            return 1
+        print(answer)
         return 0
     if word == "on":
         return cmd_on()

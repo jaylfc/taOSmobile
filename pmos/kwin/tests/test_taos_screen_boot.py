@@ -37,6 +37,9 @@ case "$1" in
         printf "%s enabled\\n" "$unit" >> "$state_file.new"
         mv "$state_file.new" "$state_file" ;;
     disable)
+        if [ -n "$TAOS_TEST_KEEP" ] && [ -f "$TAOS_TEST_KEEP/$unit" ]; then
+            exit 0
+        fi
         grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"
         mv "$state_file.new" "$state_file" ;;
     is-enabled)
@@ -79,6 +82,8 @@ class Rig:
         self.systemctl_log = tmp_path / "systemctl.log"
         self.loaddir = tmp_path / "loaddir"
         self.loaddir.mkdir()
+        self.disable_faildir = tmp_path / "disable-faildir"
+        self.disable_faildir.mkdir()
         self.bindir = tmp_path / "stub-bin"
         self.bindir.mkdir()
         systemctl = self.bindir / "systemctl"
@@ -92,6 +97,7 @@ class Rig:
         e["TAOS_TEST_STATE"] = str(self.state)
         e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
         e["TAOS_TEST_LOADDIR"] = str(self.loaddir)
+        e["TAOS_TEST_KEEP"] = str(self.disable_faildir)
         for key, val in extra.items():
             if val is None:
                 e.pop(key, None)
@@ -219,14 +225,18 @@ def test_disable_fails_leaves_both_on_and_says_so(tmp_path):
     r = Rig(tmp_path, screen="kiosk")
     set_state(r, "taos-kiosk.service")
     (r.bindir / "systemctl").write_text(SYSTEMCTL_STUB.replace(
-        '    disable)\n        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"\n'
+        '    disable)\n'
+        '        if [ -n "$TAOS_TEST_KEEP" ] && [ -f "$TAOS_TEST_KEEP/$unit" ]; then\n'
+        '            exit 0\n'
+        '        fi\n'
+        '        grep -vx "$unit enabled" "$state_file" 2>/dev/null > "$state_file.new"\n'
         '        mv "$state_file.new" "$state_file" ;;',
         '    disable)\n        exit 1 ;;'))
     done = r.run("on")
     assert done.returncode == 1
     # The screen unit was enabled and the kiosk disable failed: both are on.
     assert r.state_units() == {"taos-screen.service", "taos-kiosk.service"}
-    assert "both are on" in done.stderr or "both" in done.stderr.lower()
+    assert "both are on" in done.stderr
 
 
 # 6. on with a missing, empty or unknown setting, with each of the three files
@@ -291,18 +301,28 @@ def test_twice_off_ends_the_same(tmp_path):
     assert r.state_units() == after_first == {"taos-kiosk.service"}
 
 
-# 8. No call ever holds --now, start, stop, restart or isolate.
+# 8. No call ever holds --now, start, stop, restart or isolate. Every logged
+# call is split into words and compared as whole words: the first word must be
+# one of enable, disable, is-enabled, show, and no word anywhere may be a
+# forbidden one. The old check looked for " start" with a space in front, but
+# a logged call BEGINS with "start", so it could not see that call at all.
 @needs_no_root
 def test_no_call_uses_now_start_stop_restart_or_isolate(tmp_path):
-    forbidden = ("--now", " start", " stop", " restart", " isolate")
+    allowed = ("enable", "disable", "is-enabled", "show")
+    forbidden = ("--now", "start", "stop", "restart", "isolate")
     for command, start in (("on", ("taos-kiosk.service",)),
                            ("off", ("taos-screen.service",))):
         r = Rig(tmp_path / command, screen="kiosk" if command == "on" else "native")
         set_state(r, *start)
         r.run(command)
         for call in r.calls():
-            for bad in forbidden:
-                assert bad not in call, "a systemctl call held %r: %r" % (bad, call)
+            words = call.split()
+            assert words and words[0] in allowed, (
+                "a systemctl call began with %r, not one of %s: %r"
+                % (words[0] if words else "", "/".join(allowed), call))
+            for word in words:
+                assert word not in forbidden, (
+                    "a systemctl call held the word %r: %r" % (word, call))
 
 
 # 9. status: all four answers.
@@ -330,3 +350,64 @@ def test_bad_arguments_exit_2(tmp_path, args):
     r = Rig(tmp_path / "args")
     done = r.run(*args)
     assert done.returncode == 2
+
+
+# Fix round from the review of d9afc8e.
+
+
+# Item 1, on: disable exits 0 but leaves the kiosk unit enabled. The program
+# must read the word back after the disable and refuse, saying both are on.
+@needs_no_root
+def test_on_disable_says_ok_but_unit_stays_on_is_refused(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.disable_faildir / "taos-kiosk.service").write_text("")
+    done = r.run("on")
+    assert done.returncode == 1
+    assert r.enable_disable_calls() == [
+        "enable taos-screen.service", "disable taos-kiosk.service"]
+    assert "both are on" in done.stderr
+
+
+# Item 1, off: same, with the screen unit as the second step.
+@needs_no_root
+def test_off_disable_says_ok_but_unit_stays_on_is_refused(tmp_path):
+    r = Rig(tmp_path, screen="native")
+    set_state(r, "taos-screen.service")
+    (r.disable_faildir / "taos-screen.service").write_text("")
+    done = r.run("off")
+    assert done.returncode == 1
+    assert r.enable_disable_calls() == [
+        "enable taos-kiosk.service", "disable taos-screen.service"]
+    assert "both are on" in done.stderr
+
+
+# Item 3: status when systemctl gives no word for one unit: one line on
+# stderr, exit 1, nothing on stdout. The four answers stay as they are.
+@needs_no_root
+def test_status_with_no_answer_from_systemctl_is_an_error(tmp_path):
+    r = Rig(tmp_path)
+    set_state(r, "taos-kiosk.service")
+    # The kiosk unit is enabled; the screen unit is not in the state file, and
+    # the stub is patched to print no word and exit 1 for it: a systemctl that
+    # does not answer.
+    (r.bindir / "systemctl").write_text(SYSTEMCTL_STUB.replace(
+        "        echo disabled; exit 1 ;;",
+        "        exit 1 ;;"))
+    done = r.run("status")
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert done.stderr.strip() != ""
+
+
+# Item 5: a damaged setting file (not valid UTF-8) is refused with the same
+# line as an unknown word: exit 1, nothing changed.
+@needs_no_root
+def test_on_with_a_damaged_setting_file_changes_nothing(tmp_path):
+    r = Rig(tmp_path, screen="kiosk")
+    set_state(r, "taos-kiosk.service")
+    (r.root / "var/lib/taos/screen").write_bytes(b"\xff\xfe\x00\x81")
+    done = r.run("on")
+    assert done.returncode == 1
+    assert "the screen setting is missing, empty or unknown" in done.stderr
+    assert r.enable_disable_calls() == []

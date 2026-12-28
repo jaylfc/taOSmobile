@@ -74,6 +74,12 @@ enables `taos-screen.service` first, reads it back, and only then disables `taos
 `off` is the reverse: it enables `taos-kiosk.service` first, then disables `taos-screen.service`.
 `status` prints `on`, `off`, `both` or `none` and changes nothing.
 
+Every step is read back with the printed word of `is-enabled`, including the disable: only a word
+that is not empty and not one of the three on-words is a success. When systemctl gives no word for
+one of the two units, `status` prints one line on stderr and exits 1, and the other error texts
+never claim `none` either. Before the disable the program syncs the disk, so a power cut cannot
+find only the second change on disk.
+
 When both units are enabled `taos-screen-start` starts nothing and the kiosk comes up, so a power
 cut in the middle of a switch is harmless. A failing step stops there and says what is on now; it
 does not undo, because both on is the safe state. `on` refuses, and changes nothing, unless the
