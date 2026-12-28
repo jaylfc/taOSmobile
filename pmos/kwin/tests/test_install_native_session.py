@@ -1012,6 +1012,32 @@ def test_uninstall_without_a_run_folder_still_works(rig):
     assert not (rig.root / "usr/local/bin/taos-screen-boot").exists()
 
 
+def test_uninstall_when_the_lock_path_is_a_folder_says_one_clear_line(rig):
+    """tsk-p4xyqp point 4: when "$ROOT/run/taos-screen-boot.lock" cannot be
+    opened (it is a folder here), --uninstall ends with one clear line through
+    die, nothing removed. A failed redirection on exec ends the shell without a
+    word, so the open is tested in a subshell first and the failure is a die."""
+    assert rig.install().returncode == 0
+    # The lock path is a folder: it cannot be opened for writing. (After a plain
+    # install the lock file is not there yet; only an uninstall or a screen
+    # switch creates it.)
+    lock = rig.root / "run" / "taos-screen-boot.lock"
+    if lock.is_dir():
+        shutil.rmtree(lock)
+    elif lock.exists():
+        lock.unlink()
+    lock.mkdir()
+    before = rig.snapshot()
+    r = rig.run("--uninstall")
+    assert r.returncode != 0, r.stdout
+    # One clear line through die, naming the lock; not a bare shell exit.
+    assert "install-native-session:" in r.stderr, r.stderr
+    assert "taos-screen-boot.lock" in r.stderr, r.stderr
+    # Nothing removed: the screen files are still there.
+    assert rig.snapshot() == before
+    assert (rig.root / "usr/local/bin/taos-screen-boot").exists()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="TAOS_ROOT counts only when not root")
 def test_on_refuses_an_unfinished_install_and_off_works(rig):
     """tsk-qdfpc4 item m: `on` refuses an install that did not finish (no

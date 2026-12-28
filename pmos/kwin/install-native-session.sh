@@ -325,11 +325,17 @@ if [ "$UNINSTALL" = 1 ]; then
     # lock first, when there is a run folder to lock in. Only -n: busybox flock
     # may not know -w. Hold it until the installer ends; never record or remove
     # the lock file. No "$ROOT/run" folder (a --root prefix) means no lock.
+    #
+    # The open is tested in a subshell first (tsk-p4xyqp point 4): a failed
+    # redirection on `exec` ends the shell with a bare shell word, not our line,
+    # and `>` would truncate the lock file. Open it 8<> (read-write, nothing
+    # truncated); when that cannot be done, end with one clear line through die,
+    # nothing removed.
     if [ -d "$ROOT/run" ]; then
-        old_umask=$(umask)
-        umask 077
-        exec 8>"$ROOT/run/taos-screen-boot.lock"
-        umask "$old_umask"
+        if ! ( old_umask=$(umask); umask 077; exec 8<>"$ROOT/run/taos-screen-boot.lock" ) 2>/dev/null; then
+            die "cannot open $ROOT/run/taos-screen-boot.lock; nothing removed"
+        fi
+        exec 8<>"$ROOT/run/taos-screen-boot.lock"
         flock -n 8 || die "a screen switch is running; try again"
     fi
     # installed.list means the screen step is on the phone. Taking it away while the kiosk is off

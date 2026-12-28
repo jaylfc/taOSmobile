@@ -31,7 +31,9 @@ names is loaded. Otherwise the next boot would be dark.
 
 It reads the printed word of `is-enabled`, never its exit code (a `static` unit
 exits 0 but is not enabled). The words that count as on are enabled,
-enabled-runtime and alias. The same word is read back after the disable too:
+enabled-runtime and alias. `both` counts `enabled-runtime` as on, and that one
+is gone after a restart, so `both` with such a kiosk is no promise that the
+kiosk comes up. The same word is read back after the disable too:
 only a word that is not empty and not one of the three on-words is a success.
 When systemctl gives no word for a unit, the program says so and refuses; it
 never claims none. It never passes --now, start, stop, restart or
@@ -189,6 +191,12 @@ def status():
 
     None when systemctl gave no word for one of the two units: the program
     cannot say what is on then, and must not claim none.
+
+    The answer is NOT atomic: a switch can run between the reads (the installer
+    or a person can call systemctl without our lock, and `status` takes no
+    lock). So when both words say off, both units are read once more and only
+    then is `none` answered: a switch that runs between the two reads must not
+    look like a phone without a screen (tsk-p4xyqp point 2).
     """
     screen = is_enabled_word(SCREEN_UNIT)
     kiosk = is_enabled_word(KIOSK_UNIT)
@@ -201,6 +209,20 @@ def status():
     if screen_on:
         return "on"
     if kiosk_on:
+        return "off"
+    # Both words say off. Read both once more before answering none: a switch
+    # that runs between the two reads must not look like a phone without a
+    # screen. Only when the re-read also says both off is it none.
+    screen2 = is_enabled_word(SCREEN_UNIT)
+    kiosk2 = is_enabled_word(KIOSK_UNIT)
+    if not screen2 or not kiosk2:
+        return None
+    if screen2 in ON_WORDS or kiosk2 in ON_WORDS:
+        # A switch landed between the reads: say what is on now.
+        if screen2 in ON_WORDS and kiosk2 in ON_WORDS:
+            return "both"
+        if screen2 in ON_WORDS:
+            return "on"
         return "off"
     return "none"
 
@@ -258,6 +280,9 @@ def enable_then_disable(first, second):
         print("taos-screen-boot: %s is still enabled after disable; both are "
               "on now, which is safe" % second, file=sys.stderr)
         return 1
+    # Sync once more after the disable read-back says off: a power cut right
+    # after success can still boot the kiosk (tsk-p4xyqp point 1).
+    os.sync()
     return 0
 
 
