@@ -282,8 +282,11 @@ mode hangs; reset; setting kiosk
 systemctl start --no-block taos-mobile.service
 child_up 5 || { echo "FAIL: counter: the session's child never started"; bad=1; }
 # The session fails and the kiosk comes back (setting kiosk); the child must be
-# left behind, because KillUserProcesses=no.
-wait_for 25 taos-kiosk active || echo "counter: the kiosk did not come back (not fatal for the counter)"
+# left behind, because KillUserProcesses=no. If the kiosk does NOT come back the
+# session was never stopped, so the child is alive for the wrong reason and the
+# proof says nothing: that is a fail, not a line that is "not fatal" (tsk-lnhst2
+# point 6).
+wait_for 25 taos-kiosk active || fail "counter: the kiosk did not come back; the session was never stopped, the child is alive for the wrong reason"
 sleep 10
 if child_alive; then
     echo "counter: the child (sleep 98765) is still running with KillUserProcesses=no, as it must be"
