@@ -319,11 +319,24 @@ SCREEN_UNIT=taos-screen.service
 enabled_word() { case $(systemctl is-enabled "$1" 2>/dev/null || true) in enabled | enabled-runtime | alias) return 0 ;; esac; return 1; }
 
 if [ "$UNINSTALL" = 1 ]; then
+    # `taos-screen-boot on` can switch the kiosk off in between the enabled_word
+    # check below and the removal of the screen files, and then the files are
+    # gone with the kiosk off: no screen at the next boot. So take the boot
+    # lock first, when there is a run folder to lock in. Only -n: busybox flock
+    # may not know -w. Hold it until the installer ends; never record or remove
+    # the lock file. No "$ROOT/run" folder (a --root prefix) means no lock.
+    if [ -d "$ROOT/run" ]; then
+        old_umask=$(umask)
+        umask 077
+        exec 8>"$ROOT/run/taos-screen-boot.lock"
+        umask "$old_umask"
+        flock -n 8 || die "a screen switch is running; try again"
+    fi
     # installed.list means the screen step is on the phone. Taking it away while the kiosk is off
     # leaves nothing to start a screen. A missing list, or an interrupted uninstall that already
     # renamed the list, still goes through to uninstall.
     if [ -f "$ROOT$STATE/installed.list" ] && ! enabled_word "$KIOSK_UNIT"; then
-        die "$KIOSK_UNIT is not enabled: removing the screen step would leave the phone without a screen; enable the kiosk first"
+        die "$KIOSK_UNIT is not enabled: removing the screen step would leave the phone without a screen; run taos-screen-boot off first"
     fi
     uninstall
     exit 0
@@ -587,6 +600,7 @@ put "$HERE/systemd/taos-power-key.service" /etc/systemd/user/taos-power-key.serv
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644
 put "$HERE/bin/taos-screen-set" /usr/local/bin/taos-screen-set 755
+put "$HERE/bin/taos-screen-boot" /usr/local/bin/taos-screen-boot 755
 put "$HERE/bin/taos-screen-start" /usr/local/bin/taos-screen-start 755
 put "$HERE/systemd/taos-screen.service" /etc/systemd/system/taos-screen.service 644
 

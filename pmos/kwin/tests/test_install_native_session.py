@@ -65,7 +65,7 @@ class Rig:
             write(self.root / name, text)
         write(self.root / "usr/bin/setfacl", "#!/bin/sh\n", 0o755)
         for d in ("etc/pam.d", "etc/polkit-1/rules.d", "etc/systemd/system", "etc/systemd/user", "usr/local/bin",
-                  "var/lib", "opt", "home/jay"):
+                  "var/lib", "opt", "home/jay", "run"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         for f in ELVES:
             write(self.bundle / f, AARCH64 + f.encode(), 0o755)
@@ -114,11 +114,19 @@ esac""" % (self.log, kiosk, screen, mobile, active, reload))
         return (self.root / path).read_text()
 
     def snapshot(self):
-        """Every path under the root: kind, mode, content or link target."""
+        """Every path under the root: kind, mode, content or link target.
+
+        The boot lock file is left out: it is a runtime artifact under /run
+        (tmpfs on the phone), created by an uninstall or a screen switch and
+        never deleted, so it is not part of what the install changes.
+        """
         out = {}
+        lock = self.root / "run" / "taos-screen-boot.lock"
         for base, dirs, files in os.walk(self.root):
             for name in dirs + files:
                 p = Path(base) / name
+                if lock.exists() and p == lock:
+                    continue
                 mode = stat.S_IMODE(p.lstat().st_mode)
                 if p.is_symlink():
                     value = ("link", os.readlink(p))
@@ -853,13 +861,31 @@ def test_settings_that_cannot_be_read_stop_the_install(rig):
 
 
 # ---- tsk-7mbncy: exactly one of kiosk and screen step ------------------------------------------
-SCREEN_FILES = ("usr/local/bin/taos-screen-set", "usr/local/bin/taos-screen-start",
+SCREEN_FILES = ("usr/local/bin/taos-screen-set", "usr/local/bin/taos-screen-boot",
+                "usr/local/bin/taos-screen-start",
                 "etc/systemd/system/taos-screen.service")
 
 
 def screen_setting(rig):
     p = rig.root / "var/lib/taos/screen"
     return p.read_text().strip() if p.exists() else None
+
+
+def stateful_stub(rig, state):
+    """A systemctl stub that keeps the enabled state in a file: enable and
+    disable change it, is-enabled reads it, show answers loaded. Every call is
+    logged, so a test can replay the log. Used by the taos-screen-boot tests."""
+    rig.stub("systemctl", '''echo "$*" >>"%s"
+state_file="%s"
+unit=""
+for a in "$@"; do case "$a" in *.service) unit="$a" ;; esac; done
+case "$1" in
+enable)  grep -qx "$unit" "$state_file" 2>/dev/null || echo "$unit" >>"$state_file" ;;
+disable) grep -vx "$unit" "$state_file" 2>/dev/null >"$state_file.tmp" \\
+         || true; mv "$state_file.tmp" "$state_file" ;;
+is-enabled) grep -qx "$unit" "$state_file" 2>/dev/null && echo enabled || echo disabled ;;
+show) echo loaded ;;
+esac''' % (rig.log, state))
 
 
 def stub_taos_stat(rig, uid, mode):
@@ -937,6 +963,135 @@ def test_uninstall_removes_the_screen_files_and_a_setting_it_wrote(rig):
     for f in SCREEN_FILES:
         assert not (rig.root / f).exists(), f
     assert screen_setting(rig) is None  # the default we wrote is gone; kiosk stays the boot
+
+
+def test_the_boot_command_is_installed_755_and_uninstall_removes_it(rig):
+    """tsk-qdfpc4 test 10: the installer puts taos-screen-boot at 755 and --uninstall takes it away."""
+    assert rig.install().returncode == 0
+    installed = rig.root / "usr/local/bin/taos-screen-boot"
+    assert installed.exists()
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o755
+    assert os.access(installed, os.X_OK)
+    assert rig.run("--uninstall").returncode == 0
+    assert not installed.exists()
+
+
+def test_uninstall_refuses_while_a_screen_switch_holds_the_boot_lock(rig):
+    """tsk-qdfpc4 item l: --uninstall takes the boot lock before it touches the
+    screen files, so an `on` in between cannot leave the files gone with the
+    kiosk off. While the lock is held the uninstall refuses and removes nothing."""
+    import fcntl
+    assert rig.install().returncode == 0
+    lock = rig.root / "run" / "taos-screen-boot.lock"
+    assert lock.parent.is_dir()
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                 | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        before = rig.snapshot()
+        r = rig.run("--uninstall")
+        assert r.returncode != 0, r.stdout
+        assert "a screen switch is running; try again" in r.stderr, r.stderr
+        assert rig.snapshot() == before
+        # The screen files are still there: nothing was removed.
+        assert (rig.root / "usr/local/bin/taos-screen-boot").exists()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    # Released: the uninstall goes through.
+    assert rig.run("--uninstall").returncode == 0
+    assert not (rig.root / "usr/local/bin/taos-screen-boot").exists()
+
+
+def test_uninstall_without_a_run_folder_still_works(rig):
+    """tsk-qdfpc4 item l: no "$ROOT/run" folder (a --root prefix with none) means
+    no lock, and the uninstall goes on as before."""
+    assert rig.install().returncode == 0
+    shutil.rmtree(rig.root / "run")
+    assert rig.run("--uninstall").returncode == 0
+    assert not (rig.root / "usr/local/bin/taos-screen-boot").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="TAOS_ROOT counts only when not root")
+def test_on_refuses_an_unfinished_install_and_off_works(rig):
+    """tsk-qdfpc4 item m: `on` refuses an install that did not finish (no
+    installed.list, or an open txn/undo) and changes nothing; `off` works in all
+    three states, because it is the way back. The installed.list here is the one
+    the installer itself wrote."""
+    assert rig.install().returncode == 0
+    installed = rig.root / "usr/local/bin/taos-screen-boot"
+    state = rig.bundle.parent / "unit.state"
+    stateful_stub(rig, state)
+
+    def boot(*args):
+        env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"]),
+               "TAOS_ROOT": str(rig.root)}
+        return subprocess.run(["python3", str(installed), *args], env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    lst = rig.root / "var/lib/taos-native-session/installed.list"
+    txn = rig.root / "var/lib/taos-native-session/txn"
+    # No installed.list: `on` refuses, the systemctl log stays empty.
+    lst.unlink()
+    n = len(rig.calls())
+    r = boot("on")
+    assert r.returncode == 1, r.stderr
+    assert "the install of the screen step is not finished" in r.stderr
+    assert rig.calls()[n:] == [], rig.calls()[n:]
+    # An open journal (txn/undo): the same refusal.
+    write(lst, "")
+    txn.mkdir()
+    write(txn / "undo", "gone\t/etc/x\t.\n")
+    n = len(rig.calls())
+    r = boot("on")
+    assert r.returncode == 1, r.stderr
+    assert "the install of the screen step is not finished" in r.stderr
+    assert rig.calls()[n:] == [], rig.calls()[n:]
+    # txn/done only: that run is committed, `on` works.
+    (txn / "undo").unlink()
+    write(txn / "done", "")
+    write(state, "taos-kiosk.service\n", 0o644)
+    r = boot("on")
+    assert r.returncode == 0, r.stderr
+    # `off` works in all three states (the way back): restore the kiosk state.
+    write(state, "taos-screen.service\n", 0o644)
+    r = boot("off")
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="TAOS_ROOT counts only when not root")
+def test_a_first_install_gets_the_boot_command_and_on_works_right_after(rig):
+    """tsk-qdfpc4 first-install rule: an empty root gets the program and `on` works with nothing set by hand."""
+    # Item m: `on` refuses unless installed.list is a file, so the list that
+    # satisfies it must be the one the installer itself writes. Remove any list
+    # first (the Rig may carry one), so only the installer's write can pass.
+    (rig.root / "var/lib/taos-native-session/installed.list").unlink(missing_ok=True)
+    assert rig.install().returncode == 0
+    installed = rig.root / "usr/local/bin/taos-screen-boot"
+    assert installed.exists() and stat.S_IMODE(installed.stat().st_mode) == 0o755
+    assert (rig.root / "var/lib/taos-native-session/installed.list").is_file()
+    # The default setting the installer wrote, and the unit files it put, are what `on` needs.
+    assert screen_setting(rig) == "kiosk"
+    assert (rig.root / "etc/systemd/system/taos-screen.service").exists()
+    assert (rig.root / "usr/local/bin/taos-screen-start").exists()
+    assert (rig.root / "usr/local/bin/taos-screen-set").exists()
+    # A stateful systemctl stub: enable/disable change it, is-enabled reads it, show answers loaded.
+    # The default kiosk unit is enabled, the screen unit is not, and both are loaded.
+    state = rig.bundle.parent / "unit.state"
+    stateful_stub(rig, state)
+    write(state, "taos-kiosk.service\n", 0o644)
+    env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"]), "TAOS_ROOT": str(rig.root)}
+    # Only the part of the log written after the program started counts: the
+    # installer run above logged its own systemctl calls to the same file.
+    n_before = len(rig.calls())
+    r = subprocess.run(["python3", str(installed), "on"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    # `on` enabled the screen unit first, read it back, then disabled the kiosk unit.
+    log = rig.calls()[n_before:]
+    assert "enable taos-screen.service" in log and "disable taos-kiosk.service" in log
+    assert log.index("enable taos-screen.service") < log.index("disable taos-kiosk.service")
+    now = state.read_text().split()
+    assert "taos-screen.service" in now and "taos-kiosk.service" not in now
 
 
 def answer_only(rig, answers):

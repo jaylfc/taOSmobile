@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""taos-screen-boot: which of the two screen units systemd starts at boot.
+
+    taos-screen-boot on|off|status
+
+The phone boots the kiosk because taos-kiosk.service is enabled. The other
+way, taos-screen.service, is installed but nothing enables it. This program
+moves the boot choice between the two, in the one order that is safe: at every
+moment at least one of the two units stays enabled. When both are enabled
+taos-screen-start starts nothing and the kiosk comes up, so a power cut in the
+middle of a switch is harmless. A failing step stops there and says what is on
+now; it does not undo, because both on is the safe state. `on` and `off` run
+as a whole under one exclusive lock of their own
+(/run/taos-screen-boot.lock, the shape of the lock in taos-screen-set), so two
+runs at once cannot leave no screen enabled. `status` takes no lock. The unit
+switched to must read back the exact word `enabled` before the other one is
+disabled, and is read once more after the sync, directly before the disable.
+
+    on   the screen setting decides what starts at boot: enable
+         taos-screen.service first, then disable taos-kiosk.service.
+    off  the reverse: enable taos-kiosk.service first, then disable
+         taos-screen.service.
+    status   prints on, off, both or none. Changes nothing. When systemctl
+             gives no word for one of the two units: one line on stderr and
+             exit 1, nothing on stdout.
+
+`on` refuses, and changes nothing, unless the screen step is really there: the
+unit file, taos-screen-start and taos-screen-set exist, the setting holds
+exactly one of kiosk, native, native-once, status, and the unit that setting
+names is loaded. Otherwise the next boot would be dark.
+
+It reads the printed word of `is-enabled`, never its exit code (a `static` unit
+exits 0 but is not enabled). The words that count as on are enabled,
+enabled-runtime and alias. The same word is read back after the disable too:
+only a word that is not empty and not one of the three on-words is a success.
+When systemctl gives no word for a unit, the program says so and refuses; it
+never claims none. It never passes --now, start, stop, restart or
+isolate: the screen that is running stays. It does not write the setting;
+taos-screen-set is the only writer. Running it twice is safe and ends the same.
+Every systemctl call has a 30 second limit.
+
+Not root: exit 1 with one line. No argument, two arguments or another word:
+exit 2.
+
+TAOS_ROOT puts a folder in front of the three file paths and the screen file.
+It counts ONLY when the program does not run as root, and then the root check
+is skipped. As root it is ignored, like TAOS_SCREEN_FILE in taos-screen-set.
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+SCREEN_UNIT = "taos-screen.service"
+KIOSK_UNIT = "taos-kiosk.service"
+SCREEN_SERVICE = "/etc/systemd/system/taos-screen.service"
+SCREEN_START = "/usr/local/bin/taos-screen-start"
+SCREEN_SET = "/usr/local/bin/taos-screen-set"
+SCREEN_FILE = "/var/lib/taos/screen"
+VALUES = ("kiosk", "native", "native-once", "status")
+# Which unit the setting names. kiosk boots the kiosk; the rest boot the phone.
+SETTING_UNIT = {
+    "kiosk": "taos-kiosk.service",
+    "native": "taos-mobile.service",
+    "native-once": "taos-mobile.service",
+    "status": "taos-status.service",
+}
+ON_WORDS = ("enabled", "enabled-runtime", "alias")
+TIMEOUT = 30
+# An install that did not finish leaves its journal (txn/undo) open; `on` then
+# refuses, because the next installer run would roll the files back without
+# switching the kiosk on again. A committed run has txn/done, which is fine.
+# `off` never refuses: it is the way back and must not depend on the journal.
+STATE_DIR = "/var/lib/taos-native-session"
+INSTALLED_LIST = STATE_DIR + "/installed.list"
+TXN_UNDO = STATE_DIR + "/txn/undo"
+# The lock of one whole on/off run. Its own file, not the one of
+# taos-screen-set: off is the way back and must not depend on that folder.
+# Never deleted; under() so TAOS_ROOT counts in tests.
+LOCK_FILE = "/run/taos-screen-boot.lock"
+LOCK_TIMEOUT = 5.0
+LOCK_RETRY = 0.05
+
+
+def root_or_fail():
+    """None when the run may go on, else one line on stderr and 1.
+
+    Root always. Not root: only when TAOS_ROOT is set (the tests), and then the
+    root check is skipped, like TAOS_SCREEN_FILE in taos-screen-set. A not-root
+    run without TAOS_ROOT is refused.
+    """
+    if os.geteuid() == 0:
+        return None
+    if os.environ.get("TAOS_ROOT"):
+        return None
+    print("taos-screen-boot: must run as root", file=sys.stderr)
+    return 1
+
+
+def taos_root():
+    """The folder TAOS_ROOT puts in front of the paths, or "" as root."""
+    if os.geteuid() == 0:
+        return ""
+    return os.environ.get("TAOS_ROOT", "")
+
+
+def under(path):
+    return taos_root() + path
+
+
+def lock():
+    """Take the lock file or None. Mode 0600 even when it already existed.
+
+    The shape of _lock in taos-screen-set: O_RDWR, O_CREAT, O_NOFOLLOW,
+    O_CLOEXEC, fchmod 0600, LOCK_EX with LOCK_NB, retry 0.05 s, limit 5 s.
+    Not opened or not got in time: one line on stderr and None.
+    """
+    try:
+        fd = os.open(under(LOCK_FILE),
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as exc:
+        print("taos-screen-boot: %s" % exc, file=sys.stderr)
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                print("taos-screen-boot: another screen switch or an uninstall "
+                      "is running; try again", file=sys.stderr)
+                return None
+            time.sleep(LOCK_RETRY)
+
+
+def systemctl(args):
+    """One systemctl call. Returns (returncode, stdout). 30 s limit."""
+    try:
+        done = subprocess.run(["systemctl"] + list(args),
+                              capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+    return done.returncode, done.stdout.strip()
+
+
+def is_enabled_word(unit):
+    """The printed word of is-enabled, never its exit code.
+
+    An empty string means systemctl gave no answer at all (missing, timeout,
+    silence).
+    """
+    _code, word = systemctl(["is-enabled", unit])
+    return word
+
+
+def load_state(unit):
+    _code, word = systemctl(["show", "-p", "LoadState", "--value", unit])
+    return word
+
+
+def read_setting():
+    """The word in the screen file, or None when it is not exactly one value."""
+    try:
+        with open(under(SCREEN_FILE), encoding="utf-8") as handle:
+            word = handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return word if word in VALUES else None
+
+
+def screen_present():
+    """The three files the screen step needs are all there."""
+    return all(os.path.exists(under(p))
+               for p in (SCREEN_SERVICE, SCREEN_START, SCREEN_SET))
+
+
+def status():
+    """on, off, both or none: which of the two units are enabled now.
+
+    None when systemctl gave no word for one of the two units: the program
+    cannot say what is on then, and must not claim none.
+    """
+    screen = is_enabled_word(SCREEN_UNIT)
+    kiosk = is_enabled_word(KIOSK_UNIT)
+    if not screen or not kiosk:
+        return None
+    screen_on = screen in ON_WORDS
+    kiosk_on = kiosk in ON_WORDS
+    if screen_on and kiosk_on:
+        return "both"
+    if screen_on:
+        return "on"
+    if kiosk_on:
+        return "off"
+    return "none"
+
+
+def on_now_text():
+    """What is on now for the error texts; never claims none when unsure."""
+    word = status()
+    return word if word is not None else "systemctl gave no answer"
+
+
+def enable_then_disable(first, second):
+    """Enable `first`, read it back; only then disable `second`, read it back.
+
+    Returns 0 when both steps landed, else 1. A failing step stops there and
+    says what is on now; it does not undo, because both on is the safe state.
+
+    The unit switched to must read back the exact word `enabled`:
+    enabled-runtime is gone at the next boot and alias does not say the boot
+    wants the unit. The three ON_WORDS stay for the question after the
+    disable (is the other one still on) and for status. The first unit is read
+    once more after the sync, directly before the disable: the installer or a
+    person can call systemctl without our lock.
+    """
+    code, _word = systemctl(["enable", first])
+    if code != 0:
+        print("taos-screen-boot: could not enable %s; on now: %s"
+              % (first, on_now_text()), file=sys.stderr)
+        return 1
+    word = is_enabled_word(first)
+    if word != "enabled":
+        print("taos-screen-boot: %s is not exactly enabled after enable "
+              "(word: %s); on now: %s" % (first, word or "no answer",
+                                          on_now_text()), file=sys.stderr)
+        return 1
+    # Sync before the disable: a power cut must not find only the second
+    # change on disk.
+    os.sync()
+    word = is_enabled_word(first)
+    if word != "enabled":
+        print("taos-screen-boot: %s is not exactly enabled before the disable "
+              "(word: %s); nothing else changed" % (first, word or "no answer"),
+              file=sys.stderr)
+        return 1
+    code, _word = systemctl(["disable", second])
+    if code != 0:
+        print("taos-screen-boot: could not disable %s; on now: %s"
+              % (second, on_now_text()), file=sys.stderr)
+        return 1
+    word = is_enabled_word(second)
+    if not word:
+        print("taos-screen-boot: systemctl gave no answer for %s after "
+              "disable" % second, file=sys.stderr)
+        return 1
+    if word in ON_WORDS:
+        print("taos-screen-boot: %s is still enabled after disable; both are "
+              "on now, which is safe" % second, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_on():
+    # An install that did not finish leaves program, unit and a valid setting
+    # in place with an open journal; `on` would pass, and the next installer
+    # run rolls the files back without switching the kiosk on again. So `on`
+    # refuses unless installed.list is a file AND txn/undo does not exist.
+    # txn/done is fine: that run is committed. `off` never refuses: it is the
+    # way back. This runs inside the lock, before any systemctl call.
+    if not os.path.isfile(under(INSTALLED_LIST)) or os.path.exists(under(TXN_UNDO)):
+        print("taos-screen-boot: the install of the screen step is not "
+              "finished; nothing changed", file=sys.stderr)
+        return 1
+    if not screen_present():
+        print("taos-screen-boot: the screen step is not fully installed; "
+              "nothing changed", file=sys.stderr)
+        return 1
+    setting = read_setting()
+    if setting is None:
+        print("taos-screen-boot: the screen setting is missing, empty or "
+              "unknown; nothing changed", file=sys.stderr)
+        return 1
+    unit = SETTING_UNIT[setting]
+    if load_state(unit) != "loaded":
+        print("taos-screen-boot: the setting names %s, which is not loaded; "
+              "nothing changed" % unit, file=sys.stderr)
+        return 1
+    return enable_then_disable(SCREEN_UNIT, KIOSK_UNIT)
+
+
+def cmd_off():
+    return enable_then_disable(KIOSK_UNIT, SCREEN_UNIT)
+
+
+def main(argv):
+    # Arguments first: a wrong call is exit 2 even when not root, so the usage
+    # never depends on the root check.
+    if len(argv) != 1 or argv[0] not in ("on", "off", "status"):
+        print("usage: taos-screen-boot on|off|status", file=sys.stderr)
+        return 2
+    bad = root_or_fail()
+    if bad is not None:
+        return bad
+    word = argv[0]
+    if word == "status":
+        answer = status()
+        if answer is None:
+            print("taos-screen-boot: systemctl gave no answer for the two "
+                  "units", file=sys.stderr)
+            return 1
+        print(answer)
+        return 0
+    lock_fd = lock()
+    if lock_fd is None:
+        return 1
+    try:
+        if word == "on":
+            return cmd_on()
+        return cmd_off()
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
