@@ -1421,3 +1421,139 @@ def test_own_wake_counts_as_input(monkeypatch, tmp_path):
     rc["on"] = 0
     assert mod.main(["--on"]) == 0
     assert stamp.exists()
+
+
+# --- real-process round-3 tests (card tsk-i5lhys round 3, bus 17904) ---
+# The owner measured two faults with real processes: the Lock call was ended
+# before it was sent (a phone already locked, --off: the Lock call arrived in
+# 0 of 10 runs), and a first GetActive that fails quickly (rc 1) ended the
+# wait at once (the Lock call arrived in 0 of 10, and the log said "no answer
+# in time", which is not true). These tests run the REAL guard as a
+# subprocess against stub busctl/kscreen-doctor. No module is patched at all:
+# the stubs are handed over through the environment. The Lock stub is
+# `sleep 0.05; touch sent`, so the `sent` file proves the Lock call really
+# ran to the end before the wait ended.
+
+def _round3_rig(tmp_path, getactive_true=False, first_fails=False,
+                lock_delay=0.05):
+    """Real-process rig for the round-3 tests.
+
+    Returns (guard, env, dpms, sent, events, busctl_log). The busctl stub
+    answers GetActive: always `b true` with getactive_true; with first_fails
+    the FIRST call exits 1 and later ones answer by `sent` (`b true` once the
+    Lock call has touched it, nothing before that). The kdoctor stub flips the
+    panel and appends DPMS-OFF to the events file; a GetActive that answers
+    true appends ACTIVE-TRUE, so the order of the two proves the session was
+    seen locked before the panel went off.
+    """
+    connector = tmp_path / "drm" / "card0-DSI-1"
+    connector.mkdir(parents=True)
+    (connector / "status").write_text("connected\n")
+    (connector / "enabled").write_text("disabled\n")
+    dpms = connector / "dpms"
+    dpms.write_text("On\n")
+
+    events = tmp_path / "events"
+    sent = tmp_path / "sent"
+    count = tmp_path / "ga-count"
+    busctl_log = tmp_path / "busctl.log"
+
+    busctl = tmp_path / "busctl"
+    if getactive_true:
+        getactive_body = (
+            "      echo 'b true'\n"
+            "      echo ACTIVE-TRUE >> %s\n" % events)
+    elif first_fails:
+        getactive_body = (
+            "      n=$(cat %s 2>/dev/null || echo 0)\n"
+            "      n=$((n+1))\n"
+            "      echo $n > %s\n"
+            "      if [ \"$n\" = \"1\" ]; then exit 1; fi\n"
+            "      if [ -f %s ]; then echo 'b true'; echo ACTIVE-TRUE >> %s; fi\n"
+            % (count, count, sent, events))
+    else:
+        getactive_body = "      echo 'b false'\n"
+    busctl.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "case \"$*\" in\n"
+        "  *GetActive*)\n"
+        "%s"
+        "    ;;\n"
+        "  *Lock*)\n"
+        "    sleep %s\n"
+        "    touch %s\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n" % (busctl_log, getactive_body, lock_delay, sent))
+    busctl.chmod(0o755)
+
+    kdoctor = tmp_path / "kscreen-doctor"
+    kdoctor.write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *off*) printf 'Off\\n' > %s; echo DPMS-OFF >> %s ;;\n"
+        "  *on*) printf 'On\\n' > %s ;;\n"
+        "esac\n"
+        "exit 0\n" % (dpms, events, dpms))
+    kdoctor.chmod(0o755)
+
+    env = {
+        "XDG_RUNTIME_DIR": str(tmp_path),
+        "TAOS_SCREEN_GUARD_BUSCTL": str(busctl),
+        "TAOS_SCREEN_GUARD_KSCREEN_DOCTOR": str(kdoctor),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(tmp_path / "drm" / "*" / "dpms"),
+        "TAOS_SCREEN_GUARD_LOCK_WAIT": "3",
+        "TAOS_SCREEN_GUARD_LOCK_POLL": "0.05",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    return str(SCRIPT), env, str(dpms), str(sent), str(events), str(busctl_log)
+
+
+def _run_guard_off(guard, env):
+    """Run the real guard --off as a subprocess; return (rc, stderr)."""
+    r = subprocess.run([sys.executable, guard, "--off"],
+                       capture_output=True, text=True, timeout=30,
+                       env={**os.environ, **env})
+    return r.returncode, r.stderr
+
+
+def test_off_already_locked_still_sends_the_lock_call(tmp_path):
+    # Fault A (card round 3, bus 17904): a phone that is ALREADY locked,
+    # --off. The wait ended the moment KWin said locked and terminated the
+    # Lock call, so a Lock that needs 50 ms arrived in 0 of 10 runs. The wait
+    # now ends when KWin says locked AND the Lock call has ended by itself, so
+    # `sent` must exist after --off.
+    guard, env, dpms, sent, events, busctl_log = _round3_rig(
+        tmp_path, getactive_true=True, lock_delay=0.05)
+    rc, err = _run_guard_off(guard, env)
+    assert rc == 0, "the switch-off must succeed, stderr was: %r" % err
+    assert Path(sent).exists(), (
+        "the Lock call must be allowed to finish before the wait ends; sent "
+        "missing, busctl log was: %r" % Path(busctl_log).read_text())
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+
+
+def test_off_first_getactive_fails_quickly_still_sends_the_lock_call(tmp_path):
+    # Fault B (card round 3, bus 17904): the FIRST GetActive fails quickly
+    # (rc 1, no bool). The old loop took that for "limit used up", stopped at
+    # once and ended the Lock call (arrived in 0 of 10, panel dark, phone
+    # unlocked), and the log said "no answer in time", which is not true. Now
+    # a GetActive that gives no answer sleeps one poll and asks again while
+    # time is left: `sent` exists, GetActive said true before the panel went
+    # off, and there is no "did not lock" line.
+    guard, env, dpms, sent, events, busctl_log = _round3_rig(
+        tmp_path, first_fails=True, lock_delay=0.05)
+    rc, err = _run_guard_off(guard, env)
+    assert rc == 0, "the switch-off must succeed, stderr was: %r" % err
+    assert Path(sent).exists(), (
+        "the Lock call must still be sent when the first GetActive fails; "
+        "sent missing, busctl log was: %r" % Path(busctl_log).read_text())
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+    order = Path(events).read_text().splitlines()
+    assert "ACTIVE-TRUE" in order, (
+        "GetActive must have answered true; events were: %r" % order)
+    assert order.index("ACTIVE-TRUE") < order.index("DPMS-OFF"), (
+        "GetActive must say true before the panel goes off; events: %r" % order)
+    assert "did not lock" not in err, (
+        "the session locked, so there must be no did-not-lock line: %r" % err)

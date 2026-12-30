@@ -220,17 +220,20 @@ def _parse_active(out):
 
 
 def _get_active(timeout):
-    """One GetActive bounded by `timeout` seconds: True/False when KWin answers,
-    None when it did not answer in time. It never logs: the switch's one log
-    line says why (card tsk-i5lhys round 2)."""
+    """One GetActive bounded by `timeout` seconds: (state, rc). state is
+    True/False when KWin answered with a bool, None when it did not answer in
+    time; rc is the call's exit code (None when it timed out or raised). It
+    never logs: the switch's one log line says why (card tsk-i5lhys round 2).
+    The rc is kept so the reason can tell a failed call apart from no answer
+    in time (card round 3, point 3)."""
     try:
         res = subprocess.run(
             [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
              "org.freedesktop.ScreenSaver", "GetActive"],
             capture_output=True, text=True, timeout=timeout)
-        return _parse_active(res.stdout or "")
+        return _parse_active(res.stdout or ""), res.returncode
     except Exception:
-        return None
+        return None, None
 
 
 def _spawn_lock():
@@ -279,13 +282,17 @@ def _collect(proc, wait=0.5):
         return None
 
 
-def _lock_reason(lock_state, answered):
+def _lock_reason(lock_state, answered, failed_rc):
     """WHY the session did not lock, for the one log line (card tsk-i5lhys):
-    the Lock call was refused with rc N, no answer came in time, or KWin still
-    says unlocked."""
+    the Lock call was refused with rc N, a GetActive call failed (with its rc),
+    no answer came in time, or KWin still says unlocked (card round 3, point 3:
+    "no answer in time" only when NO call answered at all, and a call that
+    failed says so with its rc instead)."""
     if lock_state.startswith("rc:") and int(lock_state[3:]) != 0:
         return "the Lock call was refused with rc %s" % lock_state[3:]
-    if not answered or lock_state != "rc:0":
+    if not answered and failed_rc is not None:
+        return "the lock state call failed with rc %s" % failed_rc
+    if not answered:
         return "no answer in time"
     return "KWin still says unlocked"
 
@@ -300,12 +307,21 @@ def _lock_and_wait(deadline=None):
     limit whatever still runs is terminated and collected, so no zombie is left.
     Returns (locked, reason): locked is True only when KWin says so (GetActive
     `b true`); reason says why it did not lock.
+
+    A locked session is asked too: the lock screen drops typed digits, so the
+    Lock call is what keeps a half-typed PIN off the screen (the old relock()
+    docstring), and it must be allowed to finish. The wait therefore ends when
+    KWin says locked AND the Lock call has ended by itself, or at the limit;
+    `locked` alone never leaves the loop while the Lock call still runs, and
+    the Lock call is never terminated before the limit (card round 3, points 1
+    and 4). A GetActive that gives no answer does not end the wait either: the
+    limit itself ends it (card round 3, point 2).
     """
     if deadline is None:
         deadline = _monotonic() + LOCK_WAIT_SECONDS
-    proc = None
     locked = False
     answered = False
+    failed_rc = None
     # The Lock call is always asked for, even when the budget is already spent
     # (the daemon's keep-asking runs with LOCK_WAIT_SECONDS = 0): it runs in the
     # background and is collected below, so it can never stall the switch. Only
@@ -315,13 +331,30 @@ def _lock_and_wait(deadline=None):
         remaining = deadline - _monotonic()
         if remaining <= 0:
             break
-        state = _get_active(remaining)
+        if locked:
+            # KWin says locked; still wait for the Lock call to end by itself
+            # (card round 3, point 1). The lock screen drops typed digits, so
+            # that call is what keeps a half-typed PIN off the screen; ending
+            # it here would leave the phone with a half PIN. Nothing more is
+            # asked: the session's state is already known.
+            if proc is None or proc.poll() is not None:
+                break
+            _sleep(min(LOCK_POLL_SECONDS, remaining))
+            continue
+        state, rc = _get_active(remaining)
         if state is None:
-            break                      # it consumed the rest of the limit
+            # No answer this time (timeout, or the call failed): not the end of
+            # the wait. Sleep one poll and ask again while time is left; the
+            # limit itself ends the loop (card round 3, point 2). A call that
+            # failed (rc != 0) is remembered so the reason can say so (point 3).
+            if rc is not None and rc != 0:
+                failed_rc = rc
+            _sleep(min(LOCK_POLL_SECONDS, remaining))
+            continue
         answered = True
         if state:
             locked = True
-            break
+            continue
         _sleep(min(LOCK_POLL_SECONDS, remaining))
     # What became of the Lock call: refused (rc != 0), still running when the
     # limit ended (it is terminated and collected, no zombie), or gone (rc 0).
@@ -335,7 +368,7 @@ def _lock_and_wait(deadline=None):
         lock_state = "rc:%d" % proc.returncode
     if locked:
         return True, None
-    return False, _lock_reason(lock_state, answered)
+    return False, _lock_reason(lock_state, answered, failed_rc)
 
 
 def turn_off():
@@ -382,20 +415,16 @@ def turn_on():
     deadline = _monotonic() + LOCK_WAIT_SECONDS
     # The first GetActive is part of the switch-on and gets the whole limit, so
     # a bus that hangs cannot make --on take longer than one limit (card point 1).
-    state = _get_active(deadline - _monotonic())
+    state, _rc = _get_active(deadline - _monotonic())
     if state is not True:
-        if state is None:
-            # The first answer did not come in time: ask once more within the
-            # same limit, which starts the Lock call and polls GetActive while
-            # it runs, then light the panel in any case.
-            locked, reason = _lock_and_wait(deadline)
-            if not locked:
-                log("the panel came on unlocked (%s)" % reason)
-        else:
-            # KWin says unlocked: ask once more within the same limit.
-            locked, reason = _lock_and_wait(deadline)
-            if not locked:
-                log("the panel came on unlocked (%s)" % reason)
+        # Whatever the first answer was (KWin says unlocked, the call failed, or
+        # no answer came in time) the code is the same: ask once more within the
+        # same limit, which starts the Lock call and polls GetActive while it
+        # runs, then light the panel in any case (card round 3, point 5: the two
+        # branches were the same code, now one). --on never unlocks.
+        locked, reason = _lock_and_wait(deadline)
+        if not locked:
+            log("the panel came on unlocked (%s)" % reason)
     try:
         res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "on"],
                              capture_output=True, text=True, timeout=10)
