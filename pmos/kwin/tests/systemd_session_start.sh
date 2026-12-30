@@ -343,6 +343,10 @@ P6_DONE=""
 # proof, taos-p6-userscope, and the seatless stand-in, taos-p6-ssh) are tracked here
 # and stopped by the EXIT trap, so a guard_session exit leaves nothing behind.
 P6_SCOPES=""
+# Round 5 (msg 17859 point 5): both systemd-run calls write their output here; it
+# is printed when the process does not appear, so the next failure says why.
+P6_RUNLOG=/run/taos-p6-systemd-run.log
+: >"$P6_RUNLOG" 2>/dev/null || true
 p6_cleanup() {
     [ -n "${P6_OURS:-}" ] || return 0
     # Round 4 point 7: stop the two extra units FIRST, while the account's user
@@ -362,16 +366,10 @@ p6_cleanup() {
                 ;;
         esac
     done
-    for c in 98767 98769; do
-        for d in /proc/[0-9]*/cmdline; do
-            cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
-            [ "${cl% }" = "sleep $c" ] || continue
-            u=$(stat -c %u "$d" 2>/dev/null) || u=""
-            [ "$u" = 10000 ] || continue
-            pid=${d#/proc/}; pid=${pid%/cmdline}
-            kill "$pid" 2>/dev/null
-        done
-    done
+    # Round 5 (msg 17859 point 4): the old loop over the 98767 / 98769 command lines
+    # is gone. systemd-run puts the ABSOLUTE path into the command (/usr/bin/sleep
+    # 98767), so that exact match could never fit; stopping by unit name above is
+    # enough, and a leftover process dies with its unit.
     # Stop the status stand-in's sleep first, while its uid still resolves.
     su=$(id -u taos-status 2>/dev/null) || su=""
     if [ -n "$su" ]; then
@@ -491,21 +489,30 @@ P6_OURS="$polkit_status_rule $polkit_lock_rule"
 SSHSESS=""
 SSHPID=""
 echo "polkit: ssh case: starting the seatless stand-in (taos-p6-ssh) before the session"
+# Round 5 (msg 17859 points 1, 3 and 5): the unit name is registered BEFORE the
+# start, so a stand-in that never appears is still stopped by the EXIT trap. The
+# pid comes from the unit's MainPID, NOT a command-line search: systemd-run puts
+# the ABSOLUTE path into the command (/usr/bin/sleep 98769), so an exact match on
+# "sleep 98769" never fits. The systemd-run output goes to $P6_RUNLOG and is
+# printed when the process does not appear.
+P6_SCOPES="taos-p6-ssh"
 systemd-run --unit=taos-p6-ssh -p "User=$ACCOUNT" -p PAMName=login \
     -E XDG_SESSION_TYPE=tty -E XDG_SESSION_CLASS=user \
-    sleep 98769 >/dev/null 2>&1
-P6_SCOPES="taos-p6-ssh"
+    sleep 98769 >>"$P6_RUNLOG" 2>&1
 n=50
 while [ "$n" -gt 0 ]; do
-    for d in /proc/[0-9]*/cmdline; do
-        cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
-        [ "${cl% }" = "sleep 98769" ] || continue
-        u=$(stat -c %u "$d" 2>/dev/null) || u=""
-        [ "$u" = 10000 ] && { SSHPID=${d#/proc/}; SSHPID=${SSHPID%/cmdline}; break; }
-    done
-    [ -n "$SSHPID" ] && break
+    SSHPID=$(systemctl show taos-p6-ssh.service -p MainPID --value 2>/dev/null) || SSHPID=""
+    [ -n "$SSHPID" ] && [ "$SSHPID" != 0 ] && break
     sleep 0.2; n=$((n - 1))
 done
+if [ -z "$SSHPID" ] || [ "$SSHPID" = 0 ]; then
+    SSHPID=""
+    fail "polkit: ssh case: the seatless stand-in (taos-p6-ssh) has no MainPID; the systemd-run output follows"
+    cat "$P6_RUNLOG" 2>/dev/null || true
+elif [ "$(stat -c %u "/proc/$SSHPID" 2>/dev/null)" != 10000 ]; then
+    fail "polkit: ssh case: the stand-in's MainPID $SSHPID is not uid 10000"
+    SSHPID=""
+fi
 
 # Start the session and find a process in it (the session's own child).
 # BUILD 6a (msg 17842): start part 6 in `mode ready`, not `mode hangs`. In hangs the
@@ -700,21 +707,32 @@ else
         done
         # systemd-run --user --scope needs the user's own bus; run it as the account
         # with XDG_RUNTIME_DIR pointing at the user manager's runtime dir.
+        # Round 5 (msg 17859 points 2, 3 and 5): the unit name is registered BEFORE
+        # the start, so a scope that is not found is still stopped by the EXIT trap;
+        # the pid comes from the scope's OWN cgroup (ControlGroup -> cgroup.procs),
+        # NOT a command-line search: systemd-run puts the ABSOLUTE path into the
+        # command (/usr/bin/sleep 98767), so an exact match never fits. The
+        # systemd-run output goes to $P6_RUNLOG and is printed when no pid appears.
+        P6_SCOPES="$P6_SCOPES taos-p6-userscope.scope"
         runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
-            systemd-run --user --scope --quiet --unit=taos-p6-userscope sleep 98767 >/dev/null 2>&1 &
+            systemd-run --user --scope --quiet --unit=taos-p6-userscope sleep 98767 >>"$P6_RUNLOG" 2>&1 &
         n=50
         while [ "$n" -gt 0 ]; do
-            for d in /proc/[0-9]*/cmdline; do
-                cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
-                [ "${cl% }" = "sleep 98767" ] || continue
-                u=$(stat -c %u "$d" 2>/dev/null) || u=""
-                [ "$u" = 10000 ] && { UPID=${d#/proc/}; UPID=${UPID%/cmdline}; break; }
-            done
+            UCG=$(runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 \
+                DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
+                systemctl --user show taos-p6-userscope.scope -p ControlGroup --value 2>/dev/null) || UCG=""
+            if [ -n "$UCG" ]; then
+                for UPID in $(cat "/sys/fs/cgroup$UCG/cgroup.procs" 2>/dev/null); do
+                    [ "$(stat -c %u "/proc/$UPID" 2>/dev/null)" = 10000 ] && break
+                    UPID=""
+                done
+            fi
             [ -n "$UPID" ] && break
             sleep 0.2; n=$((n - 1))
         done
         if [ -z "$UPID" ]; then
-            fail "polkit: user scope: no systemd-run --user --scope process of uid 10000 started"
+            fail "polkit: user scope: no systemd-run --user --scope process of uid 10000 found in the scope's cgroup; the systemd-run output follows"
+            cat "$P6_RUNLOG" 2>/dev/null || true
         else
             # Confirm it really is OUTSIDE the login session: GetSessionByPID must fail.
             usess=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
@@ -725,12 +743,13 @@ else
                 *)
                     echo "polkit: user scope: pid $UPID is outside the session (GetSessionByPID gave '$usess')"
                     UTRIPLE=$(proc_triple "$UPID")
-                    # Round 4 point 1: remember the scope process's start time and unit so
-                    # the ssh case can ask about THIS process (UTRIPLE), confirm it is still
-                    # the same process before asking, and let the EXIT trap stop it. It stays
-                    # alive through the ssh case and is stopped only after it.
+                    # Round 4 point 1: remember the scope process's start time so
+                    # the ssh case can ask about THIS process (UTRIPLE), confirm it is
+                    # still the same process before asking, and let the EXIT trap stop
+                    # it. It stays alive through the ssh case and is stopped only after
+                    # it. (Round 5: the unit name is already registered in P6_SCOPES,
+                    # before the scope was started, so it is not added again here.)
                     UPSTART=$(proc_start "$UPID")
-                    P6_SCOPES="$P6_SCOPES taos-p6-userscope.scope"
                     # hint no: reboot and power-off are NOT refused (0, 2 or 3).
                     HINT=$(set_hint false)
                     [ "$HINT" = no ] || fail "polkit: user scope: the hint read-back after set-false is '$HINT', expected no"
