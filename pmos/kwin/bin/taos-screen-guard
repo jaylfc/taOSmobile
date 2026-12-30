@@ -81,6 +81,10 @@ LOCKED = False
 _INHIBITOR_PROC = None
 _INHIBITOR_ACTIVE = False
 _INHIBITOR_LOG_AT = 0.0
+# tsk-i5lhys round 2: while the panel is dark and the session is still unlocked,
+# the guard keeps asking; the one "why" log line is written on the first failure
+# and then at most once a minute, not on every tick.
+_DARK_ASK_LOG_AT = None
 
 _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 PIDFILE = os.path.join(_runtime, "taos-screen-guard.pid")
@@ -206,53 +210,132 @@ def udc_configured():
     return False
 
 
-def _do_lock(timeout=None):
-    """One best-effort Lock call. False when it did not go through cleanly.
+def _parse_active(out):
+    """The last bool token of a GetActive answer, or None when there is none."""
+    last = None
+    for tok in (out or "").lower().split():
+        if tok in ("true", "false"):
+            last = (tok == "true")
+    return last
 
-    The Lock call is bounded by the whole switch-off budget (LOCK_WAIT_SECONDS)
-    by default, so a slow lock (a few seconds) still finishes while a hanging
-    one can never blow the budget. `timeout` overrides it.
-    """
-    if timeout is None:
-        timeout = LOCK_WAIT_SECONDS
+
+def _get_active(timeout):
+    """One GetActive bounded by `timeout` seconds: True/False when KWin answers,
+    None when it did not answer in time. It never logs: the switch's one log
+    line says why (card tsk-i5lhys round 2)."""
     try:
         res = subprocess.run(
             [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
-             "org.freedesktop.ScreenSaver", "Lock"],
+             "org.freedesktop.ScreenSaver", "GetActive"],
             capture_output=True, text=True, timeout=timeout)
-        if res.returncode != 0:
-            return False
-        return True
+        return _parse_active(res.stdout or "")
     except Exception:
-        return False
+        return None
 
 
-def _ask_lock_until_locked(deadline):
-    """Ask for the lock, then ask KWin until it SAYS so, within `deadline`.
+def _spawn_lock():
+    """Start the Lock call in the background (Popen), so a call that answers
+    late costs nothing and GetActive can be polled while it runs."""
+    try:
+        return subprocess.Popen(
+            [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
+             "org.freedesktop.ScreenSaver", "Lock"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        log("the Lock call could not start: %s" % exc)
+        return None
 
-    "Locked" means KWin says so (GetActive `b true`), never that the Lock call
-    came back (card tsk-i5lhys). Returns True when the session is locked. The
-    Lock call is made once; then GetActive is asked until the answer is `b true`
-    or `deadline` passes.
+
+def _collect(proc, wait=0.5):
+    """Reap a started Lock process: terminate it while it still runs, then wait,
+    so nothing is left behind as a zombie. Returns its exit code, or None when
+    it could not be reaped."""
+    if proc is None:
+        return None
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=wait)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=wait)
+            except Exception:
+                pass
+    else:
+        try:
+            proc.wait(timeout=wait)
+        except Exception:
+            pass
+    try:
+        return proc.returncode
+    except Exception:
+        return None
+
+
+def _lock_reason(lock_state, answered):
+    """WHY the session did not lock, for the one log line (card tsk-i5lhys):
+    the Lock call was refused with rc N, no answer came in time, or KWin still
+    says unlocked."""
+    if lock_state.startswith("rc:") and int(lock_state[3:]) != 0:
+        return "the Lock call was refused with rc %s" % lock_state[3:]
+    if not answered or lock_state != "rc:0":
+        return "no answer in time"
+    return "KWin still says unlocked"
+
+
+def _lock_and_wait(deadline=None):
+    """Ask for the lock and wait for KWin to say so under ONE limit.
+
+    One limit (LOCK_WAIT_SECONDS, or `deadline`) covers the whole switch: the
+    Lock call starts in the background and GetActive is polled while it runs,
+    so a Lock that answers late costs nothing and the panel goes dark the moment
+    KWin says locked. Every bus call gets at most the time that is left; at the
+    limit whatever still runs is terminated and collected, so no zombie is left.
+    Returns (locked, reason): locked is True only when KWin says so (GetActive
+    `b true`); reason says why it did not lock.
     """
-    _do_lock()
+    if deadline is None:
+        deadline = _monotonic() + LOCK_WAIT_SECONDS
+    proc = None
+    locked = False
+    answered = False
+    # The Lock call is always asked for, even when the budget is already spent
+    # (the daemon's keep-asking runs with LOCK_WAIT_SECONDS = 0): it runs in the
+    # background and is collected below, so it can never stall the switch. Only
+    # the GetActive polling is bounded by what is left of the limit.
+    proc = _spawn_lock()
     while True:
-        if get_lock_state():
-            return True
-        if _monotonic() >= deadline:
-            return False
-        _sleep(LOCK_POLL_SECONDS)
-
-
-def _lock_and_wait():
-    """Ask for the lock and wait up to LOCK_WAIT_SECONDS for KWin to say so.
-
-    One limit for the whole switch-off (the call and the answers together).
-    Returns True when the session is locked, False otherwise; the caller turns
-    the panel off in either case.
-    """
-    deadline = _monotonic() + LOCK_WAIT_SECONDS
-    return _ask_lock_until_locked(deadline)
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            break
+        state = _get_active(remaining)
+        if state is None:
+            break                      # it consumed the rest of the limit
+        answered = True
+        if state:
+            locked = True
+            break
+        _sleep(min(LOCK_POLL_SECONDS, remaining))
+    # What became of the Lock call: refused (rc != 0), still running when the
+    # limit ended (it is terminated and collected, no zombie), or gone (rc 0).
+    if proc is None:
+        lock_state = "not-started"
+    elif proc.poll() is None:
+        _collect(proc)
+        lock_state = "hung"
+    else:
+        _collect(proc)
+        lock_state = "rc:%d" % proc.returncode
+    if locked:
+        return True, None
+    return False, _lock_reason(lock_state, answered)
 
 
 def turn_off():
@@ -260,14 +343,15 @@ def turn_off():
 
     The session is locked through the same busctl call used today, before the
     panel switch; then the panel goes off in any case, so a hanging or refusing
-    lock never leaves the panel lit. When the session did not lock in time, one
-    log line says so.
+    lock never leaves the panel lit. One limit (LOCK_WAIT_SECONDS) covers the
+    whole lock wait; when the session did not lock in time, one log line says
+    why (refused with rc N, no answer in time, KWin still says unlocked).
     """
     if panel_state() == "off":
         return 0
-    locked = _lock_and_wait()
+    locked, reason = _lock_and_wait()
     if not locked:
-        log("the session did not lock in time; turning the panel off anyway")
+        log("the session did not lock in time (%s); turning the panel off anyway" % reason)
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "off"],
@@ -289,15 +373,29 @@ def turn_off():
 def turn_on():
     """Turn the panel on. Returns kscreen-doctor's exit code (non-zero on failure).
 
-    A phone that goes dark must be locked. Before the panel goes on again, when
-    the session is still not locked, ask once more and wait up to the same
-    limit, then light the panel in any case (nobody is left with a dark phone)
-    and log that it came on unlocked. --on never unlocks.
+    A phone that goes dark must be locked. One limit (LOCK_WAIT_SECONDS) covers
+    the whole switch-on, the first GetActive included: when the session is not
+    locked the guard asks once more and waits out the limit, then lights the
+    panel in any case (nobody is left with a dark phone) and logs that it came
+    on unlocked. --on never unlocks.
     """
-    if not get_lock_state():
-        locked = _lock_and_wait()
-        if not locked:
-            log("the panel came on unlocked: the session did not lock in time")
+    deadline = _monotonic() + LOCK_WAIT_SECONDS
+    # The first GetActive is part of the switch-on and gets the whole limit, so
+    # a bus that hangs cannot make --on take longer than one limit (card point 1).
+    state = _get_active(deadline - _monotonic())
+    if state is not True:
+        if state is None:
+            # The first answer did not come in time: ask once more within the
+            # same limit, which starts the Lock call and polls GetActive while
+            # it runs, then light the panel in any case.
+            locked, reason = _lock_and_wait(deadline)
+            if not locked:
+                log("the panel came on unlocked (%s)" % reason)
+        else:
+            # KWin says unlocked: ask once more within the same limit.
+            locked, reason = _lock_and_wait(deadline)
+            if not locked:
+                log("the panel came on unlocked (%s)" % reason)
     try:
         res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "on"],
                              capture_output=True, text=True, timeout=10)
@@ -367,7 +465,7 @@ def _write_pid():
 
 
 def daemon():
-    global LAST_INPUT_SEEN, CAP_ANCHOR, LOCKED
+    global LAST_INPUT_SEEN, CAP_ANCHOR, LOCKED, _DARK_ASK_LOG_AT
     _write_pid()
     now = _monotonic()
     CAP_ANCHOR = now
@@ -452,19 +550,31 @@ def daemon():
                     last_panel_on = after == "on"
 
         state = panel_state()
-        # tsk-i5lhys: when the panel is off but the session still is not locked,
-        # the guard KEEPS asking for the lock while it is dark. This loop is the
-        # one asker: a new tap or --on runs its own single bounded pass and never
-        # starts a second loop beside it, because none is started here. `locked`
-        # is this tick's lock state, already read above.
-        if state == "off" and not locked:
-            _do_lock()
+        # tsk-i5lhys round 2: the health line is written BEFORE the keep-asking
+        # call below, because taos-kwin-session ends the session after three bad
+        # checks of 20 s and a slow tick may already take 55 s; the health line
+        # must be on disk before any call that slow can start.
         if state is None:
             write_health("blind")
         elif state == "on" and cap_enabled and cap_for >= CAP_SECONDS:
             write_health("lit")
         else:
             write_health("ok")
+        # When the panel is off but the session still is not locked, the guard
+        # KEEPS asking for the lock while it is dark. This loop is the one asker:
+        # a new tap or --on runs its own single bounded pass and never starts a
+        # second loop beside it, because none is started here. The call is
+        # bounded by one LOCK_WAIT_SECONDS limit, so a hanging bus cannot make
+        # the tick run away. While dark, the one "why" log line is written on the
+        # first failure and then at most once a minute, not on every tick.
+        if state == "off" and not locked:
+            _, reason = _lock_and_wait()
+            now = _monotonic()
+            if _DARK_ASK_LOG_AT is None or now - _DARK_ASK_LOG_AT >= 60:
+                log("the session is still not locked while the panel is dark (%s)" % reason)
+                _DARK_ASK_LOG_AT = now
+        else:
+            _DARK_ASK_LOG_AT = None
         _sleep(TICK)
 
 

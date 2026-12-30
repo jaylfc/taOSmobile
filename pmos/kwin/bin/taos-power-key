@@ -68,11 +68,17 @@ LOCK_RECHECK_SECS = 0.5
 # trusted as "the menu is gone" (a menu that opens late answers false first)
 MENU_OPEN_WAIT = 10.0
 BUSCTL_TIMEOUT = 3
-# the screen guard and the menu's hide: one that hangs must not stop the key.
-# tsk-i5lhys: the guard now locks the session before it switches the panel off
-# (up to 3 s), so the guard gets room well past that one limit; a hanging guard
-# still never stops the key (the 3 s test below proves it).
-COMMAND_TIMEOUT = 15
+# The screen guard and the menu's hide are two different commands with two
+# different limits (card tsk-i5lhys round 2, point 2); one that hangs must never
+# stop the key. The guard now locks the session before it switches the panel, so
+# it gets room for the whole switch: the one lock limit (3 s) plus one
+# kscreen-doctor call (10 s) plus 2 s of slack, written as that sum.
+GUARD_LOCK_WAIT_SECONDS = 3
+KSCREEN_DOCTOR_TIMEOUT = 10
+GUARD_SLACK_SECONDS = 2
+GUARD_TIMEOUT = GUARD_LOCK_WAIT_SECONDS + KSCREEN_DOCTOR_TIMEOUT + GUARD_SLACK_SECONDS
+# The menu's hide is a quick command: the README gives it 3 s.
+MENU_HIDE_TIMEOUT = 3
 
 
 def log(msg):
@@ -364,10 +370,13 @@ def menu_status():
         return None
 
 
-def run_command(args):
-    """Run one command to its end. False, with one log line, when it hangs or cannot run."""
+def run_command(args, timeout):
+    """Run one command to its end under `timeout`. False, with one log line,
+    when it hangs or cannot run. The guard and the menu's hide each have their
+    own limit (GUARD_TIMEOUT and MENU_HIDE_TIMEOUT), so a hang in one never
+    takes the limit of the other and never stops the key."""
     try:
-        subprocess.run(args, timeout=COMMAND_TIMEOUT)
+        subprocess.run(args, timeout=timeout)
         return True
     except Exception as exc:
         log("%s failed: %s" % (os.path.basename(args[0]), exc))
@@ -378,11 +387,12 @@ def perform(pk, action, now):
     """Run one action's I/O. Further actions (lock/menu answers) come back."""
     kind = action[0]
     if kind == "screen":
-        run_command([SCREEN_GUARD, "--on" if action[1] == "on" else "--off"])
+        run_command([SCREEN_GUARD, "--on" if action[1] == "on" else "--off"],
+                    GUARD_TIMEOUT)
         return []
     if kind == "menu":
         if action[1] != "show":
-            run_command([POWER_MENU, "hide"])
+            run_command([POWER_MENU, "hide"], MENU_HIDE_TIMEOUT)
             return []
         try:
             pk.menu_proc = subprocess.Popen([POWER_MENU, "show"])

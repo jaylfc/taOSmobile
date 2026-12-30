@@ -257,7 +257,7 @@ press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.
 
-A screen guard that hangs is given up after 15 s, and a menu hide after 3 s, so neither ever stops the key; the guard is given that room because it now locks the session before it switches the panel off.
+A screen guard that hangs is given up after 15 s, and a menu hide after 3 s, so neither ever stops the key; the guard is given that room because it now locks the session before it switches the panel off. The 15 s is written as that sum in taos-power-key: the one lock limit (3 s) plus one kscreen-doctor call (10 s) plus 2 s of slack. One limit covers everything that talks to the session bus in one switch, the first GetActive of --on included, and every call gets at most the time that is left, so a bus that hangs (a busctl that never answers) can never make the panel stay dark past the limit: the switch finishes, the panel goes dark or lit in any case, and the guard keeps asking while it is dark.
 
 The session's account is not in the group `input`. `etc/70-taos-power-key.rules` gives it read access to the phone's own
 power key and to no other input device (with `/usr/bin/setfacl`, package `acl`; the installer warns when it is missing); the installer applies it at once when the key's node is there. The user unit
