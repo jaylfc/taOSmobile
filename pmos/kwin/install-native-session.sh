@@ -247,6 +247,7 @@ space_check() {
 # for --recover to finish, not a rotate that says it finished.
 rotate() {
     ROTATED=0
+    ROTATED_LEFTOVER=0
     # || true: a missing installed.id (a first install, or a recover with nothing committed) must not end the run
     # under set -e; an empty id then simply never matches (point 4).
     id_now=$(cat "$ROOT$STATE/installed.id" 2>/dev/null || true)
@@ -257,14 +258,14 @@ rotate() {
     elif [ -d "$ROOT$STATE/applying" ] && same_id "$(copy_id applying)" "$id_now"; then
         src=applying
     fi
-    # A leftover incoming that is NOT the installed version: remove it and go on with applying (point 3). An
-    # empty id never matches (point 4), so a leftover without an id is removed too.
-    if [ -z "$src" ] && [ -d "$ROOT$STATE/incoming" ]; then
+    # A leftover incoming that is NOT the version being promoted: remove it FIRST, then go on (round 3, point 3).
+    # This covers both an empty src and a matching applying with a stale incoming beside it. An empty id never
+    # matches (point 4), so a leftover without an id is removed too. If the removal fails, warn and stop.
+    if [ -d "$ROOT$STATE/incoming" ] && [ "$src" != incoming ]; then
         rm -rf "$ROOT$STATE/incoming" || { warn "rotate could not remove a leftover incoming; the install stands, run --recover"; return 0; }
-        ROTATED=1
+        ROTATED_LEFTOVER=1
     fi
-    [ -n "$src" ] || return 0
-    ROTATED=1
+    [ -n "$src" ] || { ROTATED=$ROTATED_LEFTOVER; return 0; }
     if [ "$src" = incoming ]; then
         # a good PLAIN install: nothing older may go over it at the next start, so first the leftovers go, in this
         # order, and only then is the version promoted. An applying that is being installed is not touched here.
@@ -287,7 +288,10 @@ rotate() {
     else
         mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1   # after a cut between the two renames, or a refusal
     fi
-    [ $rc -eq 0 ] || warn "rotate could not finish; the install stands, run --recover"
+    [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+    # ROTATED is set only after the last successful step (round 3, point 2): a rotate that failed above returned
+    # already, so reaching here means the version was promoted into place.
+    ROTATED=1
     return 0
 }
 
@@ -299,6 +303,17 @@ stage_mode() {
     [ -f "$ROOT$STATE/installed.list" ] || die "nothing is installed, install first"
     [ -f "$ROOT$STATE/installed.id" ] || warn "this version was installed before installed.id existed: this one update has no way back"
     [ ! -e "$ROOT$HOLD" ] || die "an unfinished run left a journal in $STATE/txn; finish it first with --recover"
+    # A waiting update is not lost (round 3, point 1): a plain install whose rotate failed can leave `incoming`
+    # with the installed version. A later --stage would put the update in `next`, and the next start's rotate
+    # would then remove applying, next and trial over a good plain install, losing the update without a word.
+    # So when `incoming` is there, rotate first: it only moves folders under $STATE, so it is allowed while the
+    # session runs. If `incoming` is still there afterwards it could not be removed: refuse, leave `next` alone.
+    if [ -d "$ROOT$STATE/incoming" ]; then
+        rotate
+        if [ -d "$ROOT$STATE/incoming" ]; then
+            die "an earlier install is not finished, run --recover first"
+        fi
+    fi
     space_check
     rm -rf "$ROOT$STATE/next.partial"
     make_copy next.partial
@@ -344,16 +359,16 @@ recover() {
     if [ -f "$ROOT$STATE/installed.list.removing" ]; then
         echo "finishing an earlier uninstall"
         forget
-        UNDONE=1; CHANGED=1
+        UNDONE=1
     fi
     if present "$ROOT$HOLD"; then
         if [ -f "$ROOT$HOLD/done" ]; then
             finish
-            UNDONE=1; CHANGED=1
+            UNDONE=1
         else
             echo "undoing an earlier run that did not finish"
             rollback || die "an earlier run could not be undone; nothing else was changed"
-            UNDONE=1; CHANGED=1
+            UNDONE=1
         fi
     fi
     # rotate belongs at the END of recover (tsk-4twa3f round 2, point 2), also when no journal is there: a version
@@ -589,10 +604,12 @@ fi
 # something was undone. recover says what it did; the "nothing was changed" line is printed only when nothing
 # changed (point 7). Not undone = exit 1 and the journal stays.
 if [ "$RECOVER" = 1 ]; then
-    CHANGED=0
     recover
     if [ "$UNDONE" = 1 ]; then
         systemctl daemon-reload
+    elif [ "$ROTATED" = 1 ] && [ "$ROTATED_LEFTOVER" = 1 ]; then
+        # only a leftover incoming of another version was removed; nothing was promoted (round 3, point 2)
+        echo "removed a leftover incoming; nothing else was changed"
     elif [ "$ROTATED" = 1 ]; then
         echo "rotated the committed version into place; nothing else was changed"
     else

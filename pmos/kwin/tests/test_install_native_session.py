@@ -2111,3 +2111,246 @@ def test_a_kill_after_each_of_the_three_removals_is_finished_by_recover(rig, cut
     assert not applying, "after --recover the applying removal is done"
     assert not (state(rig) / "next").exists(), "after --recover the next removal is done"
     assert not trial, "after --recover the trial removal is done"
+
+
+# ==================== tsk-4twa3f round 3 (card taosmd-626 msg 17813, six points) ====================
+def _install_a(rig):
+    ok(rig, rig.install())                       # A installed
+
+
+def _stage_b(rig):
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))                          # B staged into next
+
+
+def _copy_current_as_incoming(rig):
+    """A leftover incoming holding the INSTALLED version (A): a plain install whose rotate failed."""
+    incoming = state(rig) / "incoming"
+    shutil.copytree(state(rig) / "current", incoming)
+    assert copy_id(rig, "incoming") == installed_id(rig)
+
+
+# ---- point 1: a waiting update is not lost ---------------------------------------------------------------
+
+def test_a_stage_with_a_leftover_incoming_of_the_installed_version_rotates_it_first(rig):
+    """Point 1. A plain install of A whose rotate failed leaves `incoming` with A's id = installed.id.
+    Later B is staged into `next`. At the next start rotate sees a good plain install and removes applying,
+    next and trial: B is gone without a word. --stage must call rotate first (it only moves folders under
+    $STATE, so it is allowed while the session runs) so the leftover incoming is promoted before B is staged."""
+    _install_a(rig)
+    _copy_current_as_incoming(rig)               # leftover incoming of A (== installed.id)
+    _stage_b(rig)                                # B staged into next
+    # the stage itself promoted the leftover: incoming is gone, current is A still, next holds B
+    assert not (state(rig) / "incoming").exists(), "the stage must clear a leftover incoming first"
+    assert (state(rig) / "next").is_dir(), "B stays staged in next"
+
+
+def test_a_stage_with_a_leftover_incoming_run_from_applying_installs_b(rig):
+    """Point 1 (owner's scenario, leg 1). A installed, a copy of current as incoming, B staged into next, next
+    renamed to applying, then the installer is RUN FROM the applying copy (the boot step): B is installed and
+    current, not dropped. The stage cleared the leftover incoming first, so the run's rotate does not remove
+    applying/next over a good plain install."""
+    _install_a(rig)
+    _copy_current_as_incoming(rig)
+    _stage_b(rig)
+    assert not (state(rig) / "incoming").exists(), "the stage cleared the leftover incoming"
+    shutil.move(state(rig) / "next", state(rig) / "applying")
+    id_b = copy_id(rig, "applying")
+    assert id_b != installed_id(rig)
+    # run from the applying copy (the boot step), no --bundle
+    r = run_from(rig, "applying")
+    assert r.returncode == 0, r.stderr
+    assert installed_id(rig) == id_b, "B was committed"
+    assert copy_id(rig, "current") == id_b, "B is installed and current"
+
+
+def test_a_stage_with_a_leftover_incoming_then_recover_keeps_next(rig):
+    """Point 1 (owner's scenario, leg 2). The same setup, but --recover runs BETWEEN the stage and the start
+    (next is NOT moved to applying): next still holds B. --recover's rotate must not eat the staged update."""
+    _install_a(rig)
+    _copy_current_as_incoming(rig)
+    _stage_b(rig)
+    assert not (state(rig) / "incoming").exists(), "the stage cleared the leftover incoming"
+    id_b = copy_id(rig, "next")
+    next_sums = (state(rig) / "next" / "SUMS").read_bytes()
+    ok(rig, rig.run("--recover"))
+    assert (state(rig) / "next").is_dir(), "next still holds B after --recover"
+    assert (state(rig) / "next" / "SUMS").read_bytes() == next_sums, "next is unchanged"
+    assert copy_id(rig, "next") == id_b, "next is still the staged B"
+
+
+def test_a_stage_refuses_when_rotate_cannot_remove_the_leftover_incoming(rig):
+    """Point 1. rotate cannot remove the leftover incoming (rm stub fails on it): --stage refuses with one
+    line, exit 1, and `next` is unchanged."""
+    _install_a(rig)
+    _stage_b(rig)                                # B staged into next (no leftover yet)
+    assert (state(rig) / "next").is_dir()
+    next_sums = (state(rig) / "next" / "SUMS").read_bytes()
+    # a leftover incoming of ANOTHER version (B's copy) appears; its id is not installed.id (A), and the rm of
+    # it will fail
+    stale = state(rig) / "incoming"
+    shutil.copytree(state(rig) / "next", stale)
+    assert copy_id(rig, "incoming") != installed_id(rig), "the leftover is a different version"
+    rig.stub("rm", 'case "$*" in */taos-native-session/incoming*) exit 1 ;; esac\nexec /bin/rm "$@"')
+    r = stage(rig)
+    assert r.returncode == 1, "the stage refuses when the leftover incoming cannot be removed"
+    assert "an earlier install is not finished, run --recover first" in r.stderr, r.stderr
+    assert not (state(rig) / "next.partial").exists(), "nothing was written to next.partial"
+    assert (state(rig) / "next").is_dir() and (state(rig) / "next" / "SUMS").read_bytes() == next_sums, (
+        "next unchanged")
+
+
+def test_a_stage_control_older_applying_and_next_still_go(rig):
+    """Point 1 control (kept). applying and next that are OLDER than a plain install still go: the plain
+    install of B (rotate takes incoming) removes applying and next even though they hold an older version."""
+    _install_a(rig)
+    _stage_b(rig)
+    shutil.move(state(rig) / "next", state(rig) / "applying")
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v3", 0o755)
+    manifest(rig.bundle)
+    ok(rig, rig.install())                       # plain install of C; rotate takes incoming, clears applying+next
+    assert not (state(rig) / "applying").exists()
+    assert not (state(rig) / "next").exists()
+
+
+# ---- point 2: ROTATED is set only after the last successful step ------------------------------------------
+
+def test_recover_says_rotated_only_when_rotate_succeeded(rig):
+    """Point 2. --recover says "rotated the committed version into place" only when rotate actually finished.
+    When rotate fails (rm stub on current), the line must not claim a rotation."""
+    _install_a(rig)
+    _copy_current_as_incoming(rig)
+    # rotate takes incoming (== installed.id): src=incoming. It removes applying (absent), next (absent),
+    # trial (absent); current has the SAME id, so the last step removes the src folder (incoming) and that
+    # rm must fail -> warn and stop, so nothing is promoted and the line must not claim a rotation.
+    rig.stub("rm", 'for last; do :; done\ncase "$last" in */taos-native-session/incoming) exit 1 ;; esac\n'
+                   'exec /bin/rm "$@"')
+    r = rig.run("--recover")
+    assert r.returncode == 0, r.stderr
+    out = r.stdout + r.stderr
+    assert "rotated the committed version into place" not in out, (
+        "a failed rotate must not be reported as a rotation")
+    assert "rotate could not finish" in out, "the warning is printed"
+
+
+def test_recover_says_only_a_leftover_incoming_was_removed(rig):
+    """Point 2. When rotate removed ONLY a leftover incoming (no promotion), --recover says that instead of
+    "rotated the committed version into place"."""
+    _install_a(rig)
+    # a leftover incoming of ANOTHER version (not installed.id): rotate removes it, promotes nothing
+    stale = state(rig) / "incoming"
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"other", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))                          # stages "other" into next
+    shutil.copytree(state(rig) / "next", stale)  # stale incoming holds "other", id != installed.id
+    (rig.stubs / "rm").unlink() if (rig.stubs / "rm").exists() else None
+    r = rig.run("--recover")
+    assert r.returncode == 0, r.stderr
+    out = r.stdout + r.stderr
+    assert "removed a leftover" in out or "leftover" in out, out
+    assert "rotated the committed version into place" not in out, out
+    assert not (state(rig) / "incoming").exists()
+
+
+# ---- point 3: a stale incoming of another version is removed before applying is taken ----------------------
+
+def test_recover_removes_a_stale_incoming_of_another_version_then_applies_b(rig):
+    """Point 3. With a matching applying, a stale incoming of another version stays at fa590ede because it
+    is removed only when src is empty. Remove it first, then go on with applying; after --recover current is B
+    and incoming is gone."""
+    _install_a(rig)
+    id_a = installed_id(rig)
+    _stage_b(rig)
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    id_b = copy_id(rig, "applying")
+    assert id_b != id_a
+    (state(rig) / "installed.id").write_text(id_b + "\n")
+    # stale incoming of A (a different version)
+    shutil.copytree(state(rig) / "current", state(rig) / "incoming")
+    assert copy_id(rig, "incoming") == id_a
+    ok(rig, rig.run("--recover"))
+    assert not (state(rig) / "incoming").exists(), "the stale incoming is removed"
+    assert copy_id(rig, "current") == id_b, "B becomes current"
+
+
+# ---- point 4: the three-removal test writes trial and checks right after the kill --------------------------
+
+def test_the_three_removals_write_trial_and_check_before_recover(rig, cut=None):
+    """Point 4. The kill-after-each-removal test never wrote a trial, so "never applying without trial"
+    could not fail. Write trial with the id of applying, and check the state right after the kill as well as
+    after --recover."""
+    for c in ("applying", "next", "trial"):
+        _one_cut(rig, c)
+
+
+def _one_cut(rig, cut):
+    ok(rig, rig.install())                                   # A installed
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))                                       # B staged into next
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    # trial holds the id of applying (B), so "never applying without trial" can actually fail
+    applying_sums = (state(rig) / "applying" / "SUMS")
+    assert applying_sums.is_file(), "the applying copy must carry its SUMS"
+    write(state(rig) / "trial", applying_sums.read_text().strip() + "\n")
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v3", 0o755)
+    manifest(rig.bundle)
+    rig.stub("rm", 'for last; do :; done\n'
+                   'case "$last" in */taos-native-session/%s) /bin/rm -rf "$@"; kill -9 $PPID ;; esac\n'
+                   '/bin/rm -rf "$@"' % cut)
+    assert rig.install().returncode == -9
+    (rig.stubs / "rm").unlink()
+    rig.systemctl()
+    # state right after the kill, BEFORE --recover: never applying without trial
+    applying = (state(rig) / "applying").exists()
+    trial = (state(rig) / "trial").exists()
+    assert not (applying and not trial), "never applying without trial, right after the kill"
+    r = rig.run("--recover")
+    assert r.returncode == 0, r.stderr
+    assert not (state(rig) / "applying").exists()
+    assert not (state(rig) / "next").exists()
+    assert not (state(rig) / "trial").exists()
+
+
+# ---- point 5: parametrized over each rm and each mv --------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", ["applying", "next", "trial", "previous"])
+def test_each_removal_in_rotate_fails_as_a_warning(rig, target):
+    """Point 5. A failing rm of each of applying, next, trial and previous in rotate is one warning and the
+    install stands (exit 0)."""
+    _install_a(rig)
+    _stage_b(rig)
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    write(state(rig) / "trial", "trial\n")
+    write(state(rig) / "previous", "old\n")
+    rig.stub("rm", 'for last; do :; done\ncase "$last" in */taos-native-session/%s) exit 1 ;; esac\n'
+                   '/bin/rm -rf "$@"' % target)
+    r = rig.install()
+    assert r.returncode == 0, "a failed removal in rotate is a warning; the install stands"
+    assert "rotate could not finish" in (r.stderr + r.stdout) or "could not remove" in (r.stderr + r.stdout), (
+        "the warning must be printed")
+
+
+@pytest.mark.parametrize("dest", ["previous", "current"])
+def test_each_rename_in_rotate_fails_as_a_warning(rig, dest):
+    """Point 5. A failing mv to previous or to current in rotate is one warning and the install stands."""
+    _install_a(rig)
+    _stage_b(rig)
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    write(state(rig) / "trial", "trial\n")
+    rig.stub("mv", 'for last; do :; done\ncase "$last" in */taos-native-session/%s) exit 1 ;; esac\n'
+                   '/bin/mv "$@"' % dest)
+    r = rig.install()
+    assert r.returncode == 0, "a failed rename in rotate is a warning; the install stands"
+    assert "rotate could not finish" in (r.stderr + r.stdout), "the warning must be printed"
+
+
+# ---- point 6: CHANGED is removed (no behaviour test; the script must not set an unread variable) ----------
+
+def test_the_script_no_longer_sets_the_unread_changed_variable():
+    """Point 6. CHANGED is set and never read; it is removed. (A text check pins that the unread variable is
+    gone; the behaviour is unchanged.)"""
+    script = Path(SCRIPT).read_text()
+    assert "CHANGED" not in script, "the unread CHANGED variable must be removed"
