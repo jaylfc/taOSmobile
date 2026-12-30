@@ -1048,5 +1048,121 @@ systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 P6_DONE=1
 
+# ---- 7: the boot step on real systemd --------------------------------------------------------------------------
+# The boot step is taos-screen-boot moving the enable between taos-kiosk.service
+# and taos-screen.service, and taos-screen-start reading /var/lib/taos/screen and
+# starting ONE screen. This part runs the real taos-screen-boot, taos-screen-start
+# and taos-screen.service on real systemd, in the five cases of the card:
+#   a. native-once with a good session: the session is up and the setting says kiosk.
+#   b. native-once with a failing session (each mode of part 2): the kiosk comes back.
+#   c. native with a failing start and a status stand-in: the status page.
+#   d. native failing with no status page: nothing active, the log line there.
+#   e. taos-screen-boot off: the kiosk is enabled, taos-screen is not.
+# taos-screen-boot on is proven first (it needs a finished install), then the five
+# cases run with the boot choice on the screen step; case e switches back with off.
+# taos-screen.service is started by hand here, the way graphical.target would at
+# boot: it is never left enabled at the end, and enabling it would race this part's
+# own systemctl calls. The real programs run; nothing is stubbed.
+
+echo "boot: installing the screen step"
+cp "$KWIN"/bin/taos-screen-boot /usr/local/bin/taos-screen-boot
+cp "$KWIN"/bin/taos-screen-start /usr/local/bin/taos-screen-start
+cp "$KWIN"/bin/taos-screen-set /usr/local/bin/taos-screen-set
+cp "$KWIN"/systemd/taos-screen.service /etc/systemd/system/taos-screen.service
+chmod 755 /usr/local/bin/taos-screen-boot /usr/local/bin/taos-screen-start /usr/local/bin/taos-screen-set
+chmod 644 /etc/systemd/system/taos-screen.service
+# taos-screen-boot on/off enable and disable taos-kiosk.service. The kiosk stand-in
+# the earlier parts made has no [Install], so systemctl enable would refuse it; the
+# real kiosk unit has [Install] WantedBy=graphical.target. Give the stand-in that
+# section (same Conflicts and ExecStart as before), so the switch is real.
+printf '[Unit]\nConflicts=plasma-mobile.service getty@tty1.service\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=graphical.target\n' \
+    >/etc/systemd/system/taos-kiosk.service
+# The finished-install marker taos-screen-boot on checks (installed.list a file and
+# no txn/undo journal; `on` refuses an unfinished install).
+mkdir -p /var/lib/taos-native-session
+: >/var/lib/taos-native-session/installed.list
+systemctl daemon-reload
+
+# boot_run SETTING: set the setting, clear the boot step and the screens, run it.
+# taos-screen.service is RemainAfterExit, so it is stopped first or a second start
+# would not run taos-screen-start again.
+boot_run() {
+    setting "$1"
+    systemctl stop taos-screen.service taos-status.service 2>/dev/null || true
+    reset
+    systemctl start taos-screen.service || fail "boot: taos-screen.service did not start"
+}
+
+# The switch the card asks for, before the five cases: the boot choice moves to the
+# screen step (taos-screen enabled, taos-kiosk disabled), which is the state cases
+# a to d run in. taos-screen-start starts nothing while the kiosk is enabled, so the
+# kiosk must be off for them.
+setting kiosk
+taos-screen-boot on || fail "boot: taos-screen-boot on refused"
+[ "$(systemctl is-enabled taos-screen.service)" = enabled ] || fail "boot: taos-screen.service is not enabled after on"
+[ "$(systemctl is-enabled taos-kiosk.service)" = disabled ] || fail "boot: taos-kiosk.service is not disabled after on"
+echo "boot: taos-screen-boot on -> taos-screen enabled, taos-kiosk disabled"
+
+# a. native-once with a good session: the step sets kiosk FIRST, then the session
+#    comes up (mode ready), and the setting says kiosk.
+mode ready; boot_run native-once
+wait_for 25 taos-mobile active || fail "boot a: the session is not up (native-once, good session)"
+sleep 1
+[ "$(cat "$SCREEN")" = kiosk ] || fail "boot a: the setting is '$(cat "$SCREEN")', expected kiosk"
+echo "boot a: native-once good: session up, setting=$(cat "$SCREEN")"
+
+# b. native-once with each failing mode of part 2: the trial already set kiosk, so
+#    the session's failure brings the kiosk back through the fallback's kiosk row.
+for m in ends ends-later fails-later; do
+    mode "$m"; boot_run native-once
+    wait_for 25 taos-kiosk active || fail "boot b($m): the kiosk did not come back (session $(state taos-mobile))"
+    sleep 1
+    [ "$(state taos-mobile)" != active ] || fail "boot b($m): the session still runs under the kiosk"
+    echo "boot b($m): kiosk=$(state taos-kiosk) session=$(state taos-mobile)"
+done
+
+# c. native with a failing start and a status stand-in: the status page. The setting
+#    stays native (NOT native-once, which would set kiosk first), so the fallback's
+#    status row starts taos-status.
+mode fails-later
+printf '[Unit]\nDescription=taos-status stand-in (boot test)\n[Service]\nExecStart=/bin/sleep infinity\n' >/etc/systemd/system/taos-status.service
+systemctl daemon-reload
+boot_run native
+wait_for 25 taos-status active || fail "boot c: the status stand-in did not come up (session $(state taos-mobile))"
+sleep 1
+[ "$(state taos-kiosk)" != active ] || fail "boot c: the kiosk came back (it must not)"
+[ "$(state taos-mobile)" != active ] || fail "boot c: the session still runs"
+echo "boot c: status=$(state taos-status) kiosk=$(state taos-kiosk)"
+
+# d. native failing with no status page: nothing active, the log line there. The
+#    status stand-in is GONE (LoadState not loaded), so the fallback goes dark.
+mode fails-later
+systemctl stop taos-status.service 2>/dev/null || true
+rm -f /etc/systemd/system/taos-status.service
+systemctl daemon-reload
+boot_run native
+n=200
+while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do
+    sleep 0.2; n=$((n - 1))
+done
+grep -q 'no status page is installed' "$LOG" || fail "boot d: the fallback did not log the dark row"
+sleep 5
+[ "$(state taos-kiosk)" != active ] || fail "boot d: the kiosk came back (it must not)"
+[ "$(state taos-mobile)" != active ] || fail "boot d: the session is still active"
+[ "$(state taos-status)" != active ] || fail "boot d: the status page is active (it must not be installed)"
+echo "boot d: nothing active, the log line is there"
+
+# e. taos-screen-boot off: the kiosk is enabled, taos-screen is not.
+taos-screen-boot off || fail "boot e: taos-screen-boot off refused"
+[ "$(systemctl is-enabled taos-kiosk.service)" = enabled ] || fail "boot e: taos-kiosk.service is not enabled after off"
+[ "$(systemctl is-enabled taos-screen.service)" = disabled ] || fail "boot e: taos-screen.service is not disabled after off"
+echo "boot e: taos-screen-boot off -> taos-kiosk enabled, taos-screen disabled"
+
+# Leave the machine clean: the boot step stopped, no screen running. The boot choice
+# stays on the kiosk (case e's off), which is what the phone boots.
+systemctl stop taos-screen.service 2>/dev/null || true
+systemctl stop taos-mobile.service taos-kiosk.service plasma-mobile.service taos-screen-fallback.service taos-status.service 2>/dev/null || true
+systemctl reset-failed
+
 [ "$bad" = 0 ] || { journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -60; exit 1; }
 echo "session start: ok"
