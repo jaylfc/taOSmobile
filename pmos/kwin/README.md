@@ -226,6 +226,13 @@ the system `systemctl`.
 `bin/taos-power-key` owns the power key of the native Plasma Mobile KWin session:
 tap toggles the panel, hold for 1.5 s opens the power menu, but only when the
 phone is unlocked -- at the lock a hold offers nothing, the phone's owner decided.
+A phone that goes dark is locked, at once: the tap that switches the panel off
+asks for the lock first, locked or not (taos-screen-guard), waits up to 3 s for
+the session to say it is locked, then switches the panel off in any case, and
+keeps asking for the lock while it is dark. Before the panel goes on again, when
+the session is still not locked, it asks once more and waits up to the same
+limit, then lights the panel in any case and logs that it came on unlocked;
+--on never unlocks.
 
 It reads KEY_POWER (116) from every input device that reports it, found by
 capability in /proc/bus/input/devices, never by a fixed event number; more than
@@ -250,7 +257,7 @@ press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.
 
-A screen guard or a menu hide that hangs is given up after 3 s, so it never stops the key.
+A screen guard that hangs is given up after 15 s, and a menu hide after 3 s, so neither ever stops the key; the guard is given that room because it now locks the session before it switches the panel off. The 15 s is written as that sum in taos-power-key: the one lock limit (3 s) plus one kscreen-doctor call (10 s) plus 2 s of slack. One limit covers everything that talks to the session bus in one switch, the first GetActive of --on included, and every call gets at most the time that is left, so a bus that hangs (a busctl that never answers) can never make the panel stay dark past the limit: the switch finishes, the panel goes dark or lit in any case, and the guard keeps asking while it is dark.
 
 The session's account is not in the group `input`. `etc/70-taos-power-key.rules` gives it read access to the phone's own
 power key and to no other input device (with `/usr/bin/setfacl`, package `acl`; the installer warns when it is missing); the installer applies it at once when the key's node is there. The user unit
@@ -421,3 +428,46 @@ The installer does not check that they load.
   pre-existing `/var/lib/taos` that is a link, owned by another account, or writable by group or others is refused
   and nothing is changed, because another account could swap the setting. The setting and its lock file are journaled
   with the rest, so `--uninstall` removes them; a setting that pre-existed is left alone.
+
+## Updating
+
+A new version is put aside while the session runs and installed at the next start, so an update no longer needs the
+session to be down. Everything lives under `/var/lib/taos-native-session` (`$STATE`), one copy per version:
+
+| folder | what it is |
+|---|---|
+| `next` | the version waiting for the next start (`--stage` puts it here) |
+| `applying` | the version being installed right now (the boot step moves `next` here) |
+| `current` | the version that is installed |
+| `previous` | the one before `current`, the way back |
+| `refused` | a version that did not work |
+| `next.partial`, `incoming` | an unfinished copy, or one a plain install is using |
+
+Each copy is a folder with this layout, because the installer reads `$HERE/../kiosk`:
+
+```
+kwin/      the pmos/kwin folder without tests, __pycache__ and *.pyc
+kiosk/bin/taos-session-mode and kiosk/etc/50-taos-session.rules   exactly what the installer reads outside kwin/
+bundle/    the bundle
+SUMS       sha256sum lines for every file of the copy except SUMS itself, paths sorted with LC_ALL=C
+```
+
+The id of a copy is the sha256 of its `SUMS` file. `$STATE/installed.id` holds the id of the version that is
+installed; it is written inside the transaction with the files, so it changes and goes back together with them. A
+folder counts as installed when its id equals `installed.id`, never because of an exit code.
+
+```sh
+sudo pmos/kwin/install-native-session.sh --stage --bundle <dir>   # put a version aside, the session may run
+sudo pmos/kwin/install-native-session.sh --recover                # finish a run that was killed or lost power
+```
+
+`--stage` is allowed while the session runs; it touches nothing outside `$STATE` and reloads or starts nothing. It
+refuses when nothing is installed, when a bundle fails its checks, when there is not twice the version's size free
+plus 100 MB, or when an unfinished run left a journal. A plain install (`--bundle`) leaves its own copy too, and
+installs from the copy, never from the source folder. `--recover` finishes or undoes an unfinished run, then rotates;
+it refuses while the session runs. Only one run goes at a time; a held lock ends every mode with exit 75, so a
+caller can tell "busy" from "bad".
+
+Until a signature check exists, only root puts a version aside, by hand: there is no trust check on what is staged,
+so anyone who can write `$STATE` could stage anything. `--uninstall` removes all these folders, `trial` and
+`installed.id`. Installing a version at the start, automatically, is the second half of this work and is not here.
