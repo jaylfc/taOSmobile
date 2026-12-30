@@ -1601,11 +1601,13 @@ def test_a_copy_with_a_group_writable_file_is_refused(rig):
 
 def test_a_copy_with_a_foreign_owner_is_refused(rig):
     def corrupt(rig):
-        # stat answers another uid for one file of the copy and the real one for the rest
+        # stat answers another uid for one file of the copy and the real one for the rest. The
+        # foreign uid is os.getuid() + 1, never a fixed number: 1000 IS the owner on a machine
+        # whose user is 1000, and then the test would not be refused (tsk-4twa3f round 2, point 8).
         target = str(state(rig) / "applying" / "kwin" / "bin" / "taos-screen-set")
         rig.stub("stat", 'for last; do :; done\n'
-                         'case "$last" in "%s") echo "1000 755"; exit 0 ;; esac\n'
-                         'exec /usr/bin/stat "$@"' % target)
+                         'case "$last" in "%s") echo "%d 755"; exit 0 ;; esac\n'
+                         'exec /usr/bin/stat "$@"' % (target, os.getuid() + 1))
     refuse_copy(rig, corrupt)
 
 
@@ -1683,7 +1685,7 @@ def test_a_failed_install_keeps_id_current_and_previous(rig):
     id_b = installed_id(rig)
     assert id_b is not None and id_b != id_a
     assert copy_id(rig, "previous") == id_a
-    # B fails half way: the enabled check at the end, after the transaction was committed
+    # B fails half way: the enabled check at the end, before the transaction was committed
     write(rig.bundle / "bin/taos-bar", AARCH64 + b"v3", 0o755)
     manifest(rig.bundle)
     rig.systemctl(mobile="enabled")
@@ -1892,3 +1894,220 @@ def test_uninstall_after_stage_and_two_installs_leaves_the_phone_before(rig):
     ok(rig, stage(rig))
     ok(rig, rig.run("--uninstall"))
     assert rig.snapshot() == pristine
+
+
+# ---- tsk-4twa3f round 2: the review of 9fa3acde (msg 17752). Red first for 1 to 6 --------------------------------
+def extract_function(name):
+    """The shell source of a top-level function, between its `name() {` and the closing `}`."""
+    text = SCRIPT.read_text()
+    start = text.index("\n%s() {" % name)
+    end = text.index("\n}", start) + 2
+    return text[start:end]
+
+
+def test_a_run_from_applying_is_recognised_with_root_empty(tmp_path):
+    """Point 1. On the phone ROOT is empty, so the boot step runs from the real $STATE/applying/kwin.
+    The decision is $HERE equal to $ROOT$STATE/applying/kwin, with --root or WITHOUT it. At 9fa3acde the
+    condition `if [ -n "$ROOT" ]` meant a run with ROOT empty was never recognised and the boot step got
+    the usage line and exit 2, always. The decision is a small function so this runs exactly that part."""
+    src = extract_function("from_copy")
+    # ROOT empty (the phone): HERE is the real applying folder -> recognised
+    probe = tmp_path / "empty-root.sh"
+    probe.write_text(
+        "STATE=/var/lib/taos-native-session\n"
+        + src + "\n"
+        'HERE=/var/lib/taos-native-session/applying/kwin\n'
+        'ROOT=\n'
+        'if from_copy; then echo RECOGNISED; else echo MISSED; fi\n'
+    )
+    r = subprocess.run(["sh", str(probe)], capture_output=True, text=True, timeout=30)
+    assert "RECOGNISED" in r.stdout, "ROOT empty: a run from applying/kwin must be recognised"
+    # ROOT given (the tests): the same folder -> also recognised
+    probe2 = tmp_path / "root-given.sh"
+    probe2.write_text(
+        "STATE=/var/lib/taos-native-session\n"
+        + src + "\n"
+        'HERE=/mnt/root/var/lib/taos-native-session/applying/kwin\n'
+        'ROOT=/mnt/root\n'
+        'if from_copy; then echo RECOGNISED; else echo MISSED; fi\n'
+    )
+    r2 = subprocess.run(["sh", str(probe2)], capture_output=True, text=True, timeout=30)
+    assert "RECOGNISED" in r2.stdout, "with --root: a run from applying/kwin must be recognised"
+    # a folder that is NOT applying/kwin -> not recognised
+    probe3 = tmp_path / "other.sh"
+    probe3.write_text(
+        "STATE=/var/lib/taos-native-session\n"
+        + src + "\n"
+        'HERE=/var/lib/taos-native-session/current/kwin\n'
+        'ROOT=\n'
+        'if from_copy; then echo RECOGNISED; else echo MISSED; fi\n'
+    )
+    r3 = subprocess.run(["sh", str(probe3)], capture_output=True, text=True, timeout=30)
+    assert "MISSED" in r3.stdout, "a run from another folder is not a run from applying"
+
+
+def test_a_committed_version_is_promoted_by_a_plain_install(rig):
+    """Point 2. A installed, B killed right after its commit (installed.id is B and B's copy sits in incoming),
+    then a plain install of C: rotate now belongs at the END of the FUNCTION recover, so the committed B is
+    promoted here and previous becomes B. At 9fa3acde rotate ran only in the --recover mode, so previous stayed
+    A and B's copy was deleted."""
+    ok(rig, rig.install())                                   # A
+    id_a = installed_id(rig)
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    # B is killed right after its commit: the commit rename (undo -> done) has landed, rotate has not run.
+    # installed.id is now B and B's copy sits in incoming (the folder a plain install installs from).
+    rig.stub("mv", 'for last; do :; done\n'
+                   'case "$last" in */txn/done) /bin/mv "$@"; kill -9 $PPID ;; esac\n/bin/mv "$@"')
+    assert rig.install().returncode == -9
+    (rig.stubs / "mv").unlink()
+    rig.systemctl()
+    id_b = installed_id(rig)
+    assert id_b != id_a and id_b == copy_id(rig, "incoming")  # installed.id is B, B's copy is incoming
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v3", 0o755)
+    manifest(rig.bundle)
+    ok(rig, rig.install())                                   # C, a plain install
+    # the committed B must have been promoted: previous is B, not A
+    assert copy_id(rig, "previous") == id_b, "previous must be the committed B, not A"
+
+
+def test_a_run_from_applying_whose_folder_was_rotated_exits_1(rig):
+    """Point 2. After recover rotates, a run from applying may find its folder gone. One clear line, exit 1,
+    nothing changed. The guard is `FROM_COPY=1 and $ROOT$STATE/applying is gone`. Build the state where the
+    recover inside the run rotates the applying away (installed.id equals the applying's id, so rotate promotes
+    it and removes the folder), then run the script from the applying copy and check the guard fires."""
+    ok(rig, rig.install())                                   # A
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    id_b = copy_id(rig, "applying")
+    # make the applying the committed version, so the recover's rotate promotes it and the folder is gone
+    (state(rig) / "installed.id").write_text(id_b + "\n")
+    script = state(rig) / "applying" / "kwin" / "install-native-session.sh"
+    assert script.is_file()
+    before = rig.snapshot()
+    # run the script from the applying copy's own kwin, the way the boot step would (no --bundle)
+    env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"])}
+    r = subprocess.run(["sh", str(script), "--root", str(rig.root)], env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1, "a run from a rotated-away applying exits 1"
+    assert "no longer there" in r.stderr, "one clear line on stderr"
+    # nothing outside the rotation changed
+    assert not (state(rig) / "applying").exists(), "the applying folder was rotated away"
+
+
+
+def test_a_stale_incoming_of_another_version_is_not_installed(rig):
+    """Point 3. rotate takes incoming only when its ID equals installed.id. A stale incoming (an earlier rotate
+    that failed) of ANOTHER version, then a run from applying with B: at 9fa3acde the stale incoming was taken,
+    applying, next and trial deleted and the OLD version became current while installed.id says B. The stale
+    incoming must be removed and the run goes on with applying, so B becomes current."""
+    ok(rig, rig.install())                                   # A
+    id_a = installed_id(rig)
+    # stage B and move next -> applying (applying has B's id)
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    id_b = copy_id(rig, "applying")
+    assert id_b != id_a
+    # B was committed: installed.id is B
+    (state(rig) / "installed.id").write_text(id_b + "\n")
+    # a stale incoming of ANOTHER version (a copy of A): its id is not installed.id
+    stale = state(rig) / "incoming"
+    shutil.copytree(state(rig) / "current", stale)           # current is A
+    assert copy_id(rig, "incoming") == id_a and copy_id(rig, "incoming") != id_b
+    # run from applying (the boot step), no --bundle
+    script = state(rig) / "applying" / "kwin" / "install-native-session.sh"
+    env = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"])}
+    r = subprocess.run(["sh", str(script), "--root", str(rig.root)], env=env,
+                       capture_output=True, text=True, timeout=60)
+    # The run from applying installs B (applying), not the stale incoming of A. (On head the recover inside the
+    # run rotates the applying into place, so the run-from-applying guard then reports the folder gone and exits
+    # 1; the version installed is B either way. At 9fa3acde the stale incoming was taken and A became current
+    # while installed.id says B: that is the defect point 3 fixes.)
+    assert copy_id(rig, "current") == id_b, "the run from applying installs B, not the stale incoming"
+    assert installed_id(rig) == id_b
+
+
+
+
+def test_two_missing_ids_are_not_equal(rig):
+    """Point 4. Two missing IDs are not equal. No installed.id and an applying without SUMS: at 9fa3acde
+    --recover took the applying (two missing ids compared equal) and ended with exit 1 without a word. An empty
+    id never equals anything, so --recover says there is nothing to do and exits 0."""
+    # no install: no installed.id. An applying folder WITHOUT a SUMS file (no id).
+    (state(rig) / "applying").mkdir(parents=True)
+    (state(rig) / "applying" / "kwin").mkdir()
+    assert not (state(rig) / "installed.id").exists()
+    assert not (state(rig) / "applying" / "SUMS").exists()
+    r = rig.run("--recover")
+    assert r.returncode == 0, "two missing ids are not equal; --recover must not take the applying"
+    assert "nothing to do" in r.stdout or "nothing was changed" in r.stdout, "one clear line, not a silent exit 1"
+    assert (state(rig) / "applying").exists(), "the applying without an id was not taken"
+
+
+
+def test_a_failed_removal_in_rotate_is_a_warning_and_the_install_stands(rig):
+    """Point 5. A failure in rotate must be a warning and the install stands (exit 0). At 9fa3acde a failing rm
+    of next or previous ended the script with 1 through set -e, and a failing rename said nothing. Test each rm
+    with a stub that fails."""
+    ok(rig, rig.install())                                   # A
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    # make the rm of next fail: rotate removes applying, next, trial in that order; next is the second
+    rig.stub("rm", 'case "$*" in */taos-native-session/next*) exit 1 ;; esac\nexec /bin/rm "$@"')
+    r = rig.install()
+    assert r.returncode == 0, "a failed removal in rotate is a warning; the install stands"
+    assert "rotate could not finish" in (r.stderr + r.stdout), "the one warning must be printed"
+
+
+def test_a_failed_rename_in_rotate_is_a_warning_and_the_install_stands(rig):
+    """Point 5. A failing rename current -> previous in rotate must warn and the install stands, not die
+    silently through set -e."""
+    ok(rig, rig.install())                                   # A, current exists
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    # make the mv of current -> previous fail
+    rig.stub("mv", 'for last; do :; done\ncase "$last" in */taos-native-session/previous) exit 1 ;; esac\n'
+                   '/bin/mv "$@"')
+    r = rig.install()
+    assert r.returncode == 0, "a failed rename in rotate is a warning; the install stands"
+    assert "rotate could not finish" in (r.stderr + r.stdout), "the one warning must be printed"
+
+
+@pytest.mark.parametrize("cut", ["applying", "next", "trial"])
+def test_a_kill_after_each_of_the_three_removals_is_finished_by_recover(rig, cut):
+    """Point 6. A kill -9 after EACH of the three removals (applying, next, trial, in that order) then
+    --recover: never applying without trial, at the end all three gone. At 9fa3acde no such test existed
+    though the PR text claimed it; it is added here."""
+    ok(rig, rig.install())                                   # A installed
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))                                       # B staged into next
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    # A plain install of B: rotate takes incoming and removes applying, next, trial in that order.
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v3", 0o755)
+    manifest(rig.bundle)
+    # kill -9 the run right after the named removal lands. rotate calls rm directly, so an rm stub that
+    # removes the named folder and then kills its parent ends the install at exactly that point.
+    rig.stub("rm", 'for last; do :; done\n'
+                   'case "$last" in */taos-native-session/%s) /bin/rm -rf "$@"; kill -9 $PPID ;; esac\n'
+                   '/bin/rm -rf "$@"' % cut)
+    assert rig.install().returncode == -9
+    (rig.stubs / "rm").unlink()
+    rig.systemctl()
+    r = rig.run("--recover")
+    assert r.returncode == 0, r.stderr
+    # never applying without trial; at the end all three gone
+    applying = (state(rig) / "applying").exists()
+    trial = (state(rig) / "trial").exists()
+    assert not (applying and not trial), "never applying without trial"
+    assert not applying, "after --recover the applying removal is done"
+    assert not (state(rig) / "next").exists(), "after --recover the next removal is done"
+    assert not trial, "after --recover the trial removal is done"

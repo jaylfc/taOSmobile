@@ -11,7 +11,7 @@
 # --root prefixes every path on the target, for tests. --user names the account of taos-mobile.service.
 # The four modes exclude each other: --bundle is a plain install, --stage puts a version aside under
 # /var/lib/taos-native-session/next, --recover finishes a run that was killed or lost power, --uninstall
-# removes everything. --stage and --recover need --bundle and --uninstall/--recover do not.
+# removes everything. --stage needs --bundle; --recover and --uninstall take no bundle.
 #
 # Every change is noted in an undo journal, on the disk, before it is made, so a run that failed, was killed or lost
 # power puts back what was there. One run at a time, and never under a running native session (--stage excepted).
@@ -159,6 +159,11 @@ is_aarch64() {
 # copy_id <folder>: the id of a copy, the sha256 of its SUMS file. <folder> is a name under $STATE.
 copy_id() { [ -f "$ROOT$STATE/$1/SUMS" ] && sha256sum "$ROOT$STATE/$1/SUMS" | cut -d' ' -f1; }
 
+# same_id <a> <b>: true only when BOTH are non-empty and equal. An empty id never equals anything
+# (tsk-4twa3f round 2, point 4): a missing installed.id and a copy without SUMS must never match each
+# other, or --recover would take a version that was never installed.
+same_id() { [ -n "$1" ] && [ "$1" = "$2" ]; }
+
 # make_copy <folder>: one copy with the layout of the card, because the installer reads $HERE/../kiosk.
 # kwin/ without tests, __pycache__ and *.pyc; the two kiosk files the installer reads outside its own folder; the
 # bundle. Root-owned, not writable for group or others, SUMS written last, then synced.
@@ -232,36 +237,52 @@ space_check() {
     [ -n "$avail_kb" ] && [ "$avail_kb" -ge "$need_kb" ] || die "not enough space on $fs: $avail_kb KiB free, $need_kb KiB needed (twice the version plus 100 MB)"
 }
 
-# rotate: after the commit, and at the end of --recover. Take incoming, or else applying when its id equals
-# installed.id. Rename only; no path below $HERE is used afterwards, so the script may lie in the folder being renamed.
-# A failure here is a warning, the install stands. The renames are NOT wrapped in set +e: a failure must still be
-# caught (the mv rc below), and a run killed between the two renames must leave the half done for --recover to
-# finish, not a rotate that says it finished.
+# rotate: after the commit, and at the end of --recover. Take incoming or applying ONLY when its id equals
+# installed.id (tsk-4twa3f round 2, points 3 and 4): a leftover incoming of another version is not the installed
+# version, so it is removed and the run goes on with applying; an empty id never equals anything. Rename only; no
+# path below $HERE is used afterwards, so the script may lie in the folder being renamed. A failure here is a
+# warning and the install stands (point 5): at the FIRST failed removal or rename, stop rotating (the order
+# applying, next, trial is kept), print the one warning, and go on. The renames are NOT wrapped in set +e: a
+# failure must still be caught (the rc below), and a run killed between the two renames must leave the half done
+# for --recover to finish, not a rotate that says it finished.
 rotate() {
+    ROTATED=0
+    # || true: a missing installed.id (a first install, or a recover with nothing committed) must not end the run
+    # under set -e; an empty id then simply never matches (point 4).
+    id_now=$(cat "$ROOT$STATE/installed.id" 2>/dev/null || true)
     src=
-    if [ -d "$ROOT$STATE/incoming" ]; then
+    # incoming counts only when its own id is the installed one; a leftover of another version is removed.
+    if [ -d "$ROOT$STATE/incoming" ] && same_id "$(copy_id incoming)" "$id_now"; then
         src=incoming
-    elif [ -d "$ROOT$STATE/applying" ] && [ "$(copy_id applying)" = "$(cat "$ROOT$STATE/installed.id" 2>/dev/null)" ]; then
+    elif [ -d "$ROOT$STATE/applying" ] && same_id "$(copy_id applying)" "$id_now"; then
         src=applying
     fi
+    # A leftover incoming that is NOT the installed version: remove it and go on with applying (point 3). An
+    # empty id never matches (point 4), so a leftover without an id is removed too.
+    if [ -z "$src" ] && [ -d "$ROOT$STATE/incoming" ]; then
+        rm -rf "$ROOT$STATE/incoming" || { warn "rotate could not remove a leftover incoming; the install stands, run --recover"; return 0; }
+        ROTATED=1
+    fi
     [ -n "$src" ] || return 0
+    ROTATED=1
     if [ "$src" = incoming ]; then
         # a good PLAIN install: nothing older may go over it at the next start, so first the leftovers go, in this
         # order, and only then is the version promoted. An applying that is being installed is not touched here.
-        rm -rf "$ROOT$STATE/applying"
-        rm -rf "$ROOT$STATE/next"
-        rm -f "$ROOT$STATE/trial"
+        # A failed removal stops the rotating and leaves the order as it is (point 5); the install stands.
+        rm -rf "$ROOT$STATE/applying" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -rf "$ROOT$STATE/next" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -f "$ROOT$STATE/trial" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
         sync
     fi
     # applying being installed: next and trial are left alone.
-    id_now=$(cat "$ROOT$STATE/installed.id" 2>/dev/null)
     rc=0
-    if [ -d "$ROOT$STATE/current" ] && [ "$(copy_id current)" = "$id_now" ]; then
+    if [ -d "$ROOT$STATE/current" ] && same_id "$(copy_id current)" "$id_now"; then
         rm -rf "$ROOT$STATE/$src" || rc=1   # the same version again: the folder that was installed is dropped, previous is kept
     elif [ -d "$ROOT$STATE/current" ]; then
-        rm -rf "$ROOT$STATE/previous"
+        rm -rf "$ROOT$STATE/previous" || rc=1
+        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
         mv "$ROOT$STATE/current" "$ROOT$STATE/previous" && sync || rc=1
-        [ $rc -eq 0 ] || return 0
+        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
         mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1
     else
         mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1   # after a cut between the two renames, or a refusal
@@ -323,17 +344,22 @@ recover() {
     if [ -f "$ROOT$STATE/installed.list.removing" ]; then
         echo "finishing an earlier uninstall"
         forget
-        UNDONE=1
+        UNDONE=1; CHANGED=1
     fi
-    present "$ROOT$HOLD" || return 0
-    if [ -f "$ROOT$HOLD/done" ]; then
-        finish
-        UNDONE=1
-    else
-        echo "undoing an earlier run that did not finish"
-        rollback || die "an earlier run could not be undone; nothing else was changed"
-        UNDONE=1
+    if present "$ROOT$HOLD"; then
+        if [ -f "$ROOT$HOLD/done" ]; then
+            finish
+            UNDONE=1; CHANGED=1
+        else
+            echo "undoing an earlier run that did not finish"
+            rollback || die "an earlier run could not be undone; nothing else was changed"
+            UNDONE=1; CHANGED=1
+        fi
     fi
+    # rotate belongs at the END of recover (tsk-4twa3f round 2, point 2), also when no journal is there: a version
+    # that was committed (its copy is in applying or incoming with the installed id) is promoted here, so a plain
+    # install that finds a committed version finishes the rotation too, and --recover does it the same way.
+    rotate
 }
 
 # ---- uninstall ------------------------------------------------------------------------------------------------
@@ -558,14 +584,17 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 # ---- recover: finish or undo a run that was killed or lost power, then rotate -----------------------------------
-# Same lock and same refusal while the session runs. Nothing is started. An unfinished run's journal is finished or
-# undone first, then rotate; applying, next, previous and refused are left. daemon-reload only when something was
-# undone. Nothing to do changes nothing, exit 0. Not undone = exit 1 and the journal stays.
+# Same lock and same refusal while the session runs. Nothing is started. recover finishes or undoes an unfinished
+# run's journal and then rotates (point 2); applying, next, previous and refused are left. daemon-reload only when
+# something was undone. recover says what it did; the "nothing was changed" line is printed only when nothing
+# changed (point 7). Not undone = exit 1 and the journal stays.
 if [ "$RECOVER" = 1 ]; then
+    CHANGED=0
     recover
-    rotate
     if [ "$UNDONE" = 1 ]; then
         systemctl daemon-reload
+    elif [ "$ROTATED" = 1 ]; then
+        echo "rotated the committed version into place; nothing else was changed"
     else
         echo "nothing to do; nothing was changed"
     fi
@@ -581,23 +610,34 @@ fi
 # ---- checks: nothing is changed until all of them pass --------------------------------------------------------
 # A run whose own folder is $STATE/applying/kwin installs that folder, not a source folder: it is the copy the boot
 # step moved to applying. The bundle is the copy's own; --bundle is ignored there (said here, so nobody is surprised).
-# The match needs an explicit --root: without one, ROOT is empty and the pattern would name the real system folder,
-# which this installer must never take for a test rig.
-FROM_COPY=0
-if [ -n "$ROOT" ]; then
+# The decision is $HERE equal to $ROOT$STATE/applying/kwin, with --root or WITHOUT it: on the phone ROOT is empty and
+# the boot step runs from the real $STATE/applying/kwin, so a match must not need --root (tsk-4twa3f round 2, point 1).
+# The decision lives in a small function so the test can run exactly this part with HERE and ROOT set, the way the
+# boot step would. It is between the markers below; do not move the markers.
+# from_copy: begin
+from_copy() {
     case $HERE in
-        "$ROOT$STATE/applying/kwin")
-            FROM_COPY=1
-            BUNDLE=$HERE/../bundle
-            [ -d "$BUNDLE" ] || die "the copy in $STATE/applying has no bundle to install from"
-            ;;
-        *) [ -n "$BUNDLE" ] || usage ;;
+        "$ROOT$STATE/applying/kwin") return 0 ;;
     esac
+    return 1
+}
+# from_copy: end
+FROM_COPY=0
+if from_copy; then
+    FROM_COPY=1
+    BUNDLE=$HERE/../bundle
+    [ -d "$BUNDLE" ] || die "the copy in $STATE/applying has no bundle to install from"
 else
     [ -n "$BUNDLE" ] || usage
 fi
-# First, so the checks see the phone as it was before a run that was killed, not half way through it.
+# First, so the checks see the phone as it was before a run that was killed, not half way through it. recover now
+# rotates at its end (point 2), so a committed applying may have been promoted to current already: a run from
+# applying whose folder is then gone finds nothing to install. One clear line, exit 1, nothing changed.
 recover
+if [ "$FROM_COPY" = 1 ] && [ ! -d "$ROOT$STATE/applying" ]; then
+    echo "install-native-session: the version in $STATE/applying is no longer there (it was rotated or removed); nothing to install" >&2
+    exit 1
+fi
 if [ "$FROM_COPY" = 1 ]; then
     # The copy is installed as it is: check IT, never the source. No space check and no new copy here.
     check_copy applying
@@ -965,4 +1005,4 @@ if [ -f "$ROOT$conf" ]; then
 fi
 echo "installed the native session beside the kiosk; nothing was enabled or started"
 echo "the power key setting for logind counts from the next boot; logind was not restarted"
-echo "switch with: taos-session-mode native   undo this install with: $0 --uninstall"
+echo "switch with: taos-session-mode native   undo this install with: $STATE/current/kwin/install-native-session.sh --uninstall"
