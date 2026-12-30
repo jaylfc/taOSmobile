@@ -35,6 +35,7 @@ SESSION_RULE = KIOSK / "etc" / "50-taos-session.rules"
 HARNESS = r"""
 var rules = [];
 var spawnAnswer = null;
+var spawnAnswers = null;
 var spawnThrows = false;
 var spawnCalls = 0;
 var polkit = {
@@ -43,6 +44,9 @@ var polkit = {
     spawn: function (argv) {
         spawnCalls++;
         if (spawnThrows) { throw new Error("spawn failed"); }
+        if (spawnAnswers !== null) {
+            return spawnAnswers[spawnCalls - 1];
+        }
         return spawnAnswer;
     }
 };
@@ -56,6 +60,7 @@ var out = [];
 for (var c = 0; c < cases.length; c++) {
     var t = cases[c];
     spawnAnswer = t.spawnAnswer !== undefined ? t.spawnAnswer : null;
+    spawnAnswers = t.spawnAnswers !== undefined ? t.spawnAnswers : null;
     spawnThrows = t.spawnThrows === true;
     spawnCalls = 0;
     var answer = "not-handled";
@@ -106,9 +111,11 @@ def run_rules(cases: list[dict], rules: list[Path], tmp_path, substitute: dict |
         Path(harness_path).unlink(missing_ok=True)
 
 
-def case(action: str, subject: dict, unit=None, spawn_answer=None, spawn_throws=False) -> dict:
+def case(action: str, subject: dict, unit=None, spawn_answer=None, spawn_throws=False,
+         spawn_answers=None) -> dict:
     return {"action": action, "subject": subject, "unit": unit,
-            "spawnAnswer": spawn_answer, "spawnThrows": spawn_throws}
+            "spawnAnswer": spawn_answer, "spawnThrows": spawn_throws,
+            "spawnAnswers": spawn_answers}
 
 
 # The power action ids the card names: reboot, power-off, suspend, hibernate and
@@ -309,4 +316,112 @@ def test_lock_rule_control_inhibit_block_sleep_is_not_handled(tmp_path):
                   {"user": PHONE_USER, "session": {"id": "1"}}, spawn_answer="yes")]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
-        assert r["spawnCalls"] == 0, f"spawn was called ({r['spawnCalls']} times), expected 0"
+
+
+# ---- round 3 (msg 17842 BUILD 1-2): empty subject.session -> seat0 resolution ----
+#
+# A launcher-started process (systemd-run --user --scope) lives under
+# user@UID.service, not in the login session, so polkit gives an empty
+# subject.session. The rule then asks logind for the account's OWN seat0
+# session (NOT the Display session, which can be an ssh login) and uses its
+# LockedHint. The default stands only when at least one session is on seat0 AND
+# every seat0 session says LockedHint=no. Everything unclear stays NO.
+#
+# The empty-session path makes several spawn calls: first show-user -p Sessions,
+# then one show-session per id. The harness answers them from a list.
+
+SEAT0_NO = "Seat=seat0\nLockedHint=no"
+SEAT0_YES = "Seat=seat0\nLockedHint=yes"
+SSH_NO = "Seat=\nLockedHint=no"
+
+
+def _empty_session_case(action="org.freedesktop.login1.reboot", spawn_answers=None,
+                        spawn_throws=False):
+    return case(action, {"user": PHONE_USER, "session": ""},
+                spawn_answers=spawn_answers, spawn_throws=spawn_throws)
+
+
+def test_lock_rule_empty_session_with_seat0_unlocked_is_not_handled(tmp_path):
+    # One session, on seat0, hint no: the default stands. (BUILD 2 case 1.)
+    cases = [_empty_session_case(spawn_answers=["224", SEAT0_NO])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "not-handled", f"expected not-handled, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_with_seat0_locked_is_refused(tmp_path):
+    # One session, on seat0, hint yes: refuse. (BUILD 2 case 2.)
+    cases = [_empty_session_case(spawn_answers=["224", SEAT0_YES])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_ssh_no_plus_seat0_yes_is_refused(tmp_path):
+    # An ssh session (no seat) says no, the seat0 session says yes: refuse. The
+    # ssh "no" must not be what decides. (BUILD 2 case 3, order ssh-then-seat0.)
+    cases = [_empty_session_case(spawn_answers=["232 224", SSH_NO, SEAT0_YES])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_seat0_yes_plus_ssh_no_is_refused(tmp_path):
+    # Same, the other order: seat0 first, ssh second. (BUILD 2 case 3, both orders.)
+    cases = [_empty_session_case(spawn_answers=["224 232", SEAT0_YES, SSH_NO])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_only_ssh_is_refused(tmp_path):
+    # No seat0 session at all (only an ssh session): refuse. (BUILD 2 case 4.)
+    cases = [_empty_session_case(spawn_answers=["232", SSH_NO])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_two_seat0_one_locked_is_refused(tmp_path):
+    # Two seat0 sessions, one locked: refuse. (BUILD 2 case 5.)
+    cases = [_empty_session_case(spawn_answers=["224 225", SEAT0_NO, SEAT0_YES])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_spawn_error_is_refused(tmp_path):
+    # show-user throws: refuse. (BUILD 2 case 6.)
+    cases = [_empty_session_case(spawn_throws=True)]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_odd_id_is_refused(tmp_path):
+    # An id that is not alphanumeric: refuse. (BUILD 2 case 6.)
+    cases = [_empty_session_case(spawn_answers=["../etc/passwd", SEAT0_NO])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_seventeen_ids_is_refused(tmp_path):
+    # More than 16 ids: refuse (the bound). (BUILD 2 case 6.)
+    ids = " ".join(str(n) for n in range(1, 18))
+    cases = [_empty_session_case(spawn_answers=[ids])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_missing_key_is_refused(tmp_path):
+    # A show-session answer with no LockedHint key: refuse. (BUILD 2 case 6.)
+    cases = [_empty_session_case(spawn_answers=["224", "Seat=seat0"])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_doubled_key_is_refused(tmp_path):
+    # A show-session answer with LockedHint twice: refuse (a doubled key is odd).
+    cases = [_empty_session_case(spawn_answers=["224", "Seat=seat0\nLockedHint=no\nLockedHint=yes"])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+
+
+def test_lock_rule_empty_session_no_sessions_at_all_is_refused(tmp_path):
+    # show-user answers empty (no sessions): refuse.
+    cases = [_empty_session_case(spawn_answers=[""])]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"

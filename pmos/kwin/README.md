@@ -276,7 +276,15 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
   the default stand after the PIN. It asks logind through `polkit.spawn` for the session's LockedHint
   (`loginctl show-session <id> -p LockedHint --value`, full path, session id checked against `^[A-Za-z0-9]+$` first).
   Only the exact answer `no` lets the default stand; `yes`, an empty answer, an error or a missing session id all mean
-  NO. It fires ONLY for the phone's session account, the one `taos-mobile.service` runs as; the repo file holds the
+  NO. A process the launcher starts through `systemd-run --user --scope` lives under `user@UID.service`, not in the
+  login session, so polkit gives it an empty `subject.session`; the rule then asks logind for the account's OWN seat0
+  session (`loginctl show-user <name> -p Sessions --value`, then `show-session <id> -p Seat -p LockedHint` per id,
+  parsed by key) and uses its LockedHint. It is the seat0 session that decides, NOT the Display session: the phone's
+  session opens as type tty, the same rank as an ssh login, and logind keeps the older one on a tie, so with ssh open
+  first the Display session can be the ssh one and its `no` would unlock a locked phone. The default stands only when
+  at least one session is on seat0 AND every seat0 session says `no`; no seat0 session, an error, an odd id, a missing
+  or doubled key, or more than 16 ids all mean NO. It fires ONLY for the phone's session account, the one
+  `taos-mobile.service` runs as; the repo file holds the
   placeholder `USER_NAME` and `install-native-session.sh` substitutes the real account name, checked by
   `valid_polkit_name` (first character a-z or `_`, every character a-z, 0-9, `_` or `-`, at most 32, under
   `LC_ALL=C`; refused before anything changes when it does not match), so an installed file that still
@@ -284,14 +292,22 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
   here, so the kiosk keeps switching the phone off. Measured on the phone (KWin and kscreenlocker 6.7.5): `yes` while
   locked, `no` within 11 s of the unlock, `yes` again at the next lock. Open: the first seconds of a session, before the
   lock is drawn. Known limit: a program that already runs in that session can change its own LockedHint. This closes
-  the glass, not a hostile program.
+  the glass, not a hostile program. The phone does not sleep by itself today (the mobile profile leaves `taos-power`
+  out, `sleep_ac` and `sleep_battery` default to 0), so `suspend` while locked is never exercised by the phone; when it
+  gets a sleep timer, `suspend` while locked must be allowed for the session first, since it opens nothing and saves the
+  battery, while restart, power off, halt and the set-reboot actions stay refused.
 
 The real polkitd is the second proof, in the CI session-start job (`pmos/kwin/tests/systemd_session_start.sh`, part 6):
 with the phone session up, `pkcheck` for a process of that session is refused for reboot, power-off and suspend while
 the session's LockedHint is yes and is not refused when it is no, a control takes the lock rule away and the answer is
-then not the refusal, and the status rule refuses reboot and manage-units for a process of `taos-status` (the part makes
+then not the refusal, the status rule refuses reboot and manage-units for a process of `taos-status` (the part makes
 that system account and starts a sleep as it; its control takes the status rule away and reads the answer for reboot,
-which is then not the refusal). `pkcheck` only asks, it never runs a power action. The job runs on a throwaway machine;
+which is then not the refusal), and the two empty-session cases are proven too: a process started with
+`systemd-run --user --scope` as the session's account (confirmed outside the session, `GetSessionByPID` fails for it)
+is not refused when the seat0 session is unlocked and is refused when it is locked, and with a second seatless login
+of the same account open first (hint no) and the seat0 session locked (hint yes), reboot is refused, so the seat0
+session decides and not the seatless one. `pkcheck` only asks, it never runs a power action. The job runs on a
+throwaway machine;
 there is no silent skip: a missing polkitd or pkcheck is installed, and still missing is a failure. The process is named
 to pkcheck as `pid,start-time,uid` (the bare pid is racy), the hint is read back after every set and a wrong read-back
 fails, and the exit codes (0 authorized, 1 refused, 2/3 needs authentication) are printed; 126 and 127 are errors and

@@ -374,6 +374,28 @@ proc_triple() {
     [ -n "$st" ] && [ -n "$ow" ] && echo "$1,$st,$ow"
 }
 
+# proc_start PID: the process start time (field 22 of /proc/<pid>/stat), or "".
+proc_start() {
+    { sed 's/.*)//' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+}
+
+# BUILD 6c (msg 17842): before each group of questions, check the session is still
+# up and the proof process is the SAME process (same start time). A dead session must
+# never read as an answer of polkit. On any doubt: one clear FAIL, set P6_DONE so the
+# EXIT trap does not warn about an unfinished part, and STOP (no further questions).
+session_alive() {
+    systemctl is-active --quiet taos-mobile.service || return 1
+    [ -d "/proc/$PID" ] || return 1
+    [ "$(proc_start "$PID")" = "$SESS_START" ] || return 1
+    return 0
+}
+guard_session() {
+    session_alive && return 0
+    fail "polkit: the session ended during part 6"
+    P6_DONE=1
+    exit 1
+}
+
 # Item 9: no silent skip. polkitd or pkcheck missing is an install, not a skip; and if
 # it is still missing afterwards, the proof FAILS. The old PKCHECK_INSTALL switch is
 # gone: the script already demands TAOS_THROWAWAY=1, so installing is allowed.
@@ -429,7 +451,11 @@ chmod 644 "$polkit_status_rule" "$polkit_lock_rule"
 P6_OURS="$polkit_status_rule $polkit_lock_rule"
 
 # Start the session and find a process in it (the session's own child).
-mode hangs; reset; setting kiosk
+# BUILD 6a (msg 17842): start part 6 in `mode ready`, not `mode hangs`. In hangs the
+# ready check gives up after TAOS_MOBILE_READY_SECS=6 and STOPS the session, so its
+# process is gone mid-proof and the questions read a dead session as polkit answers.
+# In ready the check exits 0 and the session stays up for the whole proof.
+mode ready; reset; setting kiosk
 systemctl start --no-block taos-mobile.service
 child_up 5 || fail "polkit: the session's child never started"
 PID=""
@@ -444,6 +470,9 @@ done
 if [ -z "$PID" ]; then
     fail "polkit: no process of the session found"
 else
+    # BUILD 6c: remember the proof process's start time so the alive-guard can tell
+    # "still the same process" from "a new process reused the pid".
+    SESS_START=$(proc_start "$PID")
     # The session id of the session's process. loginctl show-session does not take a
     # pid, so the mapping goes through logind's GetSessionByPID (the same question
     # loginctl answers). Item 5: busctl answers `o "/org/..."`, so after dropping the
@@ -498,6 +527,9 @@ else
         # shows the wanted value, that is a fail, not a skip.
         set_hint() {
             want=$1
+            # BUILD 4 (msg 17842): loginctl reports LockedHint as yes/no, not true/false,
+            # so compare with yes/no or the poll never matches and always waits the full 5 s.
+            case "$want" in true) hintval=yes ;; false) hintval=no ;; *) hintval="$want" ;; esac
             busctl call org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session SetLockedHint b "$want" >/dev/null 2>&1 || {
                 runuser -u "$ACCOUNT" -- busctl call org.freedesktop.login1 "$SESSOBJ" \
                     org.freedesktop.login1.Session SetLockedHint b "$want" >/dev/null 2>&1 || true
@@ -505,16 +537,18 @@ else
             n=25
             while [ "$n" -gt 0 ]; do
                 got=$(loginctl show-session "$SID" -p LockedHint --value 2>/dev/null) || got=""
-                [ "$got" = "$want" ] && { echo "$got"; return 0; }
+                [ "$got" = "$hintval" ] && { echo "$got"; return 0; }
                 sleep 0.2; n=$((n - 1))
             done
             echo "$got"
         }
         # pkcheck_refused ACTION: exit 1 means our rule refused it. Poll up to 10 s for
         # polkitd to have read a changed rule (no fixed sleep).
+        # BUILD 6d (msg 17842): when the process triple cannot be read (the session died
+        # mid-proof), that is its own FAIL, not a "not refused" answer.
         pkcheck_refused() {
             triple=$(proc_triple "$PID")
-            [ -n "$triple" ] || { echo "polkit: cannot read the process triple for $PID"; return 1; }
+            [ -n "$triple" ] || { fail "polkit: cannot read the process triple for $PID (the session ended during part 6)"; return 2; }
             n=50
             while [ "$n" -gt 0 ]; do
                 pkcheck --process "$triple" --action-id "org.freedesktop.login1.$1" >/dev/null 2>&1
@@ -524,7 +558,20 @@ else
             done
             return 1
         }
+        # pkcheck_refused_process TRIPLE ACTION: same as pkcheck_refused but for an
+        # explicit triple (the user-scope proof checks a process that is NOT $PID).
+        pkcheck_refused_process() {
+            n=50
+            while [ "$n" -gt 0 ]; do
+                pkcheck --process "$1" --action-id "org.freedesktop.login1.$2" >/dev/null 2>&1
+                rc=$?
+                [ "$rc" = 1 ] && return 0
+                sleep 0.2; n=$((n - 1))
+            done
+            return 1
+        }
         # hint yes: reboot, power-off and suspend are refused.
+        guard_session
         HINT=$(set_hint true)
         echo "polkit: LockedHint after set-true = '$HINT'"
         [ "$HINT" = yes ] || fail "polkit: the hint read-back after set-true is '$HINT', expected yes"
@@ -538,6 +585,7 @@ else
         # CONTROL: with the lock rule taken away and the hint still yes, the answer is
         # not the refusal. Without this the check could pass for another reason. Item 7:
         # "not refused" is exactly 0, 2 or 3; 126 and 127 are errors and fail.
+        guard_session
         mv "$polkit_lock_rule" "$polkit_lock_rule.off"
         n=50; control_ok=0; rc=""
         while [ "$n" -gt 0 ]; do
@@ -555,6 +603,7 @@ else
         esac
         # hint no: the answer is NOT the refusal. Item 7: only 0, 2 and 3 count as "not
         # refused"; 126 and 127 are errors and fail.
+        guard_session
         HINT=$(set_hint false)
         echo "polkit: LockedHint after set-false = '$HINT'"
         [ "$HINT" = no ] || fail "polkit: the hint read-back after set-false is '$HINT', expected no"
@@ -575,6 +624,150 @@ else
                 fail "polkit: hint no, $a gave an error code ($rc), expected 0, 2 or 3"
             fi
         done
+        # BUILD 3 (msg 17842): the user-scope case. The launcher starts every command
+        # through systemd-run --user --scope, so the process lives under user@UID.service
+        # and polkit gives it an EMPTY subject.session (sd_pid_get_session finds no
+        # session for it). The rule must then fall back to the account's seat0 session.
+        # Start a scope as the session's account, confirm it really is outside the
+        # session (GetSessionByPID fails for it), then ask with the hint set.
+        guard_session
+        echo "polkit: user scope: starting a systemd-run --user --scope process as $ACCOUNT"
+        UPID=""
+        # The user manager of uid 10000 must be up for systemd-run --user to connect.
+        systemctl start "user@10000.service" >/dev/null 2>&1 || true
+        n=25
+        while [ "$n" -gt 0 ]; do
+            [ -d /run/user/10000 ] && break
+            sleep 0.2; n=$((n - 1))
+        done
+        # systemd-run --user --scope needs the user's own bus; run it as the account
+        # with XDG_RUNTIME_DIR pointing at the user manager's runtime dir.
+        runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
+            systemd-run --user --scope --quiet --unit=taos-p6-userscope sleep 98767 >/dev/null 2>&1 &
+        n=50
+        while [ "$n" -gt 0 ]; do
+            for d in /proc/[0-9]*/cmdline; do
+                cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+                [ "${cl% }" = "sleep 98767" ] || continue
+                u=$(stat -c %u "$d" 2>/dev/null) || u=""
+                [ "$u" = 10000 ] && { UPID=${d#/proc/}; UPID=${UPID%/cmdline}; break; }
+            done
+            [ -n "$UPID" ] && break
+            sleep 0.2; n=$((n - 1))
+        done
+        if [ -z "$UPID" ]; then
+            fail "polkit: user scope: no systemd-run --user --scope process of uid 10000 started"
+        else
+            # Confirm it really is OUTSIDE the login session: GetSessionByPID must fail.
+            usess=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+                org.freedesktop.login1.Manager GetSessionByPID u "$UPID" 2>/dev/null | tr -d '"' | awk '{print $2}') || usess=""
+            case $usess in
+                /org/freedesktop/login1/session/*)
+                    fail "polkit: user scope: the scope process is in session '$usess', expected it to be outside the session" ;;
+                *)
+                    echo "polkit: user scope: pid $UPID is outside the session (GetSessionByPID gave '$usess')"
+                    UTRIPLE=$(proc_triple "$UPID")
+                    # hint no: reboot and power-off are NOT refused (0, 2 or 3).
+                    HINT=$(set_hint false)
+                    [ "$HINT" = no ] || fail "polkit: user scope: the hint read-back after set-false is '$HINT', expected no"
+                    for a in reboot power-off; do
+                        n=50; ok=0; rc=""
+                        while [ "$n" -gt 0 ]; do
+                            pkcheck --process "$UTRIPLE" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
+                            rc=$?
+                            case $rc in 0|2|3) ok=1; break ;; esac
+                            sleep 0.2; n=$((n - 1))
+                        done
+                        case $rc in
+                            0|2|3) echo "polkit: user scope, hint no, $a is not refused (exit $rc)" ;;
+                            1) fail "polkit: user scope, hint no, $a was refused although the seat0 session is unlocked" ;;
+                            *) fail "polkit: user scope, hint no, $a gave an error code ($rc), expected 0, 2 or 3" ;;
+                        esac
+                    done
+                    # hint yes: reboot and power-off ARE refused (exit 1).
+                    HINT=$(set_hint true)
+                    [ "$HINT" = yes ] || fail "polkit: user scope: the hint read-back after set-true is '$HINT', expected yes"
+                    for a in reboot power-off; do
+                        if pkcheck_refused_process "$UTRIPLE" "$a"; then
+                            echo "polkit: user scope, hint yes, $a is refused (exit 1)"
+                        else
+                            fail "polkit: user scope, hint yes, $a was NOT refused"
+                        fi
+                    done
+                    set_hint false >/dev/null 2>&1 || true
+                    ;;
+            esac
+            # Stop the scope process so the machine is clean.
+            kill "$UPID" 2>/dev/null || true
+            runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
+                systemctl --user stop taos-p6-userscope.scope >/dev/null 2>&1 || true
+        fi
+        # BUILD 3 (msg 17842), the ssh case. The phone's session opens as type tty, the
+        # same rank as an ssh login, and logind keeps the OLDER one on a tie
+        # (user_elect_display), so the Display session can be an ssh login. The rule must
+        # NOT use Display: it asks for the seat0 session. Here a second login of the same
+        # account WITHOUT a seat is opened first, its hint set to no, and the phone's
+        # (seat0) session hint set to yes. reboot must be refused: the seat0 session is
+        # locked, whatever the seatless session says.
+        guard_session
+        echo "polkit: ssh case: opening a second, seatless login of $ACCOUNT"
+        SSHSESS=""
+        # A seatless login: `login -f` runs the PAM session stack (pam_systemd) for the
+        # account without a seat, which is what an ssh login looks like to logind. The
+        # no-op command makes the session non-interactive; pam_systemd registers it either
+        # way, and it is found by its missing Seat and terminated below.
+        login -f "$ACCOUNT" /bin/true </dev/null >/dev/null 2>&1 &
+        n=50
+        while [ "$n" -gt 0 ]; do
+            for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+                su=$(loginctl show-session "$s" -p User --value 2>/dev/null) || continue
+                [ "$su" = "$ACCOUNT" ] || continue
+                seat=$(loginctl show-session "$s" -p Seat --value 2>/dev/null) || seat=""
+                [ -z "$seat" ] && { SSHSESS=$s; break; }
+            done
+            [ -n "$SSHSESS" ] && break
+            sleep 0.2; n=$((n - 1))
+        done
+        if [ -z "$SSHSESS" ]; then
+            fail "polkit: ssh case: no seatless session of $ACCOUNT appeared"
+        else
+            echo "polkit: ssh case: seatless session $SSHSESS; Display is '$(loginctl show-user "$ACCOUNT" -p Display --value 2>/dev/null)'"
+            # hint no on the seatless session, yes on the phone's seat0 session. The
+            # session's object path is resolved from logind (ListSessions, match on the
+            # Id property), NEVER built as "_3$id": the escape is logind's own and is not
+            # universal (item 5, round 2).
+            SSHOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+                org.freedesktop.login1.Manager ListSessions 2>/dev/null | tr -d '"' | tr ' ' '\n' | \
+                grep '/org/freedesktop/login1/session/' | while read -r p; do
+                    sid=$(busctl get-property org.freedesktop.login1 "$p" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}')
+                    [ "$sid" = "$SSHSESS" ] && { echo "$p"; break; }
+                done) || SSHOBJ=""
+            if [ -z "$SSHOBJ" ]; then
+                fail "polkit: ssh case: cannot resolve the object path of session $SSHSESS"
+            else
+                busctl call org.freedesktop.login1 "$SSHOBJ" \
+                    org.freedesktop.login1.Session SetLockedHint b false >/dev/null 2>&1 || true
+            fi
+            HINT=$(set_hint true)
+            [ "$HINT" = yes ] || fail "polkit: ssh case: the seat0 hint read-back after set-true is '$HINT', expected yes"
+            # reboot must be refused: the seat0 session is locked.
+            n=50; refused=0; rc=""
+            while [ "$n" -gt 0 ]; do
+                triple=$(proc_triple "$PID")
+                pkcheck --process "$triple" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
+                rc=$?
+                [ "$rc" = 1 ] && { refused=1; break; }
+                sleep 0.2; n=$((n - 1))
+            done
+            case $rc in
+                1) echo "polkit: ssh case: reboot is refused although the seatless session says no (the seat0 session decides)" ;;
+                0|2|3) fail "polkit: ssh case: reboot was NOT refused although the seat0 session is locked; the seatless session decided" ;;
+                *) fail "polkit: ssh case: reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+            esac
+            set_hint false >/dev/null 2>&1 || true
+            # Clean the seatless login up.
+            loginctl terminate-session "$SSHSESS" >/dev/null 2>&1 || true
+        fi
         # The status rule (item 8): the runner has no taos-status account, so this part
         # makes one (a system account, no login), starts a sleep as it, and checks that
         # reboot and manage-units are refused for that process. With the rule taken away
@@ -583,6 +776,7 @@ else
         # authentication), not 1. That is told apart from the refusal here. The old
         # list-sessions control is gone: it is not a real action and its result was never
         # checked.
+        guard_session
         useradd --system --no-create-home --shell /usr/sbin/nologin taos-status || fail "polkit: cannot create the taos-status account"
         if id taos-status >/dev/null 2>&1; then
             runuser -u taos-status -- setsid sleep 98766 </dev/null >/dev/null 2>&1 &

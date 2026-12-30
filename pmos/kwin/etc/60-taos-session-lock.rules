@@ -50,6 +50,88 @@ polkit.addRule(function(action, subject) {
         sid = sess.id;
     }
     if (sid === null || sid === "") {
+        // Empty session (e.g. systemd-run --user --scope). Resolve the account's
+        // seat0 sessions instead of refusing immediately.
+        var userSessions;
+        try {
+            userSessions = polkit.spawn(["/usr/bin/loginctl", "show-user", "USER_NAME",
+                                         "-p", "Sessions", "--value"]);
+        } catch (e) {
+            return polkit.Result.NO;
+        }
+        if (userSessions === null || userSessions === undefined) {
+            return polkit.Result.NO;
+        }
+        var sessionList = String(userSessions).replace(/^\s+|\s+$/g, "");
+        if (sessionList === "") {
+            return polkit.Result.NO;
+        }
+        var ids = sessionList.split(/\s+/).filter(function (s) { return s.length > 0; });
+        if (ids.length === 0) {
+            return polkit.Result.NO;
+        }
+        if (ids.length > 16) {
+            return polkit.Result.NO;
+        }
+        var seat0Found = false;
+        var allUnlocked = true;
+        for (var i = 0; i < ids.length; i++) {
+            var id = ids[i];
+            if (!/^[A-Za-z0-9]+$/.test(id)) {
+                return polkit.Result.NO;
+            }
+            var info;
+            try {
+                info = polkit.spawn(["/usr/bin/loginctl", "show-session", id,
+                                     "-p", "Seat", "-p", "LockedHint"]);
+            } catch (e) {
+                return polkit.Result.NO;
+            }
+            if (info === null || info === undefined) {
+                return polkit.Result.NO;
+            }
+            var text = info;
+            if (Object.prototype.toString.call(info) === "[object Array]") {
+                text = info.join("\n");
+            }
+            text = String(text);
+            var seat = null;
+            var lockedHint = null;
+            var seatCount = 0;
+            var hintCount = 0;
+            var lines = text.split("\n");
+            for (var j = 0; j < lines.length; j++) {
+                var line = lines[j];
+                var eq = line.indexOf("=");
+                if (eq < 0) continue;
+                var key = line.slice(0, eq);
+                var val = line.slice(eq + 1);
+                if (key === "Seat") {
+                    if (seat !== null) return polkit.Result.NO;
+                    seat = val;
+                    seatCount++;
+                } else if (key === "LockedHint") {
+                    if (lockedHint !== null) return polkit.Result.NO;
+                    lockedHint = val;
+                    hintCount++;
+                }
+            }
+            if (seatCount !== 1 || hintCount !== 1) {
+                return polkit.Result.NO;
+            }
+            if (seat === "seat0") {
+                seat0Found = true;
+                if (lockedHint !== "no") {
+                    allUnlocked = false;
+                }
+            }
+        }
+        if (!seat0Found) {
+            return polkit.Result.NO;
+        }
+        if (allUnlocked) {
+            return polkit.Result.NOT_HANDLED;
+        }
         return polkit.Result.NO;
     }
     // The id must be safe to hand to loginctl: alphanumerics only.
