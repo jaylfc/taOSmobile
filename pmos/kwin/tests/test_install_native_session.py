@@ -305,11 +305,59 @@ def test_the_lock_rule_gets_the_account_name_filled_in(rig):
 
 
 def test_an_odd_account_name_is_refused_before_anything_changes(rig):
-    # A name that is not ^[a-z_][a-z0-9_-]{0,31}$ is refused before the journal
-    # is opened, so nothing is changed and no daemon-reload runs.
+    # A name the lock rule's JavaScript must not carry is refused before the journal
+    # is opened, so nothing is changed and no daemon-reload runs. The check is
+    # valid_polkit_name: first a-z or _, every character a-z, 0-9, _ or -, at most
+    # 32. The old `case` glob was not that check: it meant first character, second
+    # character, then ANYTHING.
     refused(rig, "not a valid account name", "--user", "Bad-Name")
     refused(rig, "not a valid account name", "--user", "1bad")
     refused(rig, "too long", "--user", "a" * 33)
+
+
+# The names the owner listed (msg 17804 item 1). On the base commit the old glob
+# accepted every one of them (first two characters, then anything), so each of
+# these tests is red there: the name goes into the JavaScript, or the run dies
+# later with a different error. Each must be refused as an invalid name, before
+# anything is read or changed.
+ODD_USER_NAMES = [
+    'ab"||true||"',
+    "jay/x",
+    "ja y",
+    "ab&c",
+    "ja\ny",
+]
+
+
+@pytest.mark.parametrize("name", ODD_USER_NAMES)
+def test_an_injected_account_name_is_refused_before_anything_changes(rig, name):
+    refused(rig, "not a valid account name", "--user", name)
+
+
+def test_a_name_from_the_passwd_that_is_not_valid_is_refused(rig):
+    # The name resolved from the unit's uid (no --user) goes through the SAME check.
+    # The rig's passwd names evil/x (uid 10000) first, so that is the name the
+    # installer resolves. On the base commit the second check was the same loose
+    # glob, which accepted it and rendered the rule with that name.
+    write(rig.root / "etc/passwd",
+          "root:x:0:0::/root:/bin/sh\nevil/x:x:10000:10000::/home/evil:/bin/sh\n"
+          "jay:x:10000:10000::/home/jay:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n")
+    refused(rig, "not a valid account name")
+
+
+def test_the_one_letter_name_j_is_accepted(rig):
+    # The old glob needed a first AND a second character, so it refused the
+    # one-letter name j. j is a valid POSIX name and must pass the check: with a
+    # passwd where j owns uid 10000, the install runs. On the base commit this is
+    # red: the name check refuses j.
+    write(rig.root / "etc/passwd",
+          "root:x:0:0::/root:/bin/sh\nj:x:10000:10000::/home/j:/bin/sh\n"
+          "bob:x:1001:1001::/home/bob:/bin/sh\n")
+    (rig.root / "home/j").mkdir(parents=True, exist_ok=True)
+    r = rig.install("--user", "j")
+    assert r.returncode == 0, r.stderr
+    installed = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"j"' in installed, installed
 
 
 def test_the_lock_rule_survives_a_reinstall_and_an_uninstall(rig):

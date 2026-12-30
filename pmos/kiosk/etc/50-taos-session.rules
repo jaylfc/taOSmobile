@@ -5,7 +5,7 @@
 // Who is allowed:
 //   * the taos service user  - so the in-taOS "Back to Plasma Mobile" app works
 //
-// An ssh session is not local, so remote callers still get the normal polkit prompt.
+// Only the taos service user gets YES; every other account gets the normal polkit prompt.
 polkit.addRule(function(action, subject) {
     if (action.id !== "org.freedesktop.systemd1.manage-units") {
         return polkit.Result.NOT_HANDLED;

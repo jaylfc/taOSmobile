@@ -111,15 +111,23 @@ def case(action: str, subject: dict, unit=None, spawn_answer=None, spawn_throws=
             "spawnAnswer": spawn_answer, "spawnThrows": spawn_throws}
 
 
-# The power action ids the card names: the four families plus their
-# -multiple-sessions and -ignore-inhibit variants. (There is no
-# org.freedesktop.login1.power action; the power action is power-off.)
+# The power action ids the card names: reboot, power-off, suspend, hibernate and
+# halt, each with its -multiple-sessions and -ignore-inhibit variants, plus the
+# four set-reboot-* actions (read in the login1 policy file: these are the actions
+# that change the machine's power state or its next boot; tsk-f3kbea round 2 item
+# 2). (There is no org.freedesktop.login1.power action; the power action is
+# power-off.) inhibit-block-sleep is NOT in this list: it is the control action
+# the tests check is left alone.
 POWER_ACTIONS = [
-    "reboot", "power-off", "suspend", "hibernate",
+    "reboot", "power-off", "suspend", "hibernate", "halt",
     "reboot-multiple-sessions", "power-off-multiple-sessions",
     "suspend-multiple-sessions", "hibernate-multiple-sessions",
+    "halt-multiple-sessions",
     "reboot-ignore-inhibit", "power-off-ignore-inhibit",
     "suspend-ignore-inhibit", "hibernate-ignore-inhibit",
+    "halt-ignore-inhibit",
+    "set-reboot-parameter", "set-reboot-to-firmware-setup",
+    "set-reboot-to-boot-loader-menu", "set-reboot-to-boot-loader-entry",
 ]
 POWER_IDS = ["org.freedesktop.login1." + s for s in POWER_ACTIONS]
 UNIT_ACTIONS = [
@@ -151,6 +159,14 @@ def test_status_account_is_refused_every_unit_action(tmp_path):
 def test_status_account_does_not_handle_a_login1_action_outside_the_list(tmp_path):
     # lock-session is a login1 action the card does not name; it is not handled.
     cases = [case("org.freedesktop.login1.lock-session", {"user": "taos-status"})]
+    for r in run_rules(cases, [STATUS_RULE], tmp_path):
+        assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
+
+
+def test_status_account_control_inhibit_block_sleep_is_not_handled(tmp_path):
+    # The item-2 control: inhibit-block-sleep is an inhibit action, not a power
+    # action, and neither rule handles it. (tsk-f3kbea round 2 item 2.)
+    cases = [case("org.freedesktop.login1.inhibit-block-sleep", {"user": "taos-status"})]
     for r in run_rules(cases, [STATUS_RULE], tmp_path):
         assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
 
@@ -284,3 +300,13 @@ def test_lock_rule_does_not_handle_a_unit_action(tmp_path):
                   spawn_answer="yes")]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
+
+
+def test_lock_rule_control_inhibit_block_sleep_is_not_handled(tmp_path):
+    # The item-2 control for the lock rule: inhibit-block-sleep is not handled, and
+    # spawn is not called for it. (tsk-f3kbea round 2 item 2.)
+    cases = [case("org.freedesktop.login1.inhibit-block-sleep",
+                  {"user": PHONE_USER, "session": {"id": "1"}}, spawn_answer="yes")]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
+        assert r["spawnCalls"] == 0, f"spawn was called ({r['spawnCalls']} times), expected 0"

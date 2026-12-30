@@ -266,17 +266,20 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
   three session units without sudo. The `subject.local && subject.active` arm is gone (tsk-f3kbea): an active local
   session of another account no longer gets YES for those units, so starting the kiosk from Plasma's icon asks for the
   password. That is accepted. The taos service user keeps what the kiosk needs.
-* `40-taos-status.rules` refuses every power action (reboot, power-off, suspend, hibernate, and their
-  -multiple-sessions and -ignore-inhibit variants) and every unit-management action (manage-units, manage-unit-files,
-  reload-daemon) for the status page's account, `taos-status`. It is display-only: it shows the phone's state, it does
-  not change it. Root and every other account are not handled here.
-* `60-taos-session-lock.rules` refuses the power actions for the phone's own session while it is LOCKED, and lets the
-  default stand after the PIN. It asks logind through `polkit.spawn` for the session's LockedHint
+* `40-taos-status.rules` refuses every power action (reboot, power-off, suspend, hibernate, halt, and their
+  -multiple-sessions and -ignore-inhibit variants), the four set-reboot-* actions (set-reboot-parameter,
+  set-reboot-to-firmware-setup, set-reboot-to-boot-loader-menu, set-reboot-to-boot-loader-entry) and every
+  unit-management action (manage-units, manage-unit-files, reload-daemon) for the status page's account,
+  `taos-status`. It is display-only: it shows the phone's state, it does not change it. Root and every other
+  account are not handled here. `inhibit-block-sleep` is not handled: it is an inhibit action, not a power one.
+* `60-taos-session-lock.rules` refuses the same actions for the phone's own session while it is LOCKED, and lets
+  the default stand after the PIN. It asks logind through `polkit.spawn` for the session's LockedHint
   (`loginctl show-session <id> -p LockedHint --value`, full path, session id checked against `^[A-Za-z0-9]+$` first).
   Only the exact answer `no` lets the default stand; `yes`, an empty answer, an error or a missing session id all mean
   NO. It fires ONLY for the phone's session account, the one `taos-mobile.service` runs as; the repo file holds the
-  placeholder `USER_NAME` and `install-native-session.sh` substitutes the real account name (validated against
-  `^[a-z_][a-z0-9_-]{0,31}$`, refused before anything changes if it does not match), so an installed file that still
+  placeholder `USER_NAME` and `install-native-session.sh` substitutes the real account name, checked by
+  `valid_polkit_name` (first character a-z or `_`, every character a-z, 0-9, `_` or `-`, at most 32, under
+  `LC_ALL=C`; refused before anything changes when it does not match), so an installed file that still
   holds the placeholder is impossible. Root, the kiosk's service account `taos` and every other account are not handled
   here, so the kiosk keeps switching the phone off. Measured on the phone (KWin and kscreenlocker 6.7.5): `yes` while
   locked, `no` within 11 s of the unlock, `yes` again at the next lock. Open: the first seconds of a session, before the
@@ -286,10 +289,14 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
 The real polkitd is the second proof, in the CI session-start job (`pmos/kwin/tests/systemd_session_start.sh`, part 6):
 with the phone session up, `pkcheck` for a process of that session is refused for reboot, power-off and suspend while
 the session's LockedHint is yes and is not refused when it is no, a control takes the lock rule away and the answer is
-then not the refusal, and the status rule refuses reboot and manage-units for a process of `taos-status`. `pkcheck`
-only asks, it never runs a power action. The job runs on a throwaway machine and installs polkit if it is missing; the
-exit codes (0 authorized, 1 refused, 2/3 needs authentication) are printed. On a machine with no real systemd the
-proof prints why and is skipped.
+then not the refusal, and the status rule refuses reboot and manage-units for a process of `taos-status` (the part makes
+that system account and starts a sleep as it; its control takes the status rule away and reads the answer for reboot,
+which is then not the refusal). `pkcheck` only asks, it never runs a power action. The job runs on a throwaway machine;
+there is no silent skip: a missing polkitd or pkcheck is installed, and still missing is a failure. The process is named
+to pkcheck as `pid,start-time,uid` (the bare pid is racy), the hint is read back after every set and a wrong read-back
+fails, and the exit codes (0 authorized, 1 refused, 2/3 needs authentication) are printed; 126 and 127 are errors and
+fail the run. What part 6 puts on the machine (the two rule files, the `taos-status` account) is removed at the end and
+on failure.
 
 # pmos/kwin: the native session (`taos-mobile.service`)
 

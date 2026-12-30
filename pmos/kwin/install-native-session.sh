@@ -26,6 +26,43 @@ BUNDLE= ROOT= USER_NAME= UNINSTALL=0 OPEN=0
 die() { echo "install-native-session: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
 usage() { echo "usage: install-native-session.sh --bundle <dir> | --uninstall [--root <prefix>] [--user <name>]" >&2; exit 2; }
+# The account name that goes into the lock rule's JavaScript must be a safe POSIX
+# name for polkit: first character a-z or _, every character a-z, 0-9, _ or -, at
+# most 32. One function for BOTH places the name is checked (--user, and the name
+# resolved from the unit's uid), under LC_ALL=C so the ranges are the ASCII ranges
+# and not whatever the locale folds them into. A `case` glob alone is not the check:
+# `[a-z_][a-z0-9_-]*` means first character, second character, then ANYTHING, so it
+# accepted `jay/x`, `ja y` and `ab"||true||"` and refused the one-letter `j`. The
+# second glob `*[!a-z0-9_-]*` refuses any character outside the set, the empty name
+# and a name with a newline or a space; the length check refuses more than 32.
+# The LC_ALL=C lives in a subshell: the check is byte-exact, the rest of the script
+# keeps its locale. Returns 0 valid, 1 an odd character or the wrong first one,
+# 2 longer than 32.
+valid_polkit_name() {
+    (
+        LC_ALL=C
+        export LC_ALL
+        valid_name=$1
+        case $valid_name in
+            [a-z_]*) ;;
+            * ) exit 1 ;;
+        esac
+        case $valid_name in
+            *[!a-z0-9_-]* ) exit 1 ;;
+        esac
+        [ ${#valid_name} -le 32 ] || exit 2
+        exit 0
+    )
+}
+name_refused() {
+    rc=0
+    valid_polkit_name "$1" || rc=$?
+    case $rc in
+        0) return 0 ;;
+        2) die "USER_NAME '$1' is too long (max 32 chars)" ;;
+        * ) die "USER_NAME '$1' is not a valid account name for polkit (need a name of 1 to 32 characters: first a-z or _, then a-z, 0-9, _ or -)" ;;
+    esac
+}
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -38,15 +75,12 @@ while [ $# -gt 0 ]; do
 done
 [ "$UNINSTALL" = 1 ] || [ -n "$BUNDLE" ] || usage
 # An account name given on the command line must be a valid POSIX name for polkit's
-# JS: ^[a-z_][a-z0-9_-]{0,31}$. Refuse an odd name here, before anything is read or
-# changed. (The name resolved from the unit's uid is validated later, once it is
-# known, because it comes from the phone's own passwd.)
+# JS: first a-z or _, then a-z, 0-9, _ or -, at most 32 (valid_polkit_name, the one
+# function both checks use). Refuse an odd name here, before anything is read or
+# changed. (The name resolved from the unit's uid goes through the same function
+# later, once it is known, because it comes from the phone's own passwd.)
 if [ -n "$USER_NAME" ]; then
-    case $USER_NAME in
-        [a-z_][a-z0-9_-]* ) ;;
-        * ) die "USER_NAME '$USER_NAME' is not a valid account name for polkit (need ^[a-z_][a-z0-9_-]{0,31}$)" ;;
-    esac
-    [ ${#USER_NAME} -le 32 ] || die "USER_NAME '$USER_NAME' is too long (max 32 chars)"
+    name_refused "$USER_NAME"
 fi
 if [ -n "$ROOT" ]; then
     ROOT=$(cd "$ROOT" && pwd) || die "no such --root"
@@ -395,14 +429,11 @@ uid=${account%%:*}
 home=${account#*:}
 [ "$uid" = "$unit_uid" ] || die "$USER_NAME has uid $uid, but taos-mobile.service runs as uid $unit_uid"
 case $home in /?*) ;; *) die "$USER_NAME has no usable home directory" ;; esac
-# The name resolved from the unit's uid (when --user was not given) must also be a
-# valid POSIX name for polkit's JS. (--user was validated at the top, before any
-# read; this catches the name that came from the phone's own passwd.)
-case $USER_NAME in
-    [a-z_][a-z0-9_-]* ) ;;
-    * ) die "USER_NAME '$USER_NAME' is not a valid account name for polkit (need ^[a-z_][a-z0-9_-]{0,31}$)" ;;
-esac
-[ ${#USER_NAME} -le 32 ] || die "USER_NAME '$USER_NAME' is too long (max 32 chars)"
+# The name resolved from the unit's uid (when --user was not given) goes through the
+# SAME function as --user (valid_polkit_name): the phone's own passwd can hold a
+# name the lock rule's JavaScript must not carry. (--user was validated at the top,
+# before any read.)
+name_refused "$USER_NAME"
 
 # True when exactly one of the two is enabled. Both on, or neither on, is refused by name.
 kiosk_enabled() {

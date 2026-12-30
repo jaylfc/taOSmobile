@@ -17,9 +17,12 @@
 #   6. the real polkitd (tsk-f3kbea): with the phone session up, pkcheck for a process of that session is
 #      refused for reboot, power-off and suspend while the session's LockedHint is yes, and is not refused
 #      when it is no; a control takes the lock rule away and the answer is then not the refusal; the status
-#      rule refuses reboot and manage-units for a process of taos-status. pkcheck only asks, it never runs a
-#      power action. Runs only where there is a real systemd and a real login session; elsewhere it prints
-#      why and is skipped. The exit codes (0 authorized, 1 refused, 2/3 needs authentication) are printed.
+#      rule refuses reboot and manage-units for a process of taos-status (the part makes that system account
+#      and starts a sleep as it). pkcheck only asks, it never runs a power action. There is no silent skip:
+#      polkitd or pkcheck missing means install, and still missing means FAIL (parts 1 to 5 need a real
+#      systemd already, so this part adds no skip of its own). What part 6 puts here (the two rule files,
+#      the taos-status account) is removed at the end and on failure. The exit codes (0 authorized,
+#      1 refused, 2/3 needs authentication) are printed; 126 and 127 are errors and fail the run.
 set -u
 STARTS=${STARTS:-20}
 KWIN=$(cd "$(dirname "$0")/.." && pwd)
@@ -318,195 +321,335 @@ reset
 # The node tests stand in for polkit. This is the real thing: polkitd answering
 # pkcheck for the power actions, with the session's LockedHint set on purpose.
 # It runs ONLY where there is a real systemd AND a real login session (the CI
-# session-start job); elsewhere it prints why and is skipped, never failing.
+# session-start job); the guards at the top of this script (no virtual terminal, or
+# taOS is on the machine) already refuse any other machine, so there is no silent
+# skip left here (tsk-f3kbea item 9).
 # pkcheck never runs a power action: it only asks polkit. Exit codes (pkcheck(1)):
 #   0 authorized, 1 refused, 2 no authentication agent available, 3 dismissed,
-#   126/127 a polkit or argument error. "Refused" is exactly 1.
-polkit_available=1
-command -v polkitd >/dev/null 2>&1 || polkit_available=0
-command -v pkcheck >/dev/null 2>&1 || polkit_available=0
-if [ "$polkit_available" = 0 ] && [ -n "${PKCHECK_INSTALL:-}" ] && command -v apt-get >/dev/null 2>&1; then
-    # The job is a throwaway machine: install polkit so the proof runs instead of skipping.
-    echo "polkit: installing polkitd on the throwaway runner"
-    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq polkitd >/dev/null 2>&1
-    command -v polkitd >/dev/null 2>&1 && command -v pkcheck >/dev/null 2>&1 && polkit_available=1
+#   126 a polkit or argument error, 127 an error answering. "Refused" is exactly 1;
+#   "not refused" is exactly one of 0, 2 and 3. 126 and 127 are errors and must FAIL,
+#   never read as "not refused" (item 7).
+#
+# Item 11: what this part puts on the machine (the two rule files and the taos-status
+# account) is marked as ours and taken away at the end and on any failure, by the trap
+# below. The units and stand-ins of the earlier parts are the machine's test bed and
+# are left; the machine is a throwaway (TAOS_THROWAWAY=1).
+polkit_rules_dir=/etc/polkit-1/rules.d
+polkit_status_rule=$polkit_rules_dir/40-taos-status.rules
+polkit_lock_rule=$polkit_rules_dir/60-taos-session-lock.rules
+P6_OURS=""
+P6_DONE=""
+p6_cleanup() {
+    [ -n "${P6_OURS:-}" ] || return 0
+    # Stop the status stand-in's sleep first, while its uid still resolves.
+    su=$(id -u taos-status 2>/dev/null) || su=""
+    if [ -n "$su" ]; then
+        for d in /proc/[0-9]*/cmdline; do
+            cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+            if [ "${cl% }" = "sleep 98766" ]; then
+                u=$(stat -c %u "$d" 2>/dev/null) || u=""
+                [ "$u" = "$su" ] || continue
+                pid=${d#/proc/}; pid=${pid%/cmdline}
+                kill "$pid" 2>/dev/null
+            fi
+        done
+    fi
+    for f in $P6_OURS; do
+        [ -e "$f" ] && rm -f "$f"
+        # A control that was cut short can leave the rule's .off copy behind.
+        [ -e "$f.off" ] && rm -f "$f.off"
+    done
+    userdel taos-status >/dev/null 2>&1 || true
+    [ -n "${P6_DONE:-}" ] || echo "polkit: part 6 ended before it finished; what it put here is taken away" >&2
+}
+trap p6_cleanup EXIT
+
+# proc_triple PID: "pid,start-time,uid" for pkcheck --process (item 10). With the
+# bare pid the check is racy (the man page: the pid may be reused). The start time is
+# field 22 of /proc/<pid>/stat, read past the comm field with a greedy sed (comm can
+# hold a ')'), and the uid is the owner of /proc/<pid>.
+proc_triple() {
+    st=$( { sed 's/.*)//' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; } ) || st=""
+    ow=$(stat -c %u "/proc/$1" 2>/dev/null) || ow=""
+    [ -n "$st" ] && [ -n "$ow" ] && echo "$1,$st,$ow"
+}
+
+# Item 9: no silent skip. polkitd or pkcheck missing is an install, not a skip; and if
+# it is still missing afterwards, the proof FAILS. The old PKCHECK_INSTALL switch is
+# gone: the script already demands TAOS_THROWAWAY=1, so installing is allowed.
+if ! command -v polkitd >/dev/null 2>&1 && [ ! -x /usr/lib/polkit-1/polkitd ]; then
+    echo "polkit: polkitd missing; installing polkitd on the throwaway runner"
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq polkitd >/dev/null 2>&1
+    fi
+fi
+prereq_missing=0
+command -v polkitd >/dev/null 2>&1 || [ -x /usr/lib/polkit-1/polkitd ] || { echo "FAIL: polkit: polkitd still missing after the install"; prereq_missing=1; }
+command -v pkcheck >/dev/null 2>&1 || { echo "FAIL: polkit: pkcheck still missing after the install"; prereq_missing=1; }
+command -v busctl >/dev/null 2>&1 || { echo "FAIL: polkit: busctl is missing"; prereq_missing=1; }
+if [ "$prereq_missing" = 1 ]; then
+    journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -60
+    exit 1
 fi
 
-if [ "$polkit_available" = 0 ]; then
-    echo "polkit: no polkitd/pkcheck here and none installed; the polkitd proof is SKIPPED"
-elif [ ! -d /run/systemd/system ]; then
-    echo "polkit: no real systemd here; the polkitd proof is SKIPPED"
+# polkitd must be running for pkcheck to get an answer. Item 9: no fixed sleep; poll
+# for polkitd to own its bus name, at most 10 s.
+if ! systemctl is-active --quiet polkit.service 2>/dev/null; then
+    systemctl start polkit.service 2>/dev/null || systemctl start polkitd.service 2>/dev/null || true
+fi
+n=50
+while [ "$n" -gt 0 ]; do
+    busctl list 2>/dev/null | grep -q 'org.freedesktop.PolicyKit1' && break
+    sleep 0.2; n=$((n - 1))
+done
+if ! busctl list 2>/dev/null | grep -q 'org.freedesktop.PolicyKit1'; then
+    fail "polkit: polkitd never took its bus name org.freedesktop.PolicyKit1"
+fi
+
+# Item 4: the account that owns the session. The script made it above with
+# `useradd --uid 10000 --user-group --create-home taosphone`, so `id -nu 10000` names
+# it. /proc/<pid>/status `Name:` is the PROGRAM's name (it gave "python" for user jay
+# when probed), not the account, so it is not used: the rule would be rendered for an
+# account that does not exist and never fire.
+ACCOUNT=$(id -nu 10000 2>/dev/null) || ACCOUNT=""
+if [ -z "$ACCOUNT" ]; then
+    fail "polkit: no account for uid 10000 (id -nu 10000 gave nothing); cannot render the lock rule"
+fi
+
+# Install the two rules under test, rendered exactly as install-native-session.sh
+# does: the lock rule's placeholder becomes the account that owns the session.
+mkdir -p "$polkit_rules_dir"
+cp "$KWIN/etc/40-taos-status.rules" "$polkit_status_rule"
+sed "s/USER_NAME/$ACCOUNT/g" "$KWIN/etc/60-taos-session-lock.rules" >"$polkit_lock_rule"
+if grep -q '"USER_NAME"' "$polkit_lock_rule"; then
+    fail "polkit: the rendered lock rule still holds the placeholder"
+fi
+chmod 644 "$polkit_status_rule" "$polkit_lock_rule"
+P6_OURS="$polkit_status_rule $polkit_lock_rule"
+
+# Start the session and find a process in it (the session's own child).
+mode hangs; reset; setting kiosk
+systemctl start --no-block taos-mobile.service
+child_up 5 || fail "polkit: the session's child never started"
+PID=""
+for d in /proc/[0-9]*/cmdline; do
+    cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+    if [ "${cl% }" = "$CHILD_CMD" ]; then
+        PID=${d#/proc/}; PID=${PID%/cmdline}
+        break
+    fi
+done
+
+if [ -z "$PID" ]; then
+    fail "polkit: no process of the session found"
 else
-    # polkitd must be running for pkcheck to get an answer.
-    if ! systemctl is-active --quiet polkit.service 2>/dev/null && ! systemctl is-active --quiet polkit.service >/dev/null 2>&1; then
-        systemctl start polkit.service 2>/dev/null || systemctl start polkitd.service 2>/dev/null || true
+    # The session id of the session's process. loginctl show-session does not take a
+    # pid, so the mapping goes through logind's GetSessionByPID (the same question
+    # loginctl answers). Item 5: busctl answers `o "/org/..."`, so after dropping the
+    # quotes the PATH is the SECOND field (the first is "o"); the old code took the
+    # first, so it was always "o" and never matched. The returned path is used AS IT
+    # IS: an id like c1 is not coded "_3c1", so the path is never rebuilt.
+    SID=""
+    SESSOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager GetSessionByPID u "$PID" 2>/dev/null | tr -d '"' | awk '{print $2}') || SESSOBJ=""
+    case $SESSOBJ in
+        /org/freedesktop/login1/session/*) ;;
+        *) SESSOBJ="" ;;
+    esac
+    # loginctl show-session takes the session's ID, and logind escapes that id into
+    # the object path (id 1 is coded _31), but the escape is logind's own and is not
+    # universal: an id like c1 is not coded _3c1 (the owner's note). So the id is read
+    # from the session's own Id property, which is the id loginctl wants, and the path
+    # is kept AS IT IS for the bus calls. Never the path's last component, never a
+    # rebuilt _3<id>.
+    if [ -n "$SESSOBJ" ]; then
+        SID=$(busctl get-property org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}') || SID=""
     fi
-    sleep 1
-    systemctl is-active --quiet polkit.service 2>/dev/null || systemctl is-active --quiet polkit.service >/dev/null 2>&1 || true
-
-    # Install the two rules under test, rendered exactly as install-native-session.sh
-    # does: the lock rule's placeholder becomes the account that owns the session.
-    mkdir -p /etc/polkit-1/rules.d
-    cp "$KWIN/etc/40-taos-status.rules" /etc/polkit-1/rules.d/40-taos-status.rules
-    ACCOUNT=""
-    for d in /proc/[0-9]*/status; do
-        [ -r "$d" ] || continue
-        u=$( { awk '/^Uid:/{print $2; exit}' "$d"; } 2>/dev/null) || continue
-        if [ "$u" = 10000 ]; then
-            ACCOUNT=$( { awk '/^Name:/{print $2; exit}' "$d"; } 2>/dev/null) || continue
-            [ -n "$ACCOUNT" ] && break
+    if [ -z "$SID" ]; then
+        # Fallback: the stand-in's logged MAIN session=<id>, resolved to the session's
+        # REAL object path through logind (ListSessions, match on the Id property). The
+        # path is read from logind, never built as "_3$SID" (item 5).
+        SID=$(grep -m1 '^MAIN session=' "$LOG" 2>/dev/null | sed 's/^MAIN session=//; s/ .*//') || SID=""
+        [ "$SID" = none ] && SID=""
+        if [ -n "$SID" ]; then
+            SESSOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+                org.freedesktop.login1.Manager ListSessions 2>/dev/null | tr -d '"' | tr ' ' '\n' | \
+                grep '/org/freedesktop/login1/session/' | while read -r p; do
+                    id=$(busctl get-property org.freedesktop.login1 "$p" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}')
+                    [ "$id" = "$SID" ] && { echo "$p"; break; }
+                done) || SESSOBJ=""
         fi
-    done
-    if [ -z "$ACCOUNT" ]; then
-        fail "polkit: no process with uid 10000, cannot render the lock rule"
-    else
-        sed "s/USER_NAME/$ACCOUNT/g" "$KWIN/etc/60-taos-session-lock.rules" >/etc/polkit-1/rules.d/60-taos-session-lock.rules
-        if grep -q '"USER_NAME"' /etc/polkit-1/rules.d/60-taos-session-lock.rules; then
-            fail "polkit: the rendered lock rule still holds the placeholder"
-        fi
-        chmod 644 /etc/polkit-1/rules.d/40-taos-status.rules /etc/polkit-1/rules.d/60-taos-session-lock.rules
     fi
-
-    # Start the session and find a process in it (the session's own child).
-    mode hangs; reset; setting kiosk
-    systemctl start --no-block taos-mobile.service
-    child_up 5 || fail "polkit: the session's child never started"
-    PID=""
-    for d in /proc/[0-9]*/cmdline; do
-        cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
-        if [ "${cl% }" = "$CHILD_CMD" ]; then
-            PID=${d#/proc/}; PID=${PID%/cmdline}
-            break
-        fi
-    done
-    if [ -z "$PID" ]; then
-        fail "polkit: no process of the session found"
+    # The session must belong to uid 10000, or this is a fail, not a skip. The uid is
+    # read from logind's own User property of the session (a (uo) tuple: uid then the
+    # user object path; after dropping the quotes the uid is the SECOND field).
+    SUID=$(busctl get-property org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session User 2>/dev/null | tr -d '"' | awk '{print $2}') || SUID=""
+    if [ -z "$SID" ] || [ -z "$SESSOBJ" ] || [ "$SUID" != 10000 ]; then
+        fail "polkit: the session of pid $PID has id '$SID', path '$SESSOBJ' and uid '$SUID', expected a non-empty id of uid 10000"
     else
-        # The session id of the session's process. loginctl show-session does not take
-        # a pid, so the mapping goes through logind's GetSessionByPID (the same question
-        # loginctl answers), and the id comes back from the session object path. The
-        # stand-in's logged MAIN session=<id> is the fallback. It must be non-empty and
-        # belong to uid 10000, or this is a fail, not a skip.
-        SID=""
-        SESSOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
-            org.freedesktop.login1.Manager GetSessionByPID u "$PID" 2>/dev/null | tr -d '"' | awk '{print $1}') || SESSOBJ=""
-        case $SESSOBJ in
-            /org/freedesktop/login1/session/*) SID=${SESSOBJ##*/}; SID=${SID#_3} ;;
-            *) SESSOBJ="" ;;
-        esac
-        if [ -z "$SID" ]; then
-            SID=$(grep -m1 '^MAIN session=' "$LOG" 2>/dev/null | sed 's/^MAIN session=//; s/ .*//') || SID=""
-            [ "$SID" = none ] && SID=""
-            [ -n "$SID" ] && SESSOBJ="/org/freedesktop/login1/session/_3$SID"
-        fi
-        SUID=$(loginctl show-session "$SID" -p User --value 2>/dev/null) || SUID=""
-        if [ -z "$SID" ] || [ "$SUID" != 10000 ]; then
-            fail "polkit: the session of pid $PID has id '$SID' and uid '$SUID', expected a non-empty id of uid 10000"
-        else
-            echo "polkit: session id $SID (uid $SUID), process $PID"
-            SESSOBJ="/org/freedesktop/login1/session/_3$SID"
-            # SetLockedHint as root, reading it back each time. If logind refuses root
-            # there, the call as the session's own account is the fallback (the owner's
-            # note): loginctl lock-session / unlock-session set the same hint from the
-            # session owner, so that is the sanctioned way to do it without root.
-            set_hint() {
-                busctl call org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session SetLockedHint b "$1" >/dev/null 2>&1 || {
-                    if [ "$1" = true ]; then
-                        runuser -u "$ACCOUNT" -- loginctl lock-session "$SID" >/dev/null 2>&1 || true
-                    else
-                        runuser -u "$ACCOUNT" -- loginctl unlock-session "$SID" >/dev/null 2>&1 || true
-                    fi
-                }
-                # Read it back (loginctl, the same question the rule asks).
-                loginctl show-session "$SID" -p LockedHint --value 2>/dev/null
+        echo "polkit: session id $SID (uid $SUID), process $PID"
+        # Item 6: set the hint and READ IT BACK, and fail when the read-back is not the
+        # value that was set. The fallback is the SAME busctl call run as the session's
+        # own account: loginctl lock-session only sends a signal and sets no hint, so it
+        # is not a way to set the hint (the owner's note). runuser -u runs the command
+        # directly, so it works for an account whose shell is nologin. The read-back is
+        # polled for a moment (the property can lag the call a little); when it never
+        # shows the wanted value, that is a fail, not a skip.
+        set_hint() {
+            want=$1
+            busctl call org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session SetLockedHint b "$want" >/dev/null 2>&1 || {
+                runuser -u "$ACCOUNT" -- busctl call org.freedesktop.login1 "$SESSOBJ" \
+                    org.freedesktop.login1.Session SetLockedHint b "$want" >/dev/null 2>&1 || true
             }
-            # pkcheck_refused ACTION: exit 1 means our rule refused it. Poll up to 10 s
-            # for polkitd to have read a changed rule (no fixed sleep).
-            pkcheck_refused() {
-                n=50
-                while [ "$n" -gt 0 ]; do
-                    pkcheck --process "$PID" --action-id "org.freedesktop.login1.$1" >/dev/null 2>&1
-                    rc=$?
-                    [ "$rc" = 1 ] && return 0
-                    sleep 0.2; n=$((n - 1))
-                done
-                return 1
-            }
-            # hint yes: reboot, power-off and suspend are refused.
-            HINT=$(set_hint true)
-            echo "polkit: LockedHint after set-true = '$HINT'"
-            for a in reboot power-off suspend; do
-                if pkcheck_refused "$a"; then
-                    echo "polkit: hint yes, $a is refused (exit 1)"
-                else
-                    fail "polkit: hint yes, $a was NOT refused"
-                fi
-            done
-            # CONTROL: with the lock rule taken away and the hint still yes, the answer
-            # is not the refusal. Without this the check could pass for another reason.
-            mv /etc/polkit-1/rules.d/60-taos-session-lock.rules /etc/polkit-1/rules.d/60-taos-session-lock.rules.off
-            n=50; control_refused=1
+            n=25
             while [ "$n" -gt 0 ]; do
-                pkcheck --process "$PID" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
-                rc=$?
-                [ "$rc" = 1 ] || { control_refused=0; break; }
+                got=$(loginctl show-session "$SID" -p LockedHint --value 2>/dev/null) || got=""
+                [ "$got" = "$want" ] && { echo "$got"; return 0; }
                 sleep 0.2; n=$((n - 1))
             done
-            mv /etc/polkit-1/rules.d/60-taos-session-lock.rules.off /etc/polkit-1/rules.d/60-taos-session-lock.rules
-            if [ "$control_refused" = 1 ]; then
-                fail "polkit: control: the lock rule was removed but reboot was still refused; the check proves nothing"
+            echo "$got"
+        }
+        # pkcheck_refused ACTION: exit 1 means our rule refused it. Poll up to 10 s for
+        # polkitd to have read a changed rule (no fixed sleep).
+        pkcheck_refused() {
+            triple=$(proc_triple "$PID")
+            [ -n "$triple" ] || { echo "polkit: cannot read the process triple for $PID"; return 1; }
+            n=50
+            while [ "$n" -gt 0 ]; do
+                pkcheck --process "$triple" --action-id "org.freedesktop.login1.$1" >/dev/null 2>&1
+                rc=$?
+                [ "$rc" = 1 ] && return 0
+                sleep 0.2; n=$((n - 1))
+            done
+            return 1
+        }
+        # hint yes: reboot, power-off and suspend are refused.
+        HINT=$(set_hint true)
+        echo "polkit: LockedHint after set-true = '$HINT'"
+        [ "$HINT" = yes ] || fail "polkit: the hint read-back after set-true is '$HINT', expected yes"
+        for a in reboot power-off suspend; do
+            if pkcheck_refused "$a"; then
+                echo "polkit: hint yes, $a is refused (exit 1)"
             else
-                echo "polkit: control: with the lock rule removed, reboot is not refused (exit $rc)"
+                fail "polkit: hint yes, $a was NOT refused"
             fi
-            # hint no: the answer is NOT the refusal (0 authorized, or 2/3 needs auth).
-            HINT=$(set_hint false)
-            echo "polkit: LockedHint after set-false = '$HINT'"
-            for a in reboot power-off suspend; do
-                n=50; ok=0
+        done
+        # CONTROL: with the lock rule taken away and the hint still yes, the answer is
+        # not the refusal. Without this the check could pass for another reason. Item 7:
+        # "not refused" is exactly 0, 2 or 3; 126 and 127 are errors and fail.
+        mv "$polkit_lock_rule" "$polkit_lock_rule.off"
+        n=50; control_ok=0; rc=""
+        while [ "$n" -gt 0 ]; do
+            triple=$(proc_triple "$PID")
+            pkcheck --process "$triple" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
+            rc=$?
+            case $rc in 0|2|3) control_ok=1; break ;; esac
+            sleep 0.2; n=$((n - 1))
+        done
+        mv "$polkit_lock_rule.off" "$polkit_lock_rule"
+        case $rc in
+            0|2|3) echo "polkit: control: with the lock rule removed, reboot is not refused (exit $rc)" ;;
+            1) fail "polkit: control: the lock rule was removed but reboot was still refused; the check proves nothing" ;;
+            *) fail "polkit: control: reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+        esac
+        # hint no: the answer is NOT the refusal. Item 7: only 0, 2 and 3 count as "not
+        # refused"; 126 and 127 are errors and fail.
+        HINT=$(set_hint false)
+        echo "polkit: LockedHint after set-false = '$HINT'"
+        [ "$HINT" = no ] || fail "polkit: the hint read-back after set-false is '$HINT', expected no"
+        for a in reboot power-off suspend; do
+            triple=$(proc_triple "$PID")
+            n=50; ok=0; rc=""
+            while [ "$n" -gt 0 ]; do
+                pkcheck --process "$triple" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
+                rc=$?
+                case $rc in 0|2|3) ok=1; break ;; esac
+                sleep 0.2; n=$((n - 1))
+            done
+            if [ "$ok" = 1 ]; then
+                echo "polkit: hint no, $a is not refused (exit $rc: 0 authorized, 2/3 needs authentication)"
+            elif [ "$rc" = 1 ]; then
+                fail "polkit: hint no, $a was still refused"
+            else
+                fail "polkit: hint no, $a gave an error code ($rc), expected 0, 2 or 3"
+            fi
+        done
+        # The status rule (item 8): the runner has no taos-status account, so this part
+        # makes one (a system account, no login), starts a sleep as it, and checks that
+        # reboot and manage-units are refused for that process. With the rule taken away
+        # again, reboot is NOT refused: its default for an account without a session is
+        # auth_admin_keep (allow_inactive), so pkcheck without an agent answers 2 (needs
+        # authentication), not 1. That is told apart from the refusal here. The old
+        # list-sessions control is gone: it is not a real action and its result was never
+        # checked.
+        useradd --system --no-create-home --shell /usr/sbin/nologin taos-status || fail "polkit: cannot create the taos-status account"
+        if id taos-status >/dev/null 2>&1; then
+            runuser -u taos-status -- setsid sleep 98766 </dev/null >/dev/null 2>&1 &
+            STATUS_PID=""
+            n=50
+            while [ "$n" -gt 0 ]; do
+                for d in /proc/[0-9]*/cmdline; do
+                    cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+                    [ "${cl% }" = "sleep 98766" ] || continue
+                    u=$(stat -c %u "$d" 2>/dev/null) || u=""
+                    su=$(id -u taos-status 2>/dev/null) || su=""
+                    if [ -n "$su" ] && [ "$u" = "$su" ]; then
+                        STATUS_PID=${d#/proc/}; STATUS_PID=${STATUS_PID%/cmdline}
+                        break
+                    fi
+                done
+                [ -n "$STATUS_PID" ] && break
+                sleep 0.2; n=$((n - 1))
+            done
+            if [ -z "$STATUS_PID" ]; then
+                fail "polkit: no taos-status process could be started"
+            else
+                STRIPLE=$(proc_triple "$STATUS_PID")
+                # reboot refused by the status rule (exit 1).
+                n=50; rc=""
                 while [ "$n" -gt 0 ]; do
-                    pkcheck --process "$PID" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
+                    pkcheck --process "$STRIPLE" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
                     rc=$?
-                    if [ "$rc" != 1 ]; then ok=1; break; fi
+                    [ "$rc" = 1 ] && break
                     sleep 0.2; n=$((n - 1))
                 done
-                if [ "$ok" = 1 ]; then
-                    echo "polkit: hint no, $a is not refused (exit $rc: 0 authorized, 2/3 needs authentication)"
-                else
-                    fail "polkit: hint no, $a was still refused"
-                fi
-            done
-            # The status rule: a process of taos-status, reboot and manage-units refused.
-            # taos-status is a display-only account; the rule refuses its power and unit
-            # actions. One control that is NOT refused by our rule (list-sessions, a
-            # read-only action the rule does not touch).
-            if id taos-status >/dev/null 2>&1; then
-                STATUS_PID=$(pgrep -u taos-status -n 2>/dev/null) || STATUS_PID=""
-                if [ -n "$STATUS_PID" ]; then
-                    for a in reboot; do
-                        pkcheck --process "$STATUS_PID" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
-                        rc=$?
-                        [ "$rc" = 1 ] && echo "polkit: taos-status, $a is refused (exit 1)" || fail "polkit: taos-status, $a was NOT refused"
-                    done
-                    pkcheck --process "$STATUS_PID" --action-id org.freedesktop.systemd1.manage-units >/dev/null 2>&1
+                [ "$rc" = 1 ] && echo "polkit: taos-status, reboot is refused (exit 1)" || fail "polkit: taos-status, reboot was NOT refused (exit $rc)"
+                # manage-units refused by the status rule (exit 1).
+                n=50; rc=""
+                while [ "$n" -gt 0 ]; do
+                    pkcheck --process "$STRIPLE" --action-id org.freedesktop.systemd1.manage-units >/dev/null 2>&1
                     rc=$?
-                    [ "$rc" = 1 ] && echo "polkit: taos-status, manage-units is refused (exit 1)" || fail "polkit: taos-status, manage-units was NOT refused"
-                    # Control: an action our rule does not handle is not refused by it.
-                    pkcheck --process "$STATUS_PID" --action-id org.freedesktop.login1.list-sessions >/dev/null 2>&1
+                    [ "$rc" = 1 ] && break
+                    sleep 0.2; n=$((n - 1))
+                done
+                [ "$rc" = 1 ] && echo "polkit: taos-status, manage-units is refused (exit 1)" || fail "polkit: taos-status, manage-units was NOT refused (exit $rc)"
+                # CONTROL: with the status rule taken away, reboot is not refused.
+                mv "$polkit_status_rule" "$polkit_status_rule.off"
+                n=50; ctrl_ok=0; rc=""
+                while [ "$n" -gt 0 ]; do
+                    pkcheck --process "$STRIPLE" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
                     rc=$?
-                    echo "polkit: taos-status control, list-sessions exit $rc (not refused by our rule)"
-                else
-                    echo "polkit: no taos-status process running; the status-rule proof is SKIPPED"
-                fi
-            else
-                echo "polkit: no taos-status account here; the status-rule proof is SKIPPED"
+                    case $rc in 0|2|3) ctrl_ok=1; break ;; esac
+                    sleep 0.2; n=$((n - 1))
+                done
+                mv "$polkit_status_rule.off" "$polkit_status_rule"
+                case $rc in
+                    0|2|3) echo "polkit: taos-status control: with the status rule removed, reboot is not refused (exit $rc)" ;;
+                    1) fail "polkit: taos-status control: the status rule was removed but reboot was still refused; the check proves nothing" ;;
+                    *) fail "polkit: taos-status control: reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+                esac
+                # Stop the status stand-in's sleep so the machine is clean.
+                kill "$STATUS_PID" 2>/dev/null || true
             fi
-            # Leave the hint as it was and stop the session.
-            set_hint false >/dev/null 2>&1 || true
         fi
+        # Leave the hint as it was and stop the session.
+        set_hint false >/dev/null 2>&1 || true
     fi
-    systemctl stop taos-mobile.service 2>/dev/null || true
-    reset
 fi
+systemctl stop taos-mobile.service 2>/dev/null || true
+reset
+P6_DONE=1
 
 [ "$bad" = 0 ] || { journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -60; exit 1; }
 echo "session start: ok"
