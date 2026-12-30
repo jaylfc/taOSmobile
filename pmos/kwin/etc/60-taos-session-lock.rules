@@ -1,0 +1,174 @@
+// While the phone's own session is LOCKED, the power actions (reboot, power off,
+// suspend, hibernate, halt, and their -multiple-sessions and -ignore-inhibit
+// variants) and the four set-reboot-* actions are refused for that session. After
+// the PIN the session is unlocked (LockedHint no) and the default stands. This
+// closes the glass: a program that already runs inside the session can change its
+// own LockedHint, so this is not a defence against a hostile program in the session.
+//
+// The question goes to logind: loginctl show-session <id> -p LockedHint --value,
+// run through polkit.spawn with its full path and never a shell. The session id
+// is checked against ^[A-Za-z0-9]+$ first. Only the exact answer no lets the
+// default stand (NOT_HANDLED); yes, an empty answer or an error all mean NO.
+// With NO session id (a launcher-started process lives under user@UID.service,
+// not in the login session) the account's OWN seat0 sessions decide, not the
+// Display session: show-user -p Sessions, then show-session -p Seat -p
+// LockedHint per id, parsed by key. The default stands only when at least one
+// session is on seat0 AND every seat0 session says no; no seat0 session, an
+// error, an odd id, a missing or doubled key or more than 16 ids all mean NO.
+// Root and every other account: NOT_HANDLED, the default stands.
+//
+// The phone's session account is the one taos-mobile.service runs as. The repo
+// file holds a placeholder for it; install-native-session.sh substitutes the real
+// account name (validated against the unit's User=) before putting. An installed
+// file that still holds the placeholder is impossible: the installer refuses.
+polkit.addRule(function(action, subject) {
+    var id = action.id;
+    var prefix = "org.freedesktop.login1.";
+    if (id.indexOf(prefix) !== 0) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var suffix = id.slice(prefix.length);
+    var isPower = suffix === "reboot" || suffix === "power-off" ||
+                  suffix === "suspend" || suffix === "hibernate" ||
+                  suffix === "halt" ||
+                  suffix === "reboot-multiple-sessions" || suffix === "power-off-multiple-sessions" ||
+                  suffix === "suspend-multiple-sessions" || suffix === "hibernate-multiple-sessions" ||
+                  suffix === "halt-multiple-sessions" ||
+                  suffix === "reboot-ignore-inhibit" || suffix === "power-off-ignore-inhibit" ||
+                  suffix === "suspend-ignore-inhibit" || suffix === "hibernate-ignore-inhibit" ||
+                  suffix === "halt-ignore-inhibit" ||
+                  suffix === "set-reboot-parameter" || suffix === "set-reboot-to-firmware-setup" ||
+                  suffix === "set-reboot-to-boot-loader-menu" || suffix === "set-reboot-to-boot-loader-entry";
+    if (!isPower) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    // ONLY the phone's session account. Everyone else, including root and the
+    // kiosk's service account taos, keeps the default.
+    if (subject.user !== "USER_NAME") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    // The session id: subject.session is the session object, or the id itself.
+    var sess = subject.session;
+    var sid = null;
+    if (typeof sess === "string") {
+        sid = sess;
+    } else if (sess && typeof sess === "object" && typeof sess.id === "string") {
+        sid = sess.id;
+    }
+    if (sid === null || sid === "") {
+        // Empty session (e.g. systemd-run --user --scope). Resolve the account's
+        // seat0 sessions instead of refusing immediately.
+        var userSessions;
+        try {
+            userSessions = polkit.spawn(["/usr/bin/loginctl", "show-user", "USER_NAME",
+                                         "-p", "Sessions", "--value"]);
+        } catch (e) {
+            return polkit.Result.NO;
+        }
+        if (userSessions === null || userSessions === undefined) {
+            return polkit.Result.NO;
+        }
+        var sessionList = String(userSessions).replace(/^\s+|\s+$/g, "");
+        if (sessionList === "") {
+            return polkit.Result.NO;
+        }
+        var ids = sessionList.split(/\s+/).filter(function (s) { return s.length > 0; });
+        if (ids.length === 0) {
+            return polkit.Result.NO;
+        }
+        if (ids.length > 16) {
+            return polkit.Result.NO;
+        }
+        var seat0Found = false;
+        var allUnlocked = true;
+        for (var i = 0; i < ids.length; i++) {
+            var id = ids[i];
+            if (!/^[A-Za-z0-9]+$/.test(id)) {
+                return polkit.Result.NO;
+            }
+            var info;
+            try {
+                info = polkit.spawn(["/usr/bin/loginctl", "show-session", id,
+                                     "-p", "Seat", "-p", "LockedHint"]);
+            } catch (e) {
+                return polkit.Result.NO;
+            }
+            if (info === null || info === undefined) {
+                return polkit.Result.NO;
+            }
+            var text = info;
+            if (Object.prototype.toString.call(info) === "[object Array]") {
+                text = info.join("\n");
+            }
+            text = String(text);
+            var seat = null;
+            var lockedHint = null;
+            var seatCount = 0;
+            var hintCount = 0;
+            var lines = text.split("\n");
+            for (var j = 0; j < lines.length; j++) {
+                var line = lines[j];
+                var eq = line.indexOf("=");
+                if (eq < 0) continue;
+                var key = line.slice(0, eq);
+                var val = line.slice(eq + 1);
+                if (key === "Seat") {
+                    if (seat !== null) return polkit.Result.NO;
+                    seat = val;
+                    seatCount++;
+                } else if (key === "LockedHint") {
+                    if (lockedHint !== null) return polkit.Result.NO;
+                    lockedHint = val;
+                    hintCount++;
+                }
+            }
+            if (seatCount !== 1 || hintCount !== 1) {
+                return polkit.Result.NO;
+            }
+            if (seat === "seat0") {
+                seat0Found = true;
+                if (lockedHint !== "no") {
+                    allUnlocked = false;
+                }
+            }
+        }
+        if (!seat0Found) {
+            return polkit.Result.NO;
+        }
+        if (allUnlocked) {
+            return polkit.Result.NOT_HANDLED;
+        }
+        return polkit.Result.NO;
+    }
+    // The id must be safe to hand to loginctl: alphanumerics only.
+    if (!/^[A-Za-z0-9]+$/.test(sid)) {
+        return polkit.Result.NO;
+    }
+    var out;
+    try {
+        out = polkit.spawn(["/usr/bin/loginctl", "show-session", sid,
+                            "-p", "LockedHint", "--value"]);
+    } catch (e) {
+        return polkit.Result.NO;
+    }
+    if (out === null || out === undefined) {
+        return polkit.Result.NO;
+    }
+    // polkit.spawn may answer with a string or with an array of lines; take the
+    // first non-empty line.
+    var text = out;
+    if (Object.prototype.toString.call(out) === "[object Array]") {
+        text = "";
+        for (var i = 0; i < out.length; i++) {
+            if (typeof out[i] === "string" && out[i].length > 0) {
+                text = out[i];
+                break;
+            }
+        }
+    }
+    text = String(text).replace(/^\s+|\s+$/g, "");
+    if (text === "no") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    return polkit.Result.NO;
+});
