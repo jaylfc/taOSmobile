@@ -283,7 +283,8 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
   session opens as type tty, the same rank as an ssh login, and logind keeps the older one on a tie, so with ssh open
   first the Display session can be the ssh one and its `no` would unlock a locked phone. The default stands only when
   at least one session is on seat0 AND every seat0 session says `no`; no seat0 session, an error, an odd id, a missing
-  or doubled key, or more than 16 ids all mean NO. It fires ONLY for the phone's session account, the one
+  or doubled key, or more than 16 ids all mean NO. A process in an ssh login keeps the system's default, which asks
+  for the password; the rule closes the phone's own screen. It fires ONLY for the phone's session account, the one
   `taos-mobile.service` runs as; the repo file holds the
   placeholder `USER_NAME` and `install-native-session.sh` substitutes the real account name, checked by
   `valid_polkit_name` (first character a-z or `_`, every character a-z, 0-9, `_` or `-`, at most 32, under
