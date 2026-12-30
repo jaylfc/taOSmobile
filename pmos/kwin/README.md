@@ -275,8 +275,8 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
 * `60-taos-session-lock.rules` refuses the same actions for the phone's own session while it is LOCKED, and lets
   the default stand after the PIN. It asks logind through `polkit.spawn` for the session's LockedHint
   (`loginctl show-session <id> -p LockedHint --value`, full path, session id checked against `^[A-Za-z0-9]+$` first).
-  Only the exact answer `no` lets the default stand; `yes`, an empty answer, an error or a missing session id all mean
-  NO. A process the launcher starts through `systemd-run --user --scope` lives under `user@UID.service`, not in the
+  Only the exact answer `no` lets the default stand; `yes`, an empty answer or an error
+  mean NO. A process the launcher starts through `systemd-run --user --scope` lives under `user@UID.service`, not in the
   login session, so polkit gives it an empty `subject.session`; the rule then asks logind for the account's OWN seat0
   session (`loginctl show-user <name> -p Sessions --value`, then `show-session <id> -p Seat -p LockedHint` per id,
   parsed by key) and uses its LockedHint. It is the seat0 session that decides, NOT the Display session: the phone's

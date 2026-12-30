@@ -339,8 +339,39 @@ polkit_status_rule=$polkit_rules_dir/40-taos-status.rules
 polkit_lock_rule=$polkit_rules_dir/60-taos-session-lock.rules
 P6_OURS=""
 P6_DONE=""
+# Round 4 point 7: the two extra systemd-run units part 6 starts (the user-scope
+# proof, taos-p6-userscope, and the seatless stand-in, taos-p6-ssh) are tracked here
+# and stopped by the EXIT trap, so a guard_session exit leaves nothing behind.
+P6_SCOPES=""
 p6_cleanup() {
     [ -n "${P6_OURS:-}" ] || return 0
+    # Round 4 point 7: stop the two extra units FIRST, while the account's user
+    # manager and bus are still up. taos-p6-ssh is a SYSTEM unit (systemd-run
+    # without --user), taos-p6-userscope.scope is a USER unit; a leftover process
+    # is killed by pid below as a backstop.
+    for u in $P6_SCOPES; do
+        case $u in
+            taos-p6-userscope.scope)
+                [ -n "${ACCOUNT:-}" ] || continue
+                runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 \
+                    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
+                    systemctl --user stop "$u" >/dev/null 2>&1 || true
+                ;;
+            *)
+                systemctl stop "$u" >/dev/null 2>&1 || true
+                ;;
+        esac
+    done
+    for c in 98767 98769; do
+        for d in /proc/[0-9]*/cmdline; do
+            cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+            [ "${cl% }" = "sleep $c" ] || continue
+            u=$(stat -c %u "$d" 2>/dev/null) || u=""
+            [ "$u" = 10000 ] || continue
+            pid=${d#/proc/}; pid=${pid%/cmdline}
+            kill "$pid" 2>/dev/null
+        done
+    done
     # Stop the status stand-in's sleep first, while its uid still resolves.
     su=$(id -u taos-status 2>/dev/null) || su=""
     if [ -n "$su" ]; then
@@ -392,7 +423,8 @@ session_alive() {
 guard_session() {
     session_alive && return 0
     fail "polkit: the session ended during part 6"
-    P6_DONE=1
+    # Round 4 point 7: do NOT set P6_DONE here. An early end is exactly what the
+    # EXIT-trap warning is for; setting P6_DONE would silence a real warning.
     exit 1
 }
 
@@ -449,6 +481,31 @@ if grep -q '"USER_NAME"' "$polkit_lock_rule"; then
 fi
 chmod 644 "$polkit_status_rule" "$polkit_lock_rule"
 P6_OURS="$polkit_status_rule $polkit_lock_rule"
+
+# Round 4 point 2: the seatless stand-in for the ssh case, opened BEFORE the phone
+# session. `login -f` cannot do this (it takes no command and wants a terminal), so a
+# systemd-run scope with PAMName=login and no TTYPath registers a pam_systemd session
+# for the account with NO seat, which is what an ssh login looks like to logind. Its
+# session is found below by GetSessionByPID of the sleep, and it must be the Display
+# session for the ssh case to tell the seat0 session apart from a seatless one.
+SSHSESS=""
+SSHPID=""
+echo "polkit: ssh case: starting the seatless stand-in (taos-p6-ssh) before the session"
+systemd-run --unit=taos-p6-ssh -p "User=$ACCOUNT" -p PAMName=login \
+    -E XDG_SESSION_TYPE=tty -E XDG_SESSION_CLASS=user \
+    sleep 98769 >/dev/null 2>&1
+P6_SCOPES="taos-p6-ssh"
+n=50
+while [ "$n" -gt 0 ]; do
+    for d in /proc/[0-9]*/cmdline; do
+        cl=$( { tr '\0' ' ' <"$d"; } 2>/dev/null) || continue
+        [ "${cl% }" = "sleep 98769" ] || continue
+        u=$(stat -c %u "$d" 2>/dev/null) || u=""
+        [ "$u" = 10000 ] && { SSHPID=${d#/proc/}; SSHPID=${SSHPID%/cmdline}; break; }
+    done
+    [ -n "$SSHPID" ] && break
+    sleep 0.2; n=$((n - 1))
+done
 
 # Start the session and find a process in it (the session's own child).
 # BUILD 6a (msg 17842): start part 6 in `mode ready`, not `mode hangs`. In hangs the
@@ -633,6 +690,7 @@ else
         guard_session
         echo "polkit: user scope: starting a systemd-run --user --scope process as $ACCOUNT"
         UPID=""
+        UPSTART=""
         # The user manager of uid 10000 must be up for systemd-run --user to connect.
         systemctl start "user@10000.service" >/dev/null 2>&1 || true
         n=25
@@ -667,6 +725,12 @@ else
                 *)
                     echo "polkit: user scope: pid $UPID is outside the session (GetSessionByPID gave '$usess')"
                     UTRIPLE=$(proc_triple "$UPID")
+                    # Round 4 point 1: remember the scope process's start time and unit so
+                    # the ssh case can ask about THIS process (UTRIPLE), confirm it is still
+                    # the same process before asking, and let the EXIT trap stop it. It stays
+                    # alive through the ssh case and is stopped only after it.
+                    UPSTART=$(proc_start "$UPID")
+                    P6_SCOPES="$P6_SCOPES taos-p6-userscope.scope"
                     # hint no: reboot and power-off are NOT refused (0, 2 or 3).
                     HINT=$(set_hint false)
                     [ "$HINT" = no ] || fail "polkit: user scope: the hint read-back after set-false is '$HINT', expected no"
@@ -697,77 +761,107 @@ else
                     set_hint false >/dev/null 2>&1 || true
                     ;;
             esac
-            # Stop the scope process so the machine is clean.
+        fi
+        # Round 4 (msg 17850), the ssh case, rebuilt. The old version asked polkit
+        # about $PID, a process INSIDE the phone session, so the seat0 lookup was never
+        # used and a Display-based rule would have passed too: it proved nothing. The
+        # stand-in login (taos-p6-ssh, started before the session) is seatless and is
+        # the Display session; the question now goes to the USER-SCOPE process
+        # (UTRIPLE), which has an empty session and so forces the seat0 lookup. With
+        # the phone's seat0 session locked, reboot must be refused for UTRIPLE even
+        # though the Display session says no.
+        guard_session
+        if [ -z "$SSHPID" ]; then
+            fail "polkit: ssh case: the seatless stand-in (taos-p6-ssh) never started"
+        else
+            # The stand-in's session comes from GetSessionByPID of its sleep, as the
+            # owner's recipe says. Its object path is used AS IT IS, never rebuilt.
+            SSHOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+                org.freedesktop.login1.Manager GetSessionByPID u "$SSHPID" 2>/dev/null | tr -d '"' | awk '{print $2}') || SSHOBJ=""
+            case $SSHOBJ in
+                /org/freedesktop/login1/session/*) ;;
+                *) SSHOBJ="" ;;
+            esac
+            SSHSESS=""
+            if [ -n "$SSHOBJ" ]; then
+                SSHSESS=$(busctl get-property org.freedesktop.login1 "$SSHOBJ" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}') || SSHSESS=""
+            fi
+            if [ -z "$SSHSESS" ]; then
+                fail "polkit: ssh case is not set up: the stand-in process $SSHPID has no session of its own"
+            else
+                # hint no on the seatless session, set explicitly and read back.
+                busctl call org.freedesktop.login1 "$SSHOBJ" \
+                    org.freedesktop.login1.Session SetLockedHint b false >/dev/null 2>&1 || true
+                SSHSEAT=$(loginctl show-session "$SSHSESS" -p Seat --value 2>/dev/null) || SSHSEAT=x
+                n=25; SSHHINT=""
+                while [ "$n" -gt 0 ]; do
+                    SSHHINT=$(loginctl show-session "$SSHSESS" -p LockedHint --value 2>/dev/null) || SSHHINT=""
+                    [ "$SSHHINT" = no ] && break
+                    sleep 0.2; n=$((n - 1))
+                done
+                SSHDISP=$(loginctl show-user "$ACCOUNT" -p Display --value 2>/dev/null) || SSHDISP=""
+                echo "polkit: ssh case: seatless session $SSHSESS (Seat='$SSHSEAT', LockedHint='$SSHHINT'), Display is '$SSHDISP'"
+                if [ -n "$SSHSEAT" ] || [ "$SSHHINT" != no ] || [ "$SSHDISP" != "$SSHSESS" ]; then
+                    # The check cannot tell the two sessions apart unless the stand-in
+                    # is the Display session and says no: fail, do not prove nothing.
+                    fail "polkit: ssh case is not set up: Seat='$SSHSEAT' (want empty), LockedHint='$SSHHINT' (want no), Display='$SSHDISP' (want '$SSHSESS')"
+                else
+                    # Round 4 point 1: the question goes to the user-scope process, and
+                    # only after confirming it is still the same process.
+                    guard_session
+                    if [ -z "$UPID" ] || [ -z "$UPSTART" ] || [ "$(proc_start "$UPID")" != "$UPSTART" ]; then
+                        fail "polkit: ssh case: the user-scope process is gone or was replaced; the question cannot be asked"
+                    else
+                        # phone hint yes: the user-scope reboot IS refused (the seat0
+                        # session is locked; the Display session's no must not win).
+                        HINT=$(set_hint true)
+                        [ "$HINT" = yes ] || fail "polkit: ssh case: the seat0 hint read-back after set-true is '$HINT', expected yes"
+                        UTRI=$(proc_triple "$UPID")
+                        [ -n "$UTRI" ] || fail "polkit: ssh case: cannot read the user-scope process triple for $UPID"
+                        n=50; rc=""
+                        while [ "$n" -gt 0 ]; do
+                            pkcheck --process "$UTRI" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
+                            rc=$?
+                            [ "$rc" = 1 ] && break
+                            sleep 0.2; n=$((n - 1))
+                        done
+                        case $rc in
+                            1) echo "polkit: ssh case: user-scope reboot is refused although the seatless Display session says no (the seat0 session decides)" ;;
+                            0|2|3) fail "polkit: ssh case: user-scope reboot was NOT refused although the seat0 session is locked; the seatless session decided" ;;
+                            *) fail "polkit: ssh case: user-scope reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+                        esac
+                        # phone hint no: the user-scope reboot is NOT refused.
+                        guard_session
+                        HINT=$(set_hint false)
+                        [ "$HINT" = no ] || fail "polkit: ssh case: the seat0 hint read-back after set-false is '$HINT', expected no"
+                        UTRI=$(proc_triple "$UPID")
+                        [ -n "$UTRI" ] || fail "polkit: ssh case: cannot read the user-scope process triple for $UPID"
+                        n=50; ok=0; rc=""
+                        while [ "$n" -gt 0 ]; do
+                            pkcheck --process "$UTRI" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
+                            rc=$?
+                            case $rc in 0|2|3) ok=1; break ;; esac
+                            sleep 0.2; n=$((n - 1))
+                        done
+                        case $rc in
+                            0|2|3) echo "polkit: ssh case: user-scope reboot is not refused when the seat0 session is unlocked (exit $rc)" ;;
+                            1) fail "polkit: ssh case: user-scope reboot was still refused although the seat0 session is unlocked" ;;
+                            *) fail "polkit: ssh case: user-scope reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+                        esac
+                        set_hint false >/dev/null 2>&1 || true
+                    fi
+                fi
+            fi
+        fi
+        # Round 4 point 1: the user-scope process is stopped only AFTER the ssh case.
+        if [ -n "$UPID" ]; then
             kill "$UPID" 2>/dev/null || true
             runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
                 systemctl --user stop taos-p6-userscope.scope >/dev/null 2>&1 || true
         fi
-        # BUILD 3 (msg 17842), the ssh case. The phone's session opens as type tty, the
-        # same rank as an ssh login, and logind keeps the OLDER one on a tie
-        # (user_elect_display), so the Display session can be an ssh login. The rule must
-        # NOT use Display: it asks for the seat0 session. Here a second login of the same
-        # account WITHOUT a seat is opened first, its hint set to no, and the phone's
-        # (seat0) session hint set to yes. reboot must be refused: the seat0 session is
-        # locked, whatever the seatless session says.
-        guard_session
-        echo "polkit: ssh case: opening a second, seatless login of $ACCOUNT"
-        SSHSESS=""
-        # A seatless login: `login -f` runs the PAM session stack (pam_systemd) for the
-        # account without a seat, which is what an ssh login looks like to logind. The
-        # no-op command makes the session non-interactive; pam_systemd registers it either
-        # way, and it is found by its missing Seat and terminated below.
-        login -f "$ACCOUNT" /bin/true </dev/null >/dev/null 2>&1 &
-        n=50
-        while [ "$n" -gt 0 ]; do
-            for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
-                su=$(loginctl show-session "$s" -p User --value 2>/dev/null) || continue
-                [ "$su" = "$ACCOUNT" ] || continue
-                seat=$(loginctl show-session "$s" -p Seat --value 2>/dev/null) || seat=""
-                [ -z "$seat" ] && { SSHSESS=$s; break; }
-            done
-            [ -n "$SSHSESS" ] && break
-            sleep 0.2; n=$((n - 1))
-        done
-        if [ -z "$SSHSESS" ]; then
-            fail "polkit: ssh case: no seatless session of $ACCOUNT appeared"
-        else
-            echo "polkit: ssh case: seatless session $SSHSESS; Display is '$(loginctl show-user "$ACCOUNT" -p Display --value 2>/dev/null)'"
-            # hint no on the seatless session, yes on the phone's seat0 session. The
-            # session's object path is resolved from logind (ListSessions, match on the
-            # Id property), NEVER built as "_3$id": the escape is logind's own and is not
-            # universal (item 5, round 2).
-            SSHOBJ=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
-                org.freedesktop.login1.Manager ListSessions 2>/dev/null | tr -d '"' | tr ' ' '\n' | \
-                grep '/org/freedesktop/login1/session/' | while read -r p; do
-                    sid=$(busctl get-property org.freedesktop.login1 "$p" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}')
-                    [ "$sid" = "$SSHSESS" ] && { echo "$p"; break; }
-                done) || SSHOBJ=""
-            if [ -z "$SSHOBJ" ]; then
-                fail "polkit: ssh case: cannot resolve the object path of session $SSHSESS"
-            else
-                busctl call org.freedesktop.login1 "$SSHOBJ" \
-                    org.freedesktop.login1.Session SetLockedHint b false >/dev/null 2>&1 || true
-            fi
-            HINT=$(set_hint true)
-            [ "$HINT" = yes ] || fail "polkit: ssh case: the seat0 hint read-back after set-true is '$HINT', expected yes"
-            # reboot must be refused: the seat0 session is locked.
-            n=50; refused=0; rc=""
-            while [ "$n" -gt 0 ]; do
-                triple=$(proc_triple "$PID")
-                pkcheck --process "$triple" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
-                rc=$?
-                [ "$rc" = 1 ] && { refused=1; break; }
-                sleep 0.2; n=$((n - 1))
-            done
-            case $rc in
-                1) echo "polkit: ssh case: reboot is refused although the seatless session says no (the seat0 session decides)" ;;
-                0|2|3) fail "polkit: ssh case: reboot was NOT refused although the seat0 session is locked; the seatless session decided" ;;
-                *) fail "polkit: ssh case: reboot gave an error code ($rc), expected 0, 2 or 3" ;;
-            esac
-            set_hint false >/dev/null 2>&1 || true
-            # Clean the seatless login up.
-            loginctl terminate-session "$SSHSESS" >/dev/null 2>&1 || true
-        fi
+        # Clean the seatless stand-in up too (the EXIT trap covers both as a backstop).
+        [ -n "$SSHSESS" ] && loginctl terminate-session "$SSHSESS" >/dev/null 2>&1 || true
+        systemctl stop taos-p6-ssh >/dev/null 2>&1 || true
         # The status rule (item 8): the runner has no taos-status account, so this part
         # makes one (a system account, no login), starts a sleep as it, and checks that
         # reboot and manage-units are refused for that process. With the rule taken away

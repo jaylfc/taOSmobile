@@ -8,8 +8,14 @@
 // The question goes to logind: loginctl show-session <id> -p LockedHint --value,
 // run through polkit.spawn with its full path and never a shell. The session id
 // is checked against ^[A-Za-z0-9]+$ first. Only the exact answer no lets the
-// default stand (NOT_HANDLED); yes, an empty answer, an error or a missing session
-// id all mean NO. Root and every other account: NOT_HANDLED, the default stands.
+// default stand (NOT_HANDLED); yes, an empty answer or an error all mean NO.
+// With NO session id (a launcher-started process lives under user@UID.service,
+// not in the login session) the account's OWN seat0 sessions decide, not the
+// Display session: show-user -p Sessions, then show-session -p Seat -p
+// LockedHint per id, parsed by key. The default stands only when at least one
+// session is on seat0 AND every seat0 session says no; no seat0 session, an
+// error, an odd id, a missing or doubled key or more than 16 ids all mean NO.
+// Root and every other account: NOT_HANDLED, the default stands.
 //
 // The phone's session account is the one taos-mobile.service runs as. The repo
 // file holds a placeholder for it; install-native-session.sh substitutes the real

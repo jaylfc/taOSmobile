@@ -37,14 +37,33 @@ var rules = [];
 var spawnAnswer = null;
 var spawnAnswers = null;
 var spawnThrows = false;
+var spawnThrowAt = 0;
 var spawnCalls = 0;
+var spawnArgs = [];
+var spawnExhausted = false;
+var SPAWN_EXHAUSTED = "SPAWN_ANSWERS_EXHAUSTED";
 var polkit = {
     Result: { YES: "yes", NO: "no", NOT_HANDLED: "not-handled" },
     addRule: function (fn) { rules.push(fn); },
     spawn: function (argv) {
         spawnCalls++;
+        spawnArgs.push(argv);
         if (spawnThrows) { throw new Error("spawn failed"); }
+        // Round 4 point 5: throw on one chosen call (1-based) so a test can make a
+        // single show-session fail while the others answer.
+        if (spawnThrowAt >= 1 && spawnCalls === spawnThrowAt) {
+            throw new Error("spawn failed at call " + spawnCalls);
+        }
         if (spawnAnswers !== null) {
+            // Round 4 point 4: when the answer list runs out this throws a MARKED
+            // error instead of handing back undefined. The old undefined made the
+            // rule answer NO, so a refusal test could pass on a list that was
+            // simply too short. The flag below is what fails the case for sure;
+            // the rule's own try/catch would otherwise swallow the throw.
+            if (spawnCalls > spawnAnswers.length) {
+                spawnExhausted = true;
+                throw new Error(SPAWN_EXHAUSTED);
+            }
             return spawnAnswers[spawnCalls - 1];
         }
         return spawnAnswer;
@@ -62,7 +81,10 @@ for (var c = 0; c < cases.length; c++) {
     spawnAnswer = t.spawnAnswer !== undefined ? t.spawnAnswer : null;
     spawnAnswers = t.spawnAnswers !== undefined ? t.spawnAnswers : null;
     spawnThrows = t.spawnThrows === true;
+    spawnThrowAt = t.spawnThrowAt !== undefined ? t.spawnThrowAt : 0;
     spawnCalls = 0;
+    spawnArgs = [];
+    spawnExhausted = false;
     var answer = "not-handled";
     var action = {
         id: t.action,
@@ -72,7 +94,8 @@ for (var c = 0; c < cases.length; c++) {
         var res = rules[r](action, t.subject);
         if (res !== "not-handled") { answer = res; break; }
     }
-    out.push({ action: t.action, subject: t.subject, answer: answer, spawnCalls: spawnCalls });
+    out.push({ action: t.action, subject: t.subject, answer: answer,
+               spawnCalls: spawnCalls, spawnArgs: spawnArgs, exhausted: spawnExhausted });
 }
 process.stdout.write(JSON.stringify(out) + "\n");
 """
@@ -106,16 +129,30 @@ def run_rules(cases: list[dict], rules: list[Path], tmp_path, substitute: dict |
             capture_output=True, text=True, timeout=15,
         )
         assert proc.returncode == 0, f"node failed: {proc.stderr}"
-        return json.loads(proc.stdout.strip())
+        results = json.loads(proc.stdout.strip())
+        # Round 4 point 4: a case whose spawn answer list ran out FAILS here. The
+        # rule wraps every spawn in try/catch, so the marked throw alone would be
+        # swallowed and read as NO; this flag is what makes a too-short list a
+        # failed test instead of a passing refusal.
+        for r in results:
+            assert not r.get("exhausted"), (
+                f"{r['action']}: the case's spawn answer list ran out after "
+                f"{r['spawnCalls']} call(s); the rule asked for an answer the case "
+                f"does not provide")
+        return results
     finally:
         Path(harness_path).unlink(missing_ok=True)
 
 
 def case(action: str, subject: dict, unit=None, spawn_answer=None, spawn_throws=False,
-         spawn_answers=None) -> dict:
-    return {"action": action, "subject": subject, "unit": unit,
-            "spawnAnswer": spawn_answer, "spawnThrows": spawn_throws,
-            "spawnAnswers": spawn_answers}
+         spawn_answers=None, spawn_throw_at=None) -> dict:
+    c = {"action": action, "subject": subject, "unit": unit,
+         "spawnAnswer": spawn_answer, "spawnThrows": spawn_throws,
+         "spawnAnswers": spawn_answers}
+    if spawn_throw_at is not None:
+        # Round 4 point 5: the Nth (1-based) spawn call throws, the others answer.
+        c["spawnThrowAt"] = spawn_throw_at
+    return c
 
 
 # The power action ids the card names: reboot, power-off, suspend, hibernate and
@@ -316,6 +353,7 @@ def test_lock_rule_control_inhibit_block_sleep_is_not_handled(tmp_path):
                   {"user": PHONE_USER, "session": {"id": "1"}}, spawn_answer="yes")]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "not-handled", f"{r['action']}: expected not-handled, got {r['answer']}"
+        assert r["spawnCalls"] == 0, f"{r['action']}: spawn was called ({r['spawnCalls']} times), expected 0"
 
 
 # ---- round 3 (msg 17842 BUILD 1-2): empty subject.session -> seat0 resolution ----
@@ -334,11 +372,23 @@ SEAT0_NO = "Seat=seat0\nLockedHint=no"
 SEAT0_YES = "Seat=seat0\nLockedHint=yes"
 SSH_NO = "Seat=\nLockedHint=no"
 
+# Round 4 point 4: the exact spawn argv sequence the empty-session path must make,
+# so a test pins WHAT was asked and not only HOW MANY times. The first call is
+# show-user with the account's name; then one show-session per id, for Seat and
+# LockedHint. `ids` are the ids that actually reach a show-session call (an id the
+# rule refuses before that, an odd one, gets no call).
+def _expected_seat0_argv(ids):
+    argv = [["/usr/bin/loginctl", "show-user", PHONE_USER, "-p", "Sessions", "--value"]]
+    for sid in ids:
+        argv.append(["/usr/bin/loginctl", "show-session", sid, "-p", "Seat", "-p", "LockedHint"])
+    return argv
+
 
 def _empty_session_case(action="org.freedesktop.login1.reboot", spawn_answers=None,
-                        spawn_throws=False):
+                        spawn_throws=False, spawn_throw_at=None):
     return case(action, {"user": PHONE_USER, "session": ""},
-                spawn_answers=spawn_answers, spawn_throws=spawn_throws)
+                spawn_answers=spawn_answers, spawn_throws=spawn_throws,
+                spawn_throw_at=spawn_throw_at)
 
 
 def test_lock_rule_empty_session_with_seat0_unlocked_is_not_handled(tmp_path):
@@ -346,6 +396,9 @@ def test_lock_rule_empty_session_with_seat0_unlocked_is_not_handled(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224", SEAT0_NO])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "not-handled", f"expected not-handled, got {r['answer']}"
+        # Round 4 point 4: the exact calls, show-user then one show-session for the id.
+        assert r["spawnCalls"] == 2, f"expected 2 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_with_seat0_locked_is_refused(tmp_path):
@@ -353,6 +406,8 @@ def test_lock_rule_empty_session_with_seat0_locked_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224", SEAT0_YES])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 2, f"expected 2 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_ssh_no_plus_seat0_yes_is_refused(tmp_path):
@@ -361,6 +416,8 @@ def test_lock_rule_empty_session_ssh_no_plus_seat0_yes_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["232 224", SSH_NO, SEAT0_YES])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 3, f"expected 3 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["232", "224"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_seat0_yes_plus_ssh_no_is_refused(tmp_path):
@@ -368,6 +425,8 @@ def test_lock_rule_empty_session_seat0_yes_plus_ssh_no_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224 232", SEAT0_YES, SSH_NO])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 3, f"expected 3 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224", "232"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_only_ssh_is_refused(tmp_path):
@@ -375,6 +434,8 @@ def test_lock_rule_empty_session_only_ssh_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["232", SSH_NO])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 2, f"expected 2 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["232"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_two_seat0_one_locked_is_refused(tmp_path):
@@ -382,6 +443,8 @@ def test_lock_rule_empty_session_two_seat0_one_locked_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224 225", SEAT0_NO, SEAT0_YES])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 3, f"expected 3 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224", "225"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_spawn_error_is_refused(tmp_path):
@@ -389,6 +452,8 @@ def test_lock_rule_empty_session_spawn_error_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_throws=True)]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 1, f"expected 1 spawn call, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv([]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_odd_id_is_refused(tmp_path):
@@ -396,6 +461,10 @@ def test_lock_rule_empty_session_odd_id_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["../etc/passwd", SEAT0_NO])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        # Round 4 point 4: the odd id is refused after show-user and BEFORE any
+        # show-session, so exactly one call is made, the show-user one.
+        assert r["spawnCalls"] == 1, f"expected 1 spawn call, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv([]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_seventeen_ids_is_refused(tmp_path):
@@ -404,6 +473,10 @@ def test_lock_rule_empty_session_seventeen_ids_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=[ids])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        # Round 4 point 4: the bound is hit after show-user and before any
+        # show-session, so exactly one call, the show-user one.
+        assert r["spawnCalls"] == 1, f"expected 1 spawn call, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv([]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_missing_key_is_refused(tmp_path):
@@ -411,6 +484,8 @@ def test_lock_rule_empty_session_missing_key_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224", "Seat=seat0"])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 2, f"expected 2 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_doubled_key_is_refused(tmp_path):
@@ -418,6 +493,8 @@ def test_lock_rule_empty_session_doubled_key_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=["224", "Seat=seat0\nLockedHint=no\nLockedHint=yes"])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 2, f"expected 2 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224"]), f"spawn args were {r['spawnArgs']}"
 
 
 def test_lock_rule_empty_session_no_sessions_at_all_is_refused(tmp_path):
@@ -425,3 +502,17 @@ def test_lock_rule_empty_session_no_sessions_at_all_is_refused(tmp_path):
     cases = [_empty_session_case(spawn_answers=[""])]
     for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
         assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 1, f"expected 1 spawn call, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv([]), f"spawn args were {r['spawnArgs']}"
+
+
+def test_lock_rule_empty_session_second_show_session_throws_is_refused(tmp_path):
+    # Round 4 point 5: the SECOND show-session call throws while the first said
+    # seat0 "no". One locked-unknown session must refuse even though the first
+    # session was unlocked: a mid-loop spawn error is fail-closed, never a read
+    # of the answers gathered so far.
+    cases = [_empty_session_case(spawn_answers=["224 225", SEAT0_NO], spawn_throw_at=3)]
+    for r in run_rules(cases, [LOCK_RULE], tmp_path, substitute={"USER_NAME": PHONE_USER}):
+        assert r["answer"] == "no", f"expected no, got {r['answer']}"
+        assert r["spawnCalls"] == 3, f"expected 3 spawn calls, got {r['spawnCalls']}"
+        assert r["spawnArgs"] == _expected_seat0_argv(["224", "225"]), f"spawn args were {r['spawnArgs']}"
