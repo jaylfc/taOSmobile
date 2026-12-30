@@ -728,7 +728,6 @@ def _hanging(tmp_path, monkeypatch, mod):
     p = tmp_path / "hangs"
     p.write_text("#!/bin/sh\nexec sleep 30\n")
     p.chmod(0o755)
-    monkeypatch.setattr(mod, "COMMAND_TIMEOUT", 0.3)
     return str(p)
 
 
@@ -736,15 +735,43 @@ def test_run_command_gives_up_on_a_hanging_command(tmp_path, monkeypatch, capsys
     mod = _load()
     cmd = _hanging(tmp_path, monkeypatch, mod)
     t = time.monotonic()
-    assert mod.run_command([cmd, "--off"]) is False
+    assert mod.run_command([cmd, "--off"], 0.3) is False
     assert time.monotonic() - t < 5
     err = capsys.readouterr().err.splitlines()
     assert len(err) == 1 and "hangs" in err[0]
-    assert mod.run_command(["true"]) is True
+    assert mod.run_command(["true"], 0.3) is True
+
+
+def test_guard_and_menu_hide_have_different_limits(tmp_path, monkeypatch):
+    # Card round 2, point 2: the guard's room is the whole switch (the one lock
+    # limit + one kscreen-doctor call + slack), the menu's hide is the README's
+    # 3 s. run_command must give each its own limit, so a hang in one never
+    # takes the limit of the other.
+    mod = _load()
+    assert mod.GUARD_TIMEOUT == (mod.GUARD_LOCK_WAIT_SECONDS
+                                 + mod.KSCREEN_DOCTOR_TIMEOUT
+                                 + mod.GUARD_SLACK_SECONDS)
+    assert mod.GUARD_TIMEOUT == 3 + 10 + 2
+    assert mod.MENU_HIDE_TIMEOUT == 3
+    seen = []
+    real_run = mod.subprocess.run
+
+    def spy(argv, **kw):
+        seen.append((list(argv), kw.get("timeout")))
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(mod.subprocess, "run", spy)
+    mod.perform(mod.PowerKey(), ("screen", "off"), 1000.0)
+    mod.perform(mod.PowerKey(), ("menu", "hide"), 1000.0)
+    guard_t = [t for a, t in seen if a[0] == mod.SCREEN_GUARD]
+    menu_t = [t for a, t in seen if a[0] == mod.POWER_MENU]
+    assert guard_t == [mod.GUARD_TIMEOUT], guard_t
+    assert menu_t == [mod.MENU_HIDE_TIMEOUT], menu_t
 
 
 def test_a_hanging_screen_guard_does_not_stop_the_key(tmp_path, monkeypatch):
     mod = _load()
+    monkeypatch.setattr(mod, "GUARD_TIMEOUT", 0.3)
     monkeypatch.setattr(mod, "SCREEN_GUARD", _hanging(tmp_path, monkeypatch, mod))
     t = time.monotonic()
     assert mod.perform(mod.PowerKey(), ("screen", "off"), 1000.0) == []
@@ -753,6 +780,7 @@ def test_a_hanging_screen_guard_does_not_stop_the_key(tmp_path, monkeypatch):
 
 def test_a_hanging_menu_hide_does_not_stop_the_key(tmp_path, monkeypatch):
     mod = _load()
+    monkeypatch.setattr(mod, "MENU_HIDE_TIMEOUT", 0.3)
     monkeypatch.setattr(mod, "POWER_MENU", _hanging(tmp_path, monkeypatch, mod))
     t = time.monotonic()
     assert mod.perform(mod.PowerKey(), ("menu", "hide"), 1000.0) == []
@@ -780,3 +808,205 @@ def test_device_lost_after_the_hold_resets_it():
     assert pk.hold_done is False
     pk.key_down("a", 1002.0)
     assert ("ask_lock", "hold") in pk.tick(1003.5)
+
+
+# --- tsk-i5lhys: a tap ends locked AND dark; a slow lock does not kill the guard ---
+
+def _guard_rig(tmp_path, lock_delay=0.0, lock_hang=False,
+               kdoctor_delay=0.0, kdoctor_hang=False, bus_hang=False):
+    """The real taos-screen-guard + stub busctl/kscreen-doctor for a tap test.
+
+    busctl answers GetActive `b false` until lock_delay seconds have passed,
+    then `b true`; the Lock call sets the locked flag. kscreen-doctor --dpms
+    off flips the panel node to Off and logs the order. Returns (guard_path,
+    env, busctl_log, dpms_file). No real busctl, systemctl or DRM.
+
+    The hang/slow knobs model the owner's measurement (card round 2): bus_hang
+    makes every busctl call `sleep 60`; lock_hang makes the Lock call `sleep 60`
+    and never set the locked flag; kdoctor_hang makes kscreen-doctor `sleep 60`;
+    kdoctor_delay makes every kscreen-doctor call take that many seconds.
+    """
+    log_file = tmp_path / "busctl.log"
+    busctl = tmp_path / "busctl"
+    # the hang stubs exec sleep: the sleep replaces the stub shell, so when the
+    # guard kills the stub at the limit the sleep dies with it and no orphan is
+    # left behind (a plain `sleep 60` would survive as a child of init and out
+    # live the test). bus_hang hangs every busctl call, as the owner measured.
+    bus_sleep = "exec sleep 60" if bus_hang else "true"
+    lock_sleep = "exec sleep 60" if (lock_hang or bus_hang) else ("sleep %s" % lock_delay)
+    busctl.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "case \"$*\" in\n"
+        "  *GetActive*)\n"
+        "    %s\n"
+        "    if [ -f %s/locked ]; then echo 'b true'; else echo 'b false'; fi\n"
+        "    ;;\n"
+        "  *Lock*)\n"
+        "    %s\n"
+        "    %s\n"
+        "    touch %s/locked\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n" % (log_file, bus_sleep, tmp_path, lock_sleep,
+                      ("true" if lock_hang else "true"), tmp_path))
+    busctl.chmod(0o755)
+
+    guard = HERE.parent / "bin" / "taos-screen-guard"
+    dpms = tmp_path / "dpms"
+    dpms.write_text("On\n")
+
+    kdoctor = tmp_path / "kscreen-doctor"
+    kd_sleep = "exec sleep 60" if kdoctor_hang else ("sleep %s" % kdoctor_delay)
+    kdoctor.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "%s\n"
+        "case \"$*\" in\n"
+        "  *off*) printf 'Off\\n' > %s ;;\n"
+        "  *on*) printf 'On\\n' > %s ;;\n"
+        "esac\n"
+        "exit 0\n" % (tmp_path / "kdoctor.log", kd_sleep, dpms, dpms))
+    kdoctor.chmod(0o755)
+
+    env = {
+        "XDG_RUNTIME_DIR": str(tmp_path),
+        "TAOS_SCREEN_GUARD_BUSCTL": str(busctl),
+        "TAOS_SCREEN_GUARD_KSCREEN_DOCTOR": str(kdoctor),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(dpms),
+        "TAOS_SCREEN_GUARD_LOCK_WAIT": "3",
+        "TAOS_SCREEN_GUARD_LOCK_POLL": "0.05",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    return str(guard), env, str(log_file), str(dpms)
+
+
+def _tap_off(mod, now0=1000.0):
+    """A tap on the power key with the panel lit: down + up = screen off."""
+    pk = mod.PowerKey()
+    pk.panel_sample("on", now0)
+    pk.key_down("event0", now0)
+    return pk.key_up("event0", now0 + 0.3)
+
+
+def _perform_screen_off(mod, guard, genv):
+    """Run one tap (screen off) through the key's own perform + run_command,
+    with the real guard as a subprocess (card round 2, point 7)."""
+    mod.SCREEN_GUARD = guard
+    mod.GUARD_ENV = genv
+    # run_command must hand the guard's environment down, so the stub busctl and
+    # kscreen-doctor are the ones the guard uses.
+    real_popen_run = mod.subprocess.run
+
+    def run_with_env(argv, **kw):
+        return real_popen_run(argv, env={**os.environ, **genv}, **kw)
+
+    mod.subprocess.run = run_with_env
+    try:
+        pk = mod.PowerKey()
+        pk.panel_sample("on", 1000.0)
+        pk.key_down("event0", 1000.0)
+        actions = pk.key_up("event0", 1000.3)
+        for action in actions:
+            mod.perform(pk, action, 1000.3)
+        return actions
+    finally:
+        mod.subprocess.run = real_popen_run
+
+
+def test_tap_ends_locked_and_dark(tmp_path):
+    # RED on main: base relock() returns early when the session is unlocked, so
+    # the tap (panel off) never locks. The card: a phone that goes dark must be
+    # locked, at once. The tap runs through the key's own perform + run_command
+    # (card round 2, point 7), so the key's limit is the one under test.
+    mod = _load()
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=0.0)
+    actions = _perform_screen_off(mod, guard, genv)
+    assert actions == [("screen", "off")], "a tap on a lit panel turns it off"
+    bus = open(busctl_log).read()
+    assert "Lock" in bus, "the switch-off must ask for the lock, unlocked too"
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+    # the session ended locked: the stub's Lock call set the locked marker, which
+    # is what makes GetActive answer `b true` from then on
+    assert (tmp_path / "locked").exists(), "the session must end locked"
+
+
+def test_slow_lock_does_not_kill_the_guard(tmp_path):
+    # RED on main: the key's guard limit was 3 s (COMMAND_TIMEOUT = 3) and killed
+    # the guard mid-switch, leaving the panel in the wrong state (the owner
+    # measured this on the phone). The guard now needs room for the whole switch:
+    # a slow (2 s) lock AND a slow kscreen-doctor (2 s) together take ~4 s, over
+    # the old 3 s limit. The tap runs through the key's perform + run_command
+    # (point 7), so this test is RED with the old 3 s limit (the guard is killed,
+    # the panel stays On) and GREEN with the new one (the panel is Off).
+    mod = _load()
+    assert mod.GUARD_TIMEOUT > 3, (
+        "the guard now locks for up to 3 s plus a panel switch, so it needs room "
+        "past 3 s; the old COMMAND_TIMEOUT = 3 killed it mid-switch")
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=2.0,
+                                               kdoctor_delay=2.0)
+    t0 = time.monotonic()
+    _perform_screen_off(mod, guard, genv)
+    elapsed = time.monotonic() - t0
+    assert open(dpms).read().strip() == "Off", (
+        "the guard must finish the switch, not be killed mid-way (the panel is Off)")
+    assert (tmp_path / "locked").exists(), "the 2 s lock must have finished"
+    assert elapsed < 20, "the guard must not hang"
+
+
+def test_hanging_bus_never_leaves_the_phone_dark(tmp_path):
+    # The owner measured, with the real guard and key and busctl = `sleep 60`:
+    # --off took 8.1 s and, with a kscreen-doctor that needs 3 s, the key killed
+    # the guard at 15 s and THE PHONE STAYED DARK. That must never happen. With a
+    # bus that never answers and a kscreen-doctor that needs 3 s, a tap (off)
+    # still ends dark within the guard's room, and a tap (on) still ends lit.
+    mod = _load()
+    # --off: bus hangs, kscreen-doctor needs 3 s -> the panel is dark
+    guard, genv, busctl_log, dpms = _guard_rig(
+        tmp_path, bus_hang=True, kdoctor_delay=3.0)
+    t0 = time.monotonic()
+    _perform_screen_off(mod, guard, genv)
+    elapsed = time.monotonic() - t0
+    assert open(dpms).read().strip() == "Off", "the panel must be dark"
+    assert elapsed < mod.GUARD_TIMEOUT + 5, (
+        "a hanging bus must not leave the phone dark past the guard's room: %r"
+        % elapsed)
+    # --on: bus hangs, kscreen-doctor needs 3 s -> the panel is lit. The stub
+    # kscreen-doctor writes to the one dpms node it was built with, so the panel
+    # is set dark first and the same node is read back.
+    open(dpms, "w").write("Off\n")
+    pk = mod.PowerKey()
+    pk.panel_sample("off", 1000.0)
+    pk.key_down("event0", 1000.0)
+    actions = pk.key_up("event0", 1000.3)
+    real_run = mod.subprocess.run
+    mod.subprocess.run = _with_env(real_run, genv)
+    try:
+        for action in actions:
+            mod.perform(pk, action, 1000.3)
+    finally:
+        mod.subprocess.run = real_run
+    assert open(dpms).read().strip() == "On", "the panel must be lit"
+
+
+def _with_env(real_run, genv):
+    def run_with_env(argv, **kw):
+        kw["env"] = {**os.environ, **genv}
+        return real_run(argv, **kw)
+    return run_with_env
+
+
+def test_on_never_unlocks(tmp_path):
+    # --on never calls Lock or an unlock when the session IS locked; when it is
+    # still unlocked it asks once more (the review's rule) but never unlocks.
+    mod = _load()
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=0.0)
+    import subprocess as _sp
+    # locked session: no Lock call on --on
+    (tmp_path / "locked").write_text("")
+    open(dpms, "w").write("Off\n")
+    open(busctl_log, "w").write("")
+    r = _sp.run([sys.executable, guard, "--on"], env={**os.environ, **genv},
+                capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    assert "Lock" not in open(busctl_log).read(), "--on must not call Lock when locked"
