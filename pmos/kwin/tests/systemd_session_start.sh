@@ -1113,7 +1113,7 @@ echo "boot a: native-once good: session up, setting=$(cat "$SCREEN")"
 
 # b. native-once with each failing mode of part 2: the trial already set kiosk, so
 #    the session's failure brings the kiosk back through the fallback's kiosk row.
-for m in ends ends-later fails-later; do
+for m in hangs ends ends-later fails-later; do
     mode "$m"; boot_run native-once
     wait_for 25 taos-kiosk active || fail "boot b($m): the kiosk did not come back (session $(state taos-mobile))"
     sleep 1
