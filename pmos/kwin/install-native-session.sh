@@ -37,6 +37,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ "$UNINSTALL" = 1 ] || [ -n "$BUNDLE" ] || usage
+# An account name given on the command line must be a valid POSIX name for polkit's
+# JS: ^[a-z_][a-z0-9_-]{0,31}$. Refuse an odd name here, before anything is read or
+# changed. (The name resolved from the unit's uid is validated later, once it is
+# known, because it comes from the phone's own passwd.)
+if [ -n "$USER_NAME" ]; then
+    case $USER_NAME in
+        [a-z_][a-z0-9_-]* ) ;;
+        * ) die "USER_NAME '$USER_NAME' is not a valid account name for polkit (need ^[a-z_][a-z0-9_-]{0,31}$)" ;;
+    esac
+    [ ${#USER_NAME} -le 32 ] || die "USER_NAME '$USER_NAME' is too long (max 32 chars)"
+fi
 if [ -n "$ROOT" ]; then
     ROOT=$(cd "$ROOT" && pwd) || die "no such --root"
     ROOT=${ROOT%/}
@@ -384,6 +395,14 @@ uid=${account%%:*}
 home=${account#*:}
 [ "$uid" = "$unit_uid" ] || die "$USER_NAME has uid $uid, but taos-mobile.service runs as uid $unit_uid"
 case $home in /?*) ;; *) die "$USER_NAME has no usable home directory" ;; esac
+# The name resolved from the unit's uid (when --user was not given) must also be a
+# valid POSIX name for polkit's JS. (--user was validated at the top, before any
+# read; this catches the name that came from the phone's own passwd.)
+case $USER_NAME in
+    [a-z_][a-z0-9_-]* ) ;;
+    * ) die "USER_NAME '$USER_NAME' is not a valid account name for polkit (need ^[a-z_][a-z0-9_-]{0,31}$)" ;;
+esac
+[ ${#USER_NAME} -le 32 ] || die "USER_NAME '$USER_NAME' is too long (max 32 chars)"
 
 # True when exactly one of the two is enabled. Both on, or neither on, is refused by name.
 kiosk_enabled() {
@@ -602,6 +621,16 @@ put "$HERE/../kiosk/etc/50-taos-session.rules" /etc/polkit-1/rules.d/50-taos-ses
 put "$HERE/systemd/taos-screen-guard.service" /etc/systemd/user/taos-screen-guard.service 644
 put "$HERE/bin/taos-power-key" /usr/local/bin/taos-power-key 755
 put "$HERE/etc/70-taos-power-key.rules" "$KEY_RULE" 644
+put "$HERE/etc/40-taos-status.rules" /etc/polkit-1/rules.d/40-taos-status.rules 644
+# The lock rule is a template: USER_NAME is the phone's session account. Render it
+# into the journal's temp area ($HOLD, made above), refuse if the placeholder
+# survived, then put the rendered file. The repo file keeps the placeholder; only
+# the installed file has the name.
+lock_tmp="$ROOT$HOLD/60-taos-session-lock.rules.rendered"
+sed "s/USER_NAME/$USER_NAME/g" "$HERE/etc/60-taos-session-lock.rules" >"$lock_tmp" || { rm -f "$lock_tmp"; die "cannot render the lock rule"; }
+grep -q '"USER_NAME"' "$lock_tmp" && { rm -f "$lock_tmp"; die "the lock rule still holds the placeholder after rendering"; }
+put "$lock_tmp" /etc/polkit-1/rules.d/60-taos-session-lock.rules 644
+rm -f "$lock_tmp"
 put "$HERE/systemd/taos-power-key.service" /etc/systemd/user/taos-power-key.service 644
 put "$HERE/systemd/taos-mobile-ready.service" /etc/systemd/system/taos-mobile-ready.service 644
 put "$HERE/systemd/taos-mobile.service" /etc/systemd/system/taos-mobile.service 644

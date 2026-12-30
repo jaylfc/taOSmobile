@@ -257,6 +257,40 @@ power key and to no other input device (with `/usr/bin/setfacl`, package `acl`; 
 `systemd/taos-power-key.service` comes and goes with `taos-screen-guard.service`. Tested with stand-ins only, not run on
 a phone. See `pmos/kwin/tests/test_taos_power_key.py` and `test_taos_power_key_access.py`.
 
+## The polkit rules
+
+Three rules go to `/etc/polkit-1/rules.d` and are taken away again by `--uninstall`. They are JavaScript, run by
+polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_polkit_rules.py`).
+
+* `50-taos-session.rules` (from `pmos/kiosk/etc`, installed by both installers) lets the taOS service user start the
+  three session units without sudo. The `subject.local && subject.active` arm is gone (tsk-f3kbea): an active local
+  session of another account no longer gets YES for those units, so starting the kiosk from Plasma's icon asks for the
+  password. That is accepted. The taos service user keeps what the kiosk needs.
+* `40-taos-status.rules` refuses every power action (reboot, power-off, suspend, hibernate, and their
+  -multiple-sessions and -ignore-inhibit variants) and every unit-management action (manage-units, manage-unit-files,
+  reload-daemon) for the status page's account, `taos-status`. It is display-only: it shows the phone's state, it does
+  not change it. Root and every other account are not handled here.
+* `60-taos-session-lock.rules` refuses the power actions for the phone's own session while it is LOCKED, and lets the
+  default stand after the PIN. It asks logind through `polkit.spawn` for the session's LockedHint
+  (`loginctl show-session <id> -p LockedHint --value`, full path, session id checked against `^[A-Za-z0-9]+$` first).
+  Only the exact answer `no` lets the default stand; `yes`, an empty answer, an error or a missing session id all mean
+  NO. It fires ONLY for the phone's session account, the one `taos-mobile.service` runs as; the repo file holds the
+  placeholder `USER_NAME` and `install-native-session.sh` substitutes the real account name (validated against
+  `^[a-z_][a-z0-9_-]{0,31}$`, refused before anything changes if it does not match), so an installed file that still
+  holds the placeholder is impossible. Root, the kiosk's service account `taos` and every other account are not handled
+  here, so the kiosk keeps switching the phone off. Measured on the phone (KWin and kscreenlocker 6.7.5): `yes` while
+  locked, `no` within 11 s of the unlock, `yes` again at the next lock. Open: the first seconds of a session, before the
+  lock is drawn. Known limit: a program that already runs in that session can change its own LockedHint. This closes
+  the glass, not a hostile program.
+
+The real polkitd is the second proof, in the CI session-start job (`pmos/kwin/tests/systemd_session_start.sh`, part 6):
+with the phone session up, `pkcheck` for a process of that session is refused for reboot, power-off and suspend while
+the session's LockedHint is yes and is not refused when it is no, a control takes the lock rule away and the answer is
+then not the refusal, and the status rule refuses reboot and manage-units for a process of `taos-status`. `pkcheck`
+only asks, it never runs a power action. The job runs on a throwaway machine and installs polkit if it is missing; the
+exit codes (0 authorized, 1 refused, 2/3 needs authentication) are printed. On a machine with no real systemd the
+proof prints why and is skipped.
+
 # pmos/kwin: the native session (`taos-mobile.service`)
 
 The native taOS shell on KWin, as a system unit for the phone's own account. It is never enabled: the phone boots into
@@ -318,7 +352,7 @@ The installer does not check that they load.
 | `taos-screen-set`, `taos-screen-boot`, `taos-screen-start`, `taos-screen-fallback` | `/usr/local/bin` |
 | `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service`, `taos-screen-fallback.service` | `/etc/systemd/system`, `/etc/systemd/user` |
 | `logind-taos-phone.conf` (the drop-in), the `ctrl-alt-del.target` mask | `/etc/systemd/logind.conf.d/50-taos-phone.conf`, `/etc/systemd/system` |
-| the two `kde-*` PAM files, the polkit rule | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
+| the two `kde-*` PAM files, the polkit rules (`50-taos-session`, `40-taos-status`, `60-taos-session-lock`) | `/etc/pam.d`, `/etc/polkit-1/rules.d` |
 
 * Files written and backups made are listed in `/var/lib/taos-native-session/installed.list`; `--uninstall` removes
   those and puts the originals back, including every shared file (PAM, polkit, `taos-session-mode`, the screen guard

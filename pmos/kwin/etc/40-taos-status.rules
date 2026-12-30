@@ -1,0 +1,30 @@
+// The status page's account (taos-status) is display-only: it shows the phone's
+// state, it does not change it. For this account polkit refuses every power
+// action (reboot, power off, suspend, hibernate, and their -multiple-sessions and
+// -ignore-inhibit variants) and every unit-management action (manage-units,
+// manage-unit-files, reload-daemon). Root and every other account: NOT_HANDLED,
+// the default stands.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "taos-status") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var id = action.id;
+    var prefix = "org.freedesktop.login1.";
+    if (id.indexOf(prefix) === 0) {
+        var suffix = id.slice(prefix.length);
+        if (suffix === "reboot" || suffix === "power-off" ||
+            suffix === "suspend" || suffix === "hibernate" ||
+            suffix === "reboot-multiple-sessions" || suffix === "power-off-multiple-sessions" ||
+            suffix === "suspend-multiple-sessions" || suffix === "hibernate-multiple-sessions" ||
+            suffix === "reboot-ignore-inhibit" || suffix === "power-off-ignore-inhibit" ||
+            suffix === "suspend-ignore-inhibit" || suffix === "hibernate-ignore-inhibit") {
+            return polkit.Result.NO;
+        }
+    }
+    if (id === "org.freedesktop.systemd1.manage-units" ||
+        id === "org.freedesktop.systemd1.manage-unit-files" ||
+        id === "org.freedesktop.systemd1.reload-daemon") {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

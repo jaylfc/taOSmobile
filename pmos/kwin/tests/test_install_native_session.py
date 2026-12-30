@@ -171,9 +171,14 @@ def test_good_install(rig):
                      ("bin/taos-screen-guard", "usr/local/bin/taos-screen-guard"),
                      ("../kiosk/bin/taos-session-mode", "usr/local/bin/taos-session-mode"),
                      ("../kiosk/etc/50-taos-session.rules", "etc/polkit-1/rules.d/50-taos-session.rules"),
+                     ("etc/40-taos-status.rules", "etc/polkit-1/rules.d/40-taos-status.rules"),
                      ("etc/pam.d/kde-fingerprint", "etc/pam.d/kde-fingerprint"),
                      ("etc/pam.d/kde-smartcard", "etc/pam.d/kde-smartcard")]:
         assert rig.read(dst) == (KWIN / src).read_text(), dst
+    # The lock rule is a template: the installed file has the account name where
+    # the repo file holds the placeholder, so it is not in the byte-equality loop
+    # above. Check it separately.
+    assert rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules") != (KWIN / "etc/60-taos-session-lock.rules").read_text()
     assert os.access(rig.root / "usr/local/bin/taos-mobile-pin-check", os.X_OK)
     assert (rig.root / "opt/taos/shell/bin/taos-bar").read_bytes() == (rig.bundle / "bin/taos-bar").read_bytes()
     assert (rig.root / "opt/taos/shell/plugins/wayland-shell-integration/liblayer-shell.so").is_file()
@@ -285,6 +290,39 @@ def test_refuses_the_wrong_machine_or_a_strangers_file(rig, change, why):
 def test_another_account_than_the_units_is_refused(rig):
     refused(rig, "runs as uid 10000", "--user", "bob")
     assert rig.install("--user", "jay").returncode == 0
+
+
+def test_the_lock_rule_gets_the_account_name_filled_in(rig):
+    # The repo file holds the USER_NAME placeholder; the installed file has the
+    # phone's account name (jay, uid 10000) and no placeholder anywhere.
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    installed = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"jay"' in installed, installed
+    assert "USER_NAME" not in installed, "the installed lock rule still holds the placeholder"
+    # The repo file keeps the placeholder (only the installed file is rendered).
+    assert "USER_NAME" in (KWIN / "etc" / "60-taos-session-lock.rules").read_text()
+
+
+def test_an_odd_account_name_is_refused_before_anything_changes(rig):
+    # A name that is not ^[a-z_][a-z0-9_-]{0,31}$ is refused before the journal
+    # is opened, so nothing is changed and no daemon-reload runs.
+    refused(rig, "not a valid account name", "--user", "Bad-Name")
+    refused(rig, "not a valid account name", "--user", "1bad")
+    refused(rig, "too long", "--user", "a" * 33)
+
+
+def test_the_lock_rule_survives_a_reinstall_and_an_uninstall(rig):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    first = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"jay"' in first and "USER_NAME" not in first
+    # A second install renders the same file again (the template is unchanged).
+    assert rig.install().returncode == 0
+    assert rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules") == first
+    # Uninstall takes the rendered file away.
+    assert rig.run("--uninstall").returncode == 0
+    assert not (rig.root / "etc/polkit-1/rules.d/60-taos-session-lock.rules").exists()
 
 
 BREAKS = {
@@ -424,7 +462,8 @@ def test_a_later_install_does_not_claim_a_strangers_file(rig):
 
 
 SHARED = ["etc/pam.d/kde-fingerprint", "etc/pam.d/kde-smartcard", "usr/local/bin/taos-session-mode",
-          "etc/polkit-1/rules.d/50-taos-session.rules", "usr/local/bin/taos-screen-guard",
+          "etc/polkit-1/rules.d/50-taos-session.rules", "etc/polkit-1/rules.d/40-taos-status.rules",
+          "etc/polkit-1/rules.d/60-taos-session-lock.rules", "usr/local/bin/taos-screen-guard",
           "etc/systemd/user/taos-screen-guard.service", "usr/local/bin/taos-mobile-pin-check",
           "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile-ready.service",
           "etc/systemd/system/taos-mobile.service"]

@@ -1,0 +1,81 @@
+// While the phone's own session is LOCKED, the power actions (reboot, power off,
+// suspend, hibernate, and their -multiple-sessions and -ignore-inhibit variants)
+// are refused for that session. After the PIN the session is unlocked (LockedHint
+// no) and the default stands. This closes the glass: a program that already runs
+// inside the session can change its own LockedHint, so this is not a defence
+// against a hostile program in the session.
+//
+// The question goes to logind: loginctl show-session <id> -p LockedHint --value,
+// run through polkit.spawn with its full path and never a shell. The session id
+// is checked against ^[A-Za-z0-9]+$ first. Only the exact answer no lets the
+// default stand (NOT_HANDLED); yes, an empty answer, an error or a missing session
+// id all mean NO. Root and every other account: NOT_HANDLED, the default stands.
+//
+// The phone's session account is the one taos-mobile.service runs as. The repo
+// file holds a placeholder for it; install-native-session.sh substitutes the real
+// account name (validated against the unit's User=) before putting. An installed
+// file that still holds the placeholder is impossible: the installer refuses.
+polkit.addRule(function(action, subject) {
+    var id = action.id;
+    var prefix = "org.freedesktop.login1.";
+    if (id.indexOf(prefix) !== 0) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var suffix = id.slice(prefix.length);
+    var isPower = suffix === "reboot" || suffix === "power-off" ||
+                  suffix === "suspend" || suffix === "hibernate" ||
+                  suffix === "reboot-multiple-sessions" || suffix === "power-off-multiple-sessions" ||
+                  suffix === "suspend-multiple-sessions" || suffix === "hibernate-multiple-sessions" ||
+                  suffix === "reboot-ignore-inhibit" || suffix === "power-off-ignore-inhibit" ||
+                  suffix === "suspend-ignore-inhibit" || suffix === "hibernate-ignore-inhibit";
+    if (!isPower) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    // ONLY the phone's session account. Everyone else, including root and the
+    // kiosk's service account taos, keeps the default.
+    if (subject.user !== "USER_NAME") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    // The session id: subject.session is the session object, or the id itself.
+    var sess = subject.session;
+    var sid = null;
+    if (typeof sess === "string") {
+        sid = sess;
+    } else if (sess && typeof sess === "object" && typeof sess.id === "string") {
+        sid = sess.id;
+    }
+    if (sid === null || sid === "") {
+        return polkit.Result.NO;
+    }
+    // The id must be safe to hand to loginctl: alphanumerics only.
+    if (!/^[A-Za-z0-9]+$/.test(sid)) {
+        return polkit.Result.NO;
+    }
+    var out;
+    try {
+        out = polkit.spawn(["/usr/bin/loginctl", "show-session", sid,
+                            "-p", "LockedHint", "--value"]);
+    } catch (e) {
+        return polkit.Result.NO;
+    }
+    if (out === null || out === undefined) {
+        return polkit.Result.NO;
+    }
+    // polkit.spawn may answer with a string or with an array of lines; take the
+    // first non-empty line.
+    var text = out;
+    if (Object.prototype.toString.call(out) === "[object Array]") {
+        text = "";
+        for (var i = 0; i < out.length; i++) {
+            if (typeof out[i] === "string" && out[i].length > 0) {
+                text = out[i];
+                break;
+            }
+        }
+    }
+    text = String(text).replace(/^\s+|\s+$/g, "");
+    if (text === "no") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    return polkit.Result.NO;
+});
