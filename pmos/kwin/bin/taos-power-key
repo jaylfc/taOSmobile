@@ -68,8 +68,11 @@ LOCK_RECHECK_SECS = 0.5
 # trusted as "the menu is gone" (a menu that opens late answers false first)
 MENU_OPEN_WAIT = 10.0
 BUSCTL_TIMEOUT = 3
-# the screen guard and the menu's hide: one that hangs must not stop the key
-COMMAND_TIMEOUT = 3
+# the screen guard and the menu's hide: one that hangs must not stop the key.
+# tsk-i5lhys: the guard now locks the session before it switches the panel off
+# (up to 3 s), so the guard gets room well past that one limit; a hanging guard
+# still never stops the key (the 3 s test below proves it).
+COMMAND_TIMEOUT = 15
 
 
 def log(msg):

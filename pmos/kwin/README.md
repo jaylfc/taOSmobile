@@ -226,6 +226,13 @@ the system `systemctl`.
 `bin/taos-power-key` owns the power key of the native Plasma Mobile KWin session:
 tap toggles the panel, hold for 1.5 s opens the power menu, but only when the
 phone is unlocked -- at the lock a hold offers nothing, the phone's owner decided.
+A phone that goes dark is locked, at once: the tap that switches the panel off
+asks for the lock first, locked or not (taos-screen-guard), waits up to 3 s for
+the session to say it is locked, then switches the panel off in any case, and
+keeps asking for the lock while it is dark. Before the panel goes on again, when
+the session is still not locked, it asks once more and waits up to the same
+limit, then lights the panel in any case and logs that it came on unlocked;
+--on never unlocks.
 
 It reads KEY_POWER (116) from every input device that reports it, found by
 capability in /proc/bus/input/devices, never by a fixed event number; more than
@@ -250,7 +257,7 @@ press during a press starts no second hold, and a device that goes away while
 held cancels the press. It never restarts or switches off anything and never
 calls systemctl. Python 3 standard library only, runs as the session's user.
 
-A screen guard or a menu hide that hangs is given up after 3 s, so it never stops the key.
+A screen guard that hangs is given up after 15 s, and a menu hide after 3 s, so neither ever stops the key; the guard is given that room because it now locks the session before it switches the panel off.
 
 The session's account is not in the group `input`. `etc/70-taos-power-key.rules` gives it read access to the phone's own
 power key and to no other input device (with `/usr/bin/setfacl`, package `acl`; the installer warns when it is missing); the installer applies it at once when the key's node is there. The user unit

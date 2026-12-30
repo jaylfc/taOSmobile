@@ -780,3 +780,124 @@ def test_device_lost_after_the_hold_resets_it():
     assert pk.hold_done is False
     pk.key_down("a", 1002.0)
     assert ("ask_lock", "hold") in pk.tick(1003.5)
+
+
+# --- tsk-i5lhys: a tap ends locked AND dark; a slow lock does not kill the guard ---
+
+def _guard_rig(tmp_path, lock_delay=0.0):
+    """The real taos-screen-guard + stub busctl/kscreen-doctor for a tap test.
+
+    busctl answers GetActive `b false` until lock_delay seconds have passed,
+    then `b true`; the Lock call sets the locked flag. kscreen-doctor --dpms
+    off flips the panel node to Off and logs the order. Returns (guard_path,
+    env, busctl_log, dpms_file). No real busctl, systemctl or DRM.
+    """
+    log_file = tmp_path / "busctl.log"
+    busctl = tmp_path / "busctl"
+    busctl.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "case \"$*\" in\n"
+        "  *GetActive*)\n"
+        "    if [ -f %s/locked ]; then echo 'b true'; else echo 'b false'; fi\n"
+        "    ;;\n"
+        "  *Lock*)\n"
+        "    sleep %s\n"
+        "    touch %s/locked\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n" % (log_file, tmp_path, lock_delay, tmp_path))
+    busctl.chmod(0o755)
+
+    guard = HERE.parent / "bin" / "taos-screen-guard"
+    dpms = tmp_path / "dpms"
+    dpms.write_text("On\n")
+
+    kdoctor = tmp_path / "kscreen-doctor"
+    kdoctor.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "case \"$*\" in\n"
+        "  *off*) printf 'Off\\n' > %s ;;\n"
+        "  *on*) printf 'On\\n' > %s ;;\n"
+        "esac\n"
+        "exit 0\n" % (tmp_path / "kdoctor.log", dpms, dpms))
+    kdoctor.chmod(0o755)
+
+    env = {
+        "XDG_RUNTIME_DIR": str(tmp_path),
+        "TAOS_SCREEN_GUARD_BUSCTL": str(busctl),
+        "TAOS_SCREEN_GUARD_KSCREEN_DOCTOR": str(kdoctor),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(dpms),
+        "TAOS_SCREEN_GUARD_LOCK_WAIT": "3",
+        "TAOS_SCREEN_GUARD_LOCK_POLL": "0.05",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    return str(guard), env, str(log_file), str(dpms)
+
+
+def _tap_off(mod, now0=1000.0):
+    """A tap on the power key with the panel lit: down + up = screen off."""
+    pk = mod.PowerKey()
+    pk.panel_sample("on", now0)
+    pk.key_down("event0", now0)
+    return pk.key_up("event0", now0 + 0.3)
+
+
+def test_tap_ends_locked_and_dark(tmp_path):
+    # RED on main: base relock() returns early when the session is unlocked, so
+    # the tap (panel off) never locks. The card: a phone that goes dark must be
+    # locked, at once. The real guard runs as a subprocess with stubs.
+    mod = _load()
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=0.0)
+    mod.SCREEN_GUARD = guard
+    actions = _tap_off(mod)
+    assert actions == [("screen", "off")], "a tap on a lit panel turns it off"
+    # run the real guard --off through the stubs, then check the outcome
+    import subprocess as _sp
+    r = _sp.run([sys.executable, guard, "--off"], env={**os.environ, **genv},
+                capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    bus = open(busctl_log).read()
+    assert "Lock" in bus, "the switch-off must ask for the lock, unlocked too"
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+    # the session ended locked: the stub's Lock call set the locked marker, which
+    # is what makes GetActive answer `b true` from then on
+    assert (tmp_path / "locked").exists(), "the session must end locked"
+
+
+def test_slow_lock_does_not_kill_the_guard(tmp_path):
+    # RED on main: base COMMAND_TIMEOUT = 3 would kill the guard before a slow
+    # (2 s) lock finishes. The card: give the guard room (it locks for up to
+    # 3 s), and a hanging guard never stops the key. Run the real guard --off
+    # with a 2 s slow Lock and prove it finished (panel off, session locked)
+    # instead of being killed at 3 s.
+    mod = _load()
+    assert mod.COMMAND_TIMEOUT >= 5, (
+        "the guard now locks for up to 3 s, so it needs room past 3 s")
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=2.0)
+    import subprocess as _sp
+    t0 = time.monotonic()
+    r = _sp.run([sys.executable, guard, "--off"], env={**os.environ, **genv},
+                capture_output=True, text=True, timeout=30)
+    elapsed = time.monotonic() - t0
+    assert r.returncode == 0, r.stderr
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+    assert (tmp_path / "locked").exists(), "the 2 s lock must have finished"
+    assert elapsed < 20, "the guard must not hang"
+
+
+def test_on_never_unlocks(tmp_path):
+    # --on never calls Lock or an unlock when the session IS locked; when it is
+    # still unlocked it asks once more (the review's rule) but never unlocks.
+    mod = _load()
+    guard, genv, busctl_log, dpms = _guard_rig(tmp_path, lock_delay=0.0)
+    import subprocess as _sp
+    # locked session: no Lock call on --on
+    (tmp_path / "locked").write_text("")
+    open(dpms, "w").write("Off\n")
+    open(busctl_log, "w").write("")
+    r = _sp.run([sys.executable, guard, "--on"], env={**os.environ, **genv},
+                capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    assert "Lock" not in open(busctl_log).read(), "--on must not call Lock when locked"

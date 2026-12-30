@@ -62,6 +62,10 @@ CAP_SECONDS = _env_int("TAOS_SCREEN_GUARD_CAP", 300)
 RETRY_DELAY = _env_int("TAOS_SCREEN_GUARD_RETRY_DELAY", 5)
 MAX_RETRIES = _env_int("TAOS_SCREEN_GUARD_MAX_RETRIES", 3)
 TICK = float(os.environ.get("TAOS_SCREEN_GUARD_TICK", "1.0"))
+# tsk-i5lhys: one limit (seconds) for the whole switch-off lock wait, the Lock
+# call and the GetActive answers together; the panel goes off in any case.
+LOCK_WAIT_SECONDS = float(os.environ.get("TAOS_SCREEN_GUARD_LOCK_WAIT", "3"))
+LOCK_POLL_SECONDS = float(os.environ.get("TAOS_SCREEN_GUARD_LOCK_POLL", "0.25"))
 
 
 def _env_bool(name, default=True):
@@ -202,29 +206,68 @@ def udc_configured():
     return False
 
 
-def relock():
-    """Ask a locked session to lock again: the lock screen drops typed digits.
+def _do_lock(timeout=None):
+    """One best-effort Lock call. False when it did not go through cleanly.
 
-    Best effort: the panel goes off whatever happens here.
+    The Lock call is bounded by the whole switch-off budget (LOCK_WAIT_SECONDS)
+    by default, so a slow lock (a few seconds) still finishes while a hanging
+    one can never blow the budget. `timeout` overrides it.
     """
-    if not get_lock_state():
-        return
+    if timeout is None:
+        timeout = LOCK_WAIT_SECONDS
     try:
         res = subprocess.run(
             [BUSCTL, "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
              "org.freedesktop.ScreenSaver", "Lock"],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, timeout=timeout)
         if res.returncode != 0:
-            log("lock request before panel off failed: rc %d" % res.returncode)
-    except Exception as exc:
-        log("lock request before panel off failed: %s" % exc)
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _ask_lock_until_locked(deadline):
+    """Ask for the lock, then ask KWin until it SAYS so, within `deadline`.
+
+    "Locked" means KWin says so (GetActive `b true`), never that the Lock call
+    came back (card tsk-i5lhys). Returns True when the session is locked. The
+    Lock call is made once; then GetActive is asked until the answer is `b true`
+    or `deadline` passes.
+    """
+    _do_lock()
+    while True:
+        if get_lock_state():
+            return True
+        if _monotonic() >= deadline:
+            return False
+        _sleep(LOCK_POLL_SECONDS)
+
+
+def _lock_and_wait():
+    """Ask for the lock and wait up to LOCK_WAIT_SECONDS for KWin to say so.
+
+    One limit for the whole switch-off (the call and the answers together).
+    Returns True when the session is locked, False otherwise; the caller turns
+    the panel off in either case.
+    """
+    deadline = _monotonic() + LOCK_WAIT_SECONDS
+    return _ask_lock_until_locked(deadline)
 
 
 def turn_off():
-    """Turn the panel off. No-op (rc 0, no kscreen-doctor call) when already off."""
+    """Turn the panel off, asking for the lock FIRST, locked or not.
+
+    The session is locked through the same busctl call used today, before the
+    panel switch; then the panel goes off in any case, so a hanging or refusing
+    lock never leaves the panel lit. When the session did not lock in time, one
+    log line says so.
+    """
     if panel_state() == "off":
         return 0
-    relock()
+    locked = _lock_and_wait()
+    if not locked:
+        log("the session did not lock in time; turning the panel off anyway")
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "off"],
@@ -244,7 +287,17 @@ def turn_off():
 
 
 def turn_on():
-    """Turn the panel on. Returns kscreen-doctor's exit code (non-zero on failure)."""
+    """Turn the panel on. Returns kscreen-doctor's exit code (non-zero on failure).
+
+    A phone that goes dark must be locked. Before the panel goes on again, when
+    the session is still not locked, ask once more and wait up to the same
+    limit, then light the panel in any case (nobody is left with a dark phone)
+    and log that it came on unlocked. --on never unlocks.
+    """
+    if not get_lock_state():
+        locked = _lock_and_wait()
+        if not locked:
+            log("the panel came on unlocked: the session did not lock in time")
     try:
         res = subprocess.run([KSCREEN_DOCTOR, "--dpms", "on"],
                              capture_output=True, text=True, timeout=10)
@@ -399,6 +452,13 @@ def daemon():
                     last_panel_on = after == "on"
 
         state = panel_state()
+        # tsk-i5lhys: when the panel is off but the session still is not locked,
+        # the guard KEEPS asking for the lock while it is dark. This loop is the
+        # one asker: a new tap or --on runs its own single bounded pass and never
+        # starts a second loop beside it, because none is started here. `locked`
+        # is this tick's lock state, already read above.
+        if state == "off" and not locked:
+            _do_lock()
         if state is None:
             write_health("blind")
         elif state == "on" and cap_enabled and cap_for >= CAP_SECONDS:
