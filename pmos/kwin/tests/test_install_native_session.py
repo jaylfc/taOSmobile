@@ -171,9 +171,14 @@ def test_good_install(rig):
                      ("bin/taos-screen-guard", "usr/local/bin/taos-screen-guard"),
                      ("../kiosk/bin/taos-session-mode", "usr/local/bin/taos-session-mode"),
                      ("../kiosk/etc/50-taos-session.rules", "etc/polkit-1/rules.d/50-taos-session.rules"),
+                     ("etc/40-taos-status.rules", "etc/polkit-1/rules.d/40-taos-status.rules"),
                      ("etc/pam.d/kde-fingerprint", "etc/pam.d/kde-fingerprint"),
                      ("etc/pam.d/kde-smartcard", "etc/pam.d/kde-smartcard")]:
         assert rig.read(dst) == (KWIN / src).read_text(), dst
+    # The lock rule is a template: the installed file has the account name where
+    # the repo file holds the placeholder, so it is not in the byte-equality loop
+    # above. Check it separately.
+    assert rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules") != (KWIN / "etc/60-taos-session-lock.rules").read_text()
     assert os.access(rig.root / "usr/local/bin/taos-mobile-pin-check", os.X_OK)
     assert (rig.root / "opt/taos/shell/bin/taos-bar").read_bytes() == (rig.bundle / "bin/taos-bar").read_bytes()
     assert (rig.root / "opt/taos/shell/plugins/wayland-shell-integration/liblayer-shell.so").is_file()
@@ -285,6 +290,87 @@ def test_refuses_the_wrong_machine_or_a_strangers_file(rig, change, why):
 def test_another_account_than_the_units_is_refused(rig):
     refused(rig, "runs as uid 10000", "--user", "bob")
     assert rig.install("--user", "jay").returncode == 0
+
+
+def test_the_lock_rule_gets_the_account_name_filled_in(rig):
+    # The repo file holds the USER_NAME placeholder; the installed file has the
+    # phone's account name (jay, uid 10000) and no placeholder anywhere.
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    installed = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"jay"' in installed, installed
+    assert "USER_NAME" not in installed, "the installed lock rule still holds the placeholder"
+    # The repo file keeps the placeholder (only the installed file is rendered).
+    assert "USER_NAME" in (KWIN / "etc" / "60-taos-session-lock.rules").read_text()
+
+
+def test_an_odd_account_name_is_refused_before_anything_changes(rig):
+    # A name the lock rule's JavaScript must not carry is refused before the journal
+    # is opened, so nothing is changed and no daemon-reload runs. The check is
+    # valid_polkit_name: first a-z or _, every character a-z, 0-9, _ or -, at most
+    # 32. The old `case` glob was not that check: it meant first character, second
+    # character, then ANYTHING.
+    refused(rig, "not a valid account name", "--user", "Bad-Name")
+    refused(rig, "not a valid account name", "--user", "1bad")
+    refused(rig, "too long", "--user", "a" * 33)
+
+
+# The names the owner listed (msg 17804 item 1). On the base commit the old glob
+# accepted every one of them (first two characters, then anything), so each of
+# these tests is red there: the name goes into the JavaScript, or the run dies
+# later with a different error. Each must be refused as an invalid name, before
+# anything is read or changed.
+ODD_USER_NAMES = [
+    'ab"||true||"',
+    "jay/x",
+    "ja y",
+    "ab&c",
+    "ja\ny",
+]
+
+
+@pytest.mark.parametrize("name", ODD_USER_NAMES)
+def test_an_injected_account_name_is_refused_before_anything_changes(rig, name):
+    refused(rig, "not a valid account name", "--user", name)
+
+
+def test_a_name_from_the_passwd_that_is_not_valid_is_refused(rig):
+    # The name resolved from the unit's uid (no --user) goes through the SAME check.
+    # The rig's passwd names evil/x (uid 10000) first, so that is the name the
+    # installer resolves. On the base commit the second check was the same loose
+    # glob, which accepted it and rendered the rule with that name.
+    write(rig.root / "etc/passwd",
+          "root:x:0:0::/root:/bin/sh\nevil/x:x:10000:10000::/home/evil:/bin/sh\n"
+          "jay:x:10000:10000::/home/jay:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n")
+    refused(rig, "not a valid account name")
+
+
+def test_the_one_letter_name_j_is_accepted(rig):
+    # The old glob needed a first AND a second character, so it refused the
+    # one-letter name j. j is a valid POSIX name and must pass the check: with a
+    # passwd where j owns uid 10000, the install runs. On the base commit this is
+    # red: the name check refuses j.
+    write(rig.root / "etc/passwd",
+          "root:x:0:0::/root:/bin/sh\nj:x:10000:10000::/home/j:/bin/sh\n"
+          "bob:x:1001:1001::/home/bob:/bin/sh\n")
+    (rig.root / "home/j").mkdir(parents=True, exist_ok=True)
+    r = rig.install("--user", "j")
+    assert r.returncode == 0, r.stderr
+    installed = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"j"' in installed, installed
+
+
+def test_the_lock_rule_survives_a_reinstall_and_an_uninstall(rig):
+    used_phone(rig)
+    assert rig.install().returncode == 0
+    first = rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules")
+    assert '"jay"' in first and "USER_NAME" not in first
+    # A second install renders the same file again (the template is unchanged).
+    assert rig.install().returncode == 0
+    assert rig.read("etc/polkit-1/rules.d/60-taos-session-lock.rules") == first
+    # Uninstall takes the rendered file away.
+    assert rig.run("--uninstall").returncode == 0
+    assert not (rig.root / "etc/polkit-1/rules.d/60-taos-session-lock.rules").exists()
 
 
 BREAKS = {
@@ -424,7 +510,8 @@ def test_a_later_install_does_not_claim_a_strangers_file(rig):
 
 
 SHARED = ["etc/pam.d/kde-fingerprint", "etc/pam.d/kde-smartcard", "usr/local/bin/taos-session-mode",
-          "etc/polkit-1/rules.d/50-taos-session.rules", "usr/local/bin/taos-screen-guard",
+          "etc/polkit-1/rules.d/50-taos-session.rules", "etc/polkit-1/rules.d/40-taos-status.rules",
+          "etc/polkit-1/rules.d/60-taos-session-lock.rules", "usr/local/bin/taos-screen-guard",
           "etc/systemd/user/taos-screen-guard.service", "usr/local/bin/taos-mobile-pin-check",
           "usr/local/bin/taos-mobile-ready", "etc/systemd/system/taos-mobile-ready.service",
           "etc/systemd/system/taos-mobile.service"]
