@@ -3,14 +3,20 @@
 # or started: `taos-session-mode native` does that, by hand, later.
 #
 #   install-native-session.sh --bundle <dir> [--root <prefix>] [--user <name>]   (run as root on the phone)
+#   install-native-session.sh --stage --bundle <dir> [--root <prefix>]           (put a version aside, session may run)
+#   install-native-session.sh --recover [--root <prefix>]                        (finish an unfinished run)
 #   install-native-session.sh --uninstall [--root <prefix>]
 #
 # The bundle layout and what is installed where: README.md next to this file.
 # --root prefixes every path on the target, for tests. --user names the account of taos-mobile.service.
+# The four modes exclude each other: --bundle is a plain install, --stage puts a version aside under
+# /var/lib/taos-native-session/next, --recover finishes a run that was killed or lost power, --uninstall
+# removes everything. --stage needs --bundle; --recover and --uninstall take no bundle.
 #
 # Every change is noted in an undo journal, on the disk, before it is made, so a run that failed, was killed or lost
-# power puts back what was there. One run at a time, and never under a running native session.
-# installed.list is the running total of all good runs, and is what --uninstall works from.
+# power puts back what was there. One run at a time, and never under a running native session (--stage excepted).
+# installed.list is the running total of all good runs, and is what --uninstall works from. installed.id names the
+# version that is installed, and a copy counts as installed only when its own id equals it.
 set -eu
 umask 022
 
@@ -21,11 +27,11 @@ TREES="/opt/taos/shell /opt/taos/shell.previous /opt/taos/kwin"
 TAB=$(printf '\t')
 NL='
 '
-BUNDLE= ROOT= USER_NAME= UNINSTALL=0 OPEN=0
+BUNDLE= ROOT= USER_NAME= UNINSTALL=0 RECOVER=0 STAGE=0 OPEN=0
 
 die() { echo "install-native-session: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
-usage() { echo "usage: install-native-session.sh --bundle <dir> | --uninstall [--root <prefix>] [--user <name>]" >&2; exit 2; }
+usage() { echo "usage: install-native-session.sh --bundle <dir> | --stage --bundle <dir> | --recover | --uninstall [--root <prefix>] [--user <name>]" >&2; exit 2; }
 # The account name that goes into the lock rule's JavaScript must be a safe POSIX
 # name for polkit: first character a-z or _, every character a-z, 0-9, _ or -, at
 # most 32. One function for BOTH places the name is checked (--user, and the name
@@ -70,10 +76,24 @@ while [ $# -gt 0 ]; do
         --root) [ $# -ge 2 ] || usage; ROOT=$2; shift 2 ;;
         --user) [ $# -ge 2 ] || usage; USER_NAME=$2; shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
+        --recover) RECOVER=1; shift ;;
+        --stage) STAGE=1; shift ;;
         *) usage ;;
     esac
 done
-[ "$UNINSTALL" = 1 ] || [ -n "$BUNDLE" ] || usage
+# The modes exclude each other: a plain install, a stage, a recover or an uninstall, never two. A stage names the
+# bundle it puts aside; an uninstall and a recover take no bundle.
+case $UNINSTALL$RECOVER in 11) usage ;; esac
+if [ "$UNINSTALL" = 1 ] || [ "$RECOVER" = 1 ]; then
+    [ -z "$BUNDLE" ] || usage
+fi
+if [ "$STAGE" = 1 ]; then
+    [ -n "$BUNDLE" ] || usage
+    [ "$UNINSTALL" = 0 ] && [ "$RECOVER" = 0 ] || usage
+fi
+# A bare run with no mode flag is a plain install and needs --bundle, UNLESS it runs from the staged copy
+# ($STATE/applying/kwin), which carries its own bundle and takes no flag. That case is settled below, in the
+# FROM_COPY detection, so no usage is fired here.
 # An account name given on the command line must be a valid POSIX name for polkit's
 # JS: first a-z or _, then a-z, 0-9, _ or -, at most 32 (valid_polkit_name, the one
 # function both checks use). Refuse an odd name here, before anything is read or
@@ -93,12 +113,17 @@ grep -q '^ID="\{0,1\}postmarketos"\{0,1\}$' "$ROOT/etc/os-release" 2>/dev/null |
 [ "$(uname -m)" = aarch64 ] || die "this machine is not aarch64"
 
 # One run at a time: a second one would take the first one's journal for a dead run's and undo it. The lock is on a
-# directory that is always there, so a refused run leaves nothing behind.
+# directory that is always there, so a refused run leaves nothing behind. Busy means exit 75 in every mode (the boot
+# step tells "busy" from "bad" by it); no other failure uses 75.
 exec 9<"$ROOT/etc"
-flock -n 9 || die "another install or uninstall is running"
-case $(systemctl is-active taos-mobile.service 2>/dev/null || true) in
-    active|activating|reloading|deactivating) die "the native session is running: go back first (taos-session-mode kiosk)" ;;
-esac
+flock -n 9 || { echo "install-native-session: another install or uninstall is running" >&2; exit 75; }
+# A plain install, an uninstall and a recover never run under a native session. A stage does: putting a version
+# aside while the session runs is the whole point of it.
+if [ "$STAGE" = 0 ]; then
+    case $(systemctl is-active taos-mobile.service 2>/dev/null || true) in
+        active|activating|reloading|deactivating) die "the native session is running: go back first (taos-session-mode kiosk)" ;;
+    esac
+fi
 unit_uid=$(sed -n 's/^User=//p' "$HERE/systemd/taos-mobile.service")
 
 # ---- the journal ----------------------------------------------------------------------------------------------
@@ -164,19 +189,237 @@ trap 'exit 1' INT TERM HUP
 # A run is committed by one rename, undo -> done. Then only the leftovers are left to remove.
 finish() { rm -rf "$ROOT/opt/taos/shell.previous.taos-old" "$ROOT/opt/taos/kwin.taos-old" "$ROOT$HOLD"; }
 
-# A run that was killed (power loss, kill -9) left its journal behind: finish it, one way or the other.
+# ---- the versions: copies under $STATE, next, applying, current, previous, refused --------------------
+# Every good install leaves its own copy; the copy is what is installed, so a version can be put aside while the
+# session runs, kept, and an unfinished run finished from outside. installed.id names the version that is installed;
+# a folder counts as installed only when its own id equals it, never because of an exit code.
+
+is_elf() { [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = 7f454c46 ]; }
+# 64 bit, little endian, e_machine 183 (aarch64)
+is_aarch64() {
+    h=$(od -An -tx1 -N20 "$1" | tr -d ' \n')
+    case $h in 7f454c460201*) [ "$(printf '%s' "$h" | cut -c37-40)" = b700 ] ;; *) return 1 ;; esac
+}
+
+# copy_id <folder>: the id of a copy, the sha256 of its SUMS file. <folder> is a name under $STATE.
+copy_id() { [ -f "$ROOT$STATE/$1/SUMS" ] && sha256sum "$ROOT$STATE/$1/SUMS" | cut -d' ' -f1; }
+
+# same_id <a> <b>: true only when BOTH are non-empty and equal. An empty id never equals anything
+# (tsk-4twa3f round 2, point 4): a missing installed.id and a copy without SUMS must never match each
+# other, or --recover would take a version that was never installed.
+same_id() { [ -n "$1" ] && [ "$1" = "$2" ]; }
+
+# make_copy <folder>: one copy with the layout of the card, because the installer reads $HERE/../kiosk.
+# kwin/ without tests, __pycache__ and *.pyc; the two kiosk files the installer reads outside its own folder; the
+# bundle. Root-owned, not writable for group or others, SUMS written last, then synced.
+make_copy() {
+    dest=$ROOT$STATE/$1
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    cp -a "$HERE" "$dest/kwin"
+    rm -rf "$dest/kwin/tests"
+    (cd "$dest/kwin" && find . -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null; true)
+    (cd "$dest/kwin" && find . -name '*.pyc' -type f -exec rm -f {} + 2>/dev/null; true)
+    mkdir -p "$dest/kiosk/bin" "$dest/kiosk/etc"
+    cp -a "$HERE/../kiosk/bin/taos-session-mode" "$dest/kiosk/bin/"
+    cp -a "$HERE/../kiosk/etc/50-taos-session.rules" "$dest/kiosk/etc/"
+    cp -a "$BUNDLE" "$dest/bundle"
+    chown -R 0:0 "$dest" 2>/dev/null || true
+    chmod -R go-w "$dest"
+    (cd "$dest" && LC_ALL=C find . -type f ! -name SUMS | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done) >"$dest/SUMS"
+    sync
+}
+
+# check_copy <folder>: refuse a copy that is not good, ALWAYS on the copy, never only on the source. Links and special
+# files, an owner that is not the one wanted, anything writable for group or others (the folder, $STATE and every
+# entry), a file missing from or extra to SUMS, a wrong sum, and the bundle's MANIFEST inside the copy. The owner it
+# wants is 0; only with --root it is the owner of $ROOT/etc, and the check is NOT skipped there.
+check_copy() {
+    dest=$ROOT$STATE/$1
+    want=0
+    if [ -n "$ROOT" ]; then want=$(stat -c %u "$ROOT/etc" 2>/dev/null) || want=0; fi
+    [ -d "$dest" ] || die "the copy $1 is not there"
+    odd=$(cd "$dest" && find . ! -type f ! -type d)
+    [ -z "$odd" ] || die "the copy holds links or special files (copy with cp -L): $odd"
+    bad=
+    for d in "$ROOT$STATE" "$dest"; do
+        [ -d "$d" ] || continue
+        info=$(stat -c '%u %a' "$d" 2>/dev/null) || die "could not read $d"
+        set -- $info
+        [ "$1" = "$want" ] || bad="$bad $d is owned by uid $1, not $want"
+        [ $((0$2 & 0022)) -eq 0 ] || bad="$bad $d is writable by group or others (mode $2)"
+    done
+    [ -z "$bad" ] || die "the copy is not right:$bad"
+    # Every entry, by its full path, so the owner and mode are read the same way a tool would see it.
+    find "$dest" \( -type f -o -type d \) | while IFS= read -r p; do
+        info=$(stat -c '%u %a' "$p" 2>/dev/null) || exit 1
+        set -- $info
+        [ "$1" = "$want" ] || { echo "${p#"$dest"} is owned by uid $1, not $want"; exit 1; }
+        [ $((0$2 & 0022)) -eq 0 ] || { echo "${p#"$dest"} is writable by group or others (mode $2)"; exit 1; }
+    done || die "an entry of the copy is not root-owned or is writable by group or others"
+    listed=$(cd "$dest" && sed 's/^[0-9a-f]\{64\} [ *]//; s|^\./||' SUMS | LC_ALL=C sort)
+    actual=$(cd "$dest" && find . -type f ! -name SUMS | sed 's|^\./||' | LC_ALL=C sort)
+    [ "$listed" = "$actual" ] || die "SUMS does not list exactly the files in the copy"
+    (cd "$dest" && sha256sum -c SUMS >/dev/null 2>&1) || die "a file of the copy does not match its sum"
+    (cd "$dest/bundle" && sha256sum -c MANIFEST >/dev/null 2>&1) || die "the copy's bundle does not match its MANIFEST"
+    return 0
+}
+
+# bytes_of <dir>: total size in bytes of the files of a folder, as find reports them.
+bytes_of() { (cd "$1" && find . -type f -exec stat -c %s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}'); }
+
+# space_check: $STATE's file system must have twice the size of kwin + kiosk files + bundle, plus 100 MB, or the run
+# is refused BEFORE anything is copied.
+space_check() {
+    fs=$ROOT$STATE
+    while [ ! -d "$fs" ]; do fs=$(dirname "$fs"); done
+    kwin_bytes=$(( $(cd "$HERE" && find . -type f ! -path './tests/*' ! -path '*/__pycache__/*' ! -name '*.pyc' -exec stat -c %s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}') ))
+    kiosk_bytes=$(( $(stat -c %s "$HERE/../kiosk/bin/taos-session-mode" 2>/dev/null || echo 0) + $(stat -c %s "$HERE/../kiosk/etc/50-taos-session.rules" 2>/dev/null || echo 0) ))
+    bundle_bytes=$(bytes_of "$BUNDLE")
+    size_kb=$(( (kwin_bytes + kiosk_bytes + bundle_bytes) / 1024 + 1 ))
+    need_kb=$(( 2 * size_kb + 100 * 1024 ))
+    avail_kb=$(df -Pk "$fs" | awk 'NR==2 {print $4}')
+    [ -n "$avail_kb" ] && [ "$avail_kb" -ge "$need_kb" ] || die "not enough space on $fs: $avail_kb KiB free, $need_kb KiB needed (twice the version plus 100 MB)"
+}
+
+# rotate: after the commit, and at the end of --recover. Take incoming or applying ONLY when its id equals
+# installed.id (tsk-4twa3f round 2, points 3 and 4): a leftover incoming of another version is not the installed
+# version, so it is removed and the run goes on with applying; an empty id never equals anything. Rename only; no
+# path below $HERE is used afterwards, so the script may lie in the folder being renamed. A failure here is a
+# warning and the install stands (point 5): at the FIRST failed removal or rename, stop rotating (the order
+# applying, next, trial is kept), print the one warning, and go on. The renames are NOT wrapped in set +e: a
+# failure must still be caught (the rc below), and a run killed between the two renames must leave the half done
+# for --recover to finish, not a rotate that says it finished.
+rotate() {
+    ROTATED=0
+    ROTATED_LEFTOVER=0
+    # || true: a missing installed.id (a first install, or a recover with nothing committed) must not end the run
+    # under set -e; an empty id then simply never matches (point 4).
+    id_now=$(cat "$ROOT$STATE/installed.id" 2>/dev/null || true)
+    src=
+    # incoming counts only when its own id is the installed one; a leftover of another version is removed.
+    if [ -d "$ROOT$STATE/incoming" ] && same_id "$(copy_id incoming)" "$id_now"; then
+        src=incoming
+    elif [ -d "$ROOT$STATE/applying" ] && same_id "$(copy_id applying)" "$id_now"; then
+        src=applying
+    fi
+    # A leftover incoming that is NOT the version being promoted: remove it FIRST, then go on (round 3, point 3).
+    # This covers both an empty src and a matching applying with a stale incoming beside it. An empty id never
+    # matches (point 4), so a leftover without an id is removed too. If the removal fails, warn and stop.
+    if [ -d "$ROOT$STATE/incoming" ] && [ "$src" != incoming ]; then
+        rm -rf "$ROOT$STATE/incoming" || { warn "rotate could not remove a leftover incoming; the install stands, run --recover"; return 0; }
+        ROTATED_LEFTOVER=1
+    fi
+    [ -n "$src" ] || { ROTATED=$ROTATED_LEFTOVER; return 0; }
+    if [ "$src" = incoming ]; then
+        # a good PLAIN install: nothing older may go over it at the next start, so first the leftovers go, in this
+        # order, and only then is the version promoted. An applying that is being installed is not touched here.
+        # A failed removal stops the rotating and leaves the order as it is (point 5); the install stands.
+        rm -rf "$ROOT$STATE/applying" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -rf "$ROOT$STATE/next" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -f "$ROOT$STATE/trial" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        sync
+    fi
+    # applying being installed: next and trial are left alone.
+    rc=0
+    if [ -d "$ROOT$STATE/current" ] && same_id "$(copy_id current)" "$id_now"; then
+        rm -rf "$ROOT$STATE/$src" || rc=1   # the same version again: the folder that was installed is dropped, previous is kept
+    elif [ -d "$ROOT$STATE/current" ]; then
+        rm -rf "$ROOT$STATE/previous" || rc=1
+        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        mv "$ROOT$STATE/current" "$ROOT$STATE/previous" && sync || rc=1
+        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1
+    else
+        mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1   # after a cut between the two renames, or a refusal
+    fi
+    [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+    # ROTATED is set only after the last successful step (round 3, point 2): a rotate that failed above returned
+    # already, so reaching here means the version was promoted into place.
+    ROTATED=1
+    return 0
+}
+
+# stage_mode: --stage. Puts a version aside under $STATE/next while the session may run. Touches nothing outside
+# $STATE and calls neither daemon-reload nor any start or stop.
+stage_mode() {
+    BUNDLE=$(cd "$BUNDLE" && pwd) || die "no such bundle directory"
+    check_bundle
+    [ -f "$ROOT$STATE/installed.list" ] || die "nothing is installed, install first"
+    [ -f "$ROOT$STATE/installed.id" ] || warn "this version was installed before installed.id existed: this one update has no way back"
+    [ ! -e "$ROOT$HOLD" ] || die "an unfinished run left a journal in $STATE/txn; finish it first with --recover"
+    # A waiting update is not lost (round 3, point 1): a plain install whose rotate failed can leave `incoming`
+    # with the installed version. A later --stage would put the update in `next`, and the next start's rotate
+    # would then remove applying, next and trial over a good plain install, losing the update without a word.
+    # So when `incoming` is there, rotate first: it only moves folders under $STATE, so it is allowed while the
+    # session runs. If `incoming` is still there afterwards it could not be removed: refuse, leave `next` alone.
+    if [ -d "$ROOT$STATE/incoming" ]; then
+        rotate
+        if [ -d "$ROOT$STATE/incoming" ]; then
+            die "an earlier install is not finished, run --recover first"
+        fi
+    fi
+    space_check
+    rm -rf "$ROOT$STATE/next.partial"
+    make_copy next.partial
+    check_copy next.partial
+    if [ "$(copy_id next.partial)" = "$(cat "$ROOT$STATE/installed.id" 2>/dev/null)" ]; then
+        echo "already installed"
+        rm -rf "$ROOT$STATE/next.partial"
+        sync
+        return 0
+    fi
+    rm -rf "$ROOT$STATE/next"
+    mv "$ROOT$STATE/next.partial" "$ROOT$STATE/next"
+    sync
+    echo "staged the version in $STATE/next; it is installed at the next start"
+    return 0
+}
+
+# check_bundle: the read-only checks of a bundle, run before a copy is made or an install is started.
+check_bundle() {
+    [ -f "$BUNDLE/MANIFEST" ] || die "the bundle has no MANIFEST"
+    odd=$(cd "$BUNDLE" && find . ! -type f ! -type d)
+    [ -z "$odd" ] || die "the bundle holds links or special files (copy with cp -L): $odd"
+    listed_files=$(cd "$BUNDLE" && sed 's/^[0-9a-f]\{64\} [ *]//; s|^\./||' MANIFEST | sort)
+    actual_files=$(cd "$BUNDLE" && find . -type f ! -path ./MANIFEST | sed 's|^\./||' | sort)
+    [ "$listed_files" = "$actual_files" ] || die "MANIFEST does not list exactly the files in the bundle"
+    (cd "$BUNDLE" && sha256sum -c MANIFEST >/dev/null 2>&1) || die "checksum mismatch against MANIFEST"
+    printf '%s\n' "$actual_files" | while IFS= read -r f; do
+        ! is_elf "$BUNDLE/$f" || is_aarch64 "$BUNDLE/$f" || die "$f is not an aarch64 ELF"
+    done
+    for f in bin/taos-bar bin/taos-launcher bin/taos-power-menu plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
+        [ -f "$BUNDLE/$f" ] && is_aarch64 "$BUNDLE/$f" || die "$f is missing or is not an aarch64 ELF"
+    done
+    for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher bin/taos-power-menu; do
+        [ -x "$BUNDLE/$f" ] || die "$f is missing or not executable"
+    done
+    [ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
+}
+
+# A run that was killed (power loss, kill -9) left its journal behind: finish it, one way or the other. UNDONE says
+# that something was finished or undone, so --recover knows whether to reload systemd afterwards.
+UNDONE=0
 recover() {
     if [ -f "$ROOT$STATE/installed.list.removing" ]; then
         echo "finishing an earlier uninstall"
         forget
+        UNDONE=1
     fi
-    present "$ROOT$HOLD" || return 0
-    if [ -f "$ROOT$HOLD/done" ]; then
-        finish
-    else
-        echo "undoing an earlier run that did not finish"
-        rollback || die "an earlier run could not be undone; nothing else was changed"
+    if present "$ROOT$HOLD"; then
+        if [ -f "$ROOT$HOLD/done" ]; then
+            finish
+            UNDONE=1
+        else
+            echo "undoing an earlier run that did not finish"
+            rollback || die "an earlier run could not be undone; nothing else was changed"
+            UNDONE=1
+        fi
     fi
+    # rotate belongs at the END of recover (tsk-4twa3f round 2, point 2), also when no journal is there: a version
+    # that was committed (its copy is in applying or incoming with the installed id) is promoted here, so a plain
+    # install that finds a committed version finishes the rotation too, and --recover does it the same way.
+    rotate
 }
 
 # ---- uninstall ------------------------------------------------------------------------------------------------
@@ -191,6 +434,13 @@ reload_user() {
 # The second half of an uninstall: everything is restored, now drop the backups. Only what the list names: each backup
 # by its path, then the directories that are left empty. Can be run again after an interruption.
 forget() {
+    # The versions and their marks, by exact name, before installed.list.removing goes: an uninstall cut here is
+    # finished by the next one. $STATE goes away when it is empty, as today.
+    for name in next applying current previous refused next.partial incoming; do
+        rm -rf "$ROOT$STATE/$name"
+    done
+    rm -f "$ROOT$STATE/trial" "$ROOT$STATE/installed.id"
+    sync
     list=$ROOT$STATE/installed.list.removing
     dirs=$(awk -F'\t' '$1 == "D" { print $2 }' "$list" | sort -r)
     awk -F'\t' '$1 == "B" { print $2 }' "$list" | while IFS= read -r p; do rm -f "$ROOT$STATE/backup$p"; done
@@ -377,7 +627,7 @@ if [ "$UNINSTALL" = 1 ]; then
     # truncated); when that cannot be done, end with one clear line through die,
     # nothing removed.
     if [ -d "$ROOT/run" ]; then
-        if ! ( old_umask=$(umask); umask 077; exec 8<>"$ROOT/run/taos-screen-boot.lock" ) 2>/dev/null; then
+        if ! ( umask 077; exec 8<>"$ROOT/run/taos-screen-boot.lock" ) 2>/dev/null; then
             die "cannot open $ROOT/run/taos-screen-boot.lock; nothing removed"
         fi
         exec 8<>"$ROOT/run/taos-screen-boot.lock"
@@ -393,34 +643,72 @@ if [ "$UNINSTALL" = 1 ]; then
     exit 0
 fi
 
-# ---- checks: nothing is changed until all of them pass --------------------------------------------------------
-# First, so the checks see the phone as it was before a run that was killed, not half way through it.
-recover
-BUNDLE=$(cd "$BUNDLE" && pwd) || die "no such bundle directory"
-[ -f "$BUNDLE/MANIFEST" ] || die "the bundle has no MANIFEST"
-odd=$(cd "$BUNDLE" && find . ! -type f ! -type d)
-[ -z "$odd" ] || die "the bundle holds links or special files (copy with cp -L): $odd"
-listed_files=$(sed 's/^[0-9a-f]\{64\} [ *]//; s|^\./||' "$BUNDLE/MANIFEST" | sort)
-actual_files=$(cd "$BUNDLE" && find . -type f ! -path ./MANIFEST | sed 's|^\./||' | sort)
-[ "$listed_files" = "$actual_files" ] || die "MANIFEST does not list exactly the files in the bundle"
-(cd "$BUNDLE" && sha256sum -c MANIFEST >/dev/null 2>&1) || die "checksum mismatch against MANIFEST"
+# ---- recover: finish or undo a run that was killed or lost power, then rotate -----------------------------------
+# Same lock and same refusal while the session runs. Nothing is started. recover finishes or undoes an unfinished
+# run's journal and then rotates (point 2); applying, next, previous and refused are left. daemon-reload only when
+# something was undone. recover says what it did; the "nothing was changed" line is printed only when nothing
+# changed (point 7). Not undone = exit 1 and the journal stays.
+if [ "$RECOVER" = 1 ]; then
+    recover
+    if [ "$UNDONE" = 1 ]; then
+        systemctl daemon-reload
+    elif [ "$ROTATED" = 1 ] && [ "$ROTATED_LEFTOVER" = 1 ]; then
+        # only a leftover incoming of another version was removed; nothing was promoted (round 3, point 2)
+        echo "removed a leftover incoming; nothing else was changed"
+    elif [ "$ROTATED" = 1 ]; then
+        echo "rotated the committed version into place; nothing else was changed"
+    else
+        echo "nothing to do; nothing was changed"
+    fi
+    exit 0
+fi
 
-is_elf() { [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = 7f454c46 ]; }
-# 64 bit, little endian, e_machine 183 (aarch64)
-is_aarch64() {
-    h=$(od -An -tx1 -N20 "$1" | tr -d ' \n')
-    case $h in 7f454c460201*) [ "$(printf '%s' "$h" | cut -c37-40)" = b700 ] ;; *) return 1 ;; esac
+# ---- stage: put a version aside under $STATE/next, the session may run -------------------------------------------
+if [ "$STAGE" = 1 ]; then
+    stage_mode
+    exit 0
+fi
+
+# ---- checks: nothing is changed until all of them pass --------------------------------------------------------
+# A run whose own folder is $STATE/applying/kwin installs that folder, not a source folder: it is the copy the boot
+# step moved to applying. The bundle is the copy's own; --bundle is ignored there (said here, so nobody is surprised).
+# The decision is $HERE equal to $ROOT$STATE/applying/kwin, with --root or WITHOUT it: on the phone ROOT is empty and
+# the boot step runs from the real $STATE/applying/kwin, so a match must not need --root (tsk-4twa3f round 2, point 1).
+# The decision lives in a small function so the test can run exactly this part with HERE and ROOT set, the way the
+# boot step would. It is between the markers below; do not move the markers.
+# from_copy: begin
+from_copy() {
+    case $HERE in
+        "$ROOT$STATE/applying/kwin") return 0 ;;
+    esac
+    return 1
 }
-printf '%s\n' "$actual_files" | while IFS= read -r f; do
-    ! is_elf "$BUNDLE/$f" || is_aarch64 "$BUNDLE/$f" || die "$f is not an aarch64 ELF"
-done
-for f in bin/taos-bar bin/taos-launcher bin/taos-power-menu plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
-    [ -f "$BUNDLE/$f" ] && is_aarch64 "$BUNDLE/$f" || die "$f is missing or is not an aarch64 ELF"
-done
-for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher bin/taos-power-menu; do
-    [ -x "$BUNDLE/$f" ] || die "$f is missing or not executable"
-done
-[ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
+# from_copy: end
+FROM_COPY=0
+if from_copy; then
+    FROM_COPY=1
+    BUNDLE=$HERE/../bundle
+    [ -d "$BUNDLE" ] || die "the copy in $STATE/applying has no bundle to install from"
+else
+    [ -n "$BUNDLE" ] || usage
+fi
+# First, so the checks see the phone as it was before a run that was killed, not half way through it. recover now
+# rotates at its end (point 2), so a committed applying may have been promoted to current already: a run from
+# applying whose folder is then gone finds nothing to install. One clear line, exit 1, nothing changed.
+recover
+if [ "$FROM_COPY" = 1 ] && [ ! -d "$ROOT$STATE/applying" ]; then
+    echo "install-native-session: the version in $STATE/applying is no longer there (it was rotated or removed); nothing to install" >&2
+    exit 1
+fi
+if [ "$FROM_COPY" = 1 ]; then
+    # The copy is installed as it is: check IT, never the source. No space check and no new copy here.
+    check_copy applying
+else
+    BUNDLE=$(cd "$BUNDLE" && pwd) || die "no such bundle directory"
+    check_bundle
+    space_check
+fi
+
 
 [ -n "$USER_NAME" ] || USER_NAME=$(awk -F: -v u="$unit_uid" '$3 == u { print $1; exit }' "$ROOT/etc/passwd")
 account=$(awk -F: -v n="$USER_NAME" '$1 == n { print $3 ":" $6; exit }' "$ROOT/etc/passwd")
@@ -500,6 +788,25 @@ for d in $made; do mkdir "$ROOT$d"; done
 mkdir "$ROOT$HOLD"
 OPEN=1
 for d in $made; do journal dir "$d"; record D "$d"; done
+
+# ---- the version copy: every good install leaves its own copy, and installs from the COPY --------------------
+# Made INSIDE the transaction on purpose: on a first install $STATE itself is made by this run, and a failed or cut
+# run must leave neither the copy nor $STATE behind. `applying` is not in the journal: a failed run leaves it, its
+# caller decides. A run from $STATE/applying/kwin installs that folder as it is; every other run makes a checked
+# copy in `incoming` and installs from the copy, never from the source folder.
+INSTALLED_FOLDER=
+if [ "$FROM_COPY" = 1 ]; then
+    INSTALLED_FOLDER=applying
+else
+    journal gone "$STATE/incoming"
+    rm -rf "$ROOT$STATE/incoming"   # a leftover of an earlier run: two versions must never mix in one folder
+    make_copy incoming
+    check_copy incoming
+    INSTALLED_FOLDER=incoming
+    # From here on the install reads the copy, never the source folder.
+    HERE=$ROOT$STATE/incoming/kwin
+    BUNDLE=$ROOT$STATE/incoming/bundle
+fi
 
 # mkd <dir>: mkdir -p that can be undone
 mkd() {
@@ -736,6 +1043,11 @@ if [ -d "$ROOT$HOLD/backup" ]; then
     mkd "$STATE/backup"
     cp -a "$ROOT$HOLD/backup/." "$ROOT$STATE/backup/"
 fi
+# THE RULE: installed.id holds the id of the version that is installed. It is written inside the transaction with
+# keep, just before installed.list, so it changes and goes back together with the files. A folder counts as
+# installed when its id equals installed.id, never because of an exit code.
+keep "$STATE/installed.id"
+copy_id "$INSTALLED_FOLDER" >"$ROOT$STATE/installed.id"
 [ -f "$ROOT$STATE/installed.list" ] || journal gone "$STATE/installed.list"
 touch "$ROOT$STATE/installed.list" "$ROOT$HOLD/list.add"
 # A path keeps the first kind it was recorded with: a later run must not turn an original (B) into one of ours (F).
@@ -751,6 +1063,7 @@ mv "$ROOT$HOLD/undo" "$ROOT$HOLD/done"
 OPEN=0
 sync
 finish
+rotate
 reload_user
 power_key_access give
 [ -x "$ROOT/usr/bin/setfacl" ] || warn "/usr/bin/setfacl is missing (package acl): the session cannot read the power key, so the key does nothing until it is there and the phone has booted again"
@@ -769,4 +1082,4 @@ if [ -f "$ROOT$conf" ]; then
 fi
 echo "installed the native session beside the kiosk; nothing was enabled or started"
 echo "the power key setting for logind counts from the next boot; logind was not restarted"
-echo "switch with: taos-session-mode native   undo this install with: $0 --uninstall"
+echo "switch with: taos-session-mode native   undo this install with: $STATE/current/kwin/install-native-session.sh --uninstall"
