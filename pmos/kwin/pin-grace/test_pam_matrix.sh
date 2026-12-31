@@ -176,9 +176,11 @@ if su -s /bin/sh "$TEST_USER" -c "/usr/libexec/taos-pin-grace status" >/dev/null
 fi
 
 # 3. Re-establish record with right PIN, then change PIN via real base-password -> record gone
+# Note: pamtester is not setuid root, so chauthtok runs as root (just like setuid /usr/sbin/passwd
+# holds euid 0 to lock /etc/shadow).
 printf '%s\n' "$TEST_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
 [ -f "$REC" ] || { echo "FAIL: record not re-created" >&2; exit 1; }
-printf '%s\n%s\n%s\n' "$TEST_PIN" "$NEW_PIN" "$NEW_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_PW' '$TEST_USER' chauthtok" >/dev/null
+printf '%s\n%s\n' "$NEW_PIN" "$NEW_PIN" | pamtester "$SVC_PW" "$TEST_USER" chauthtok >/dev/null
 [ ! -e "$REC" ] || { echo "FAIL: record still exists after PIN change" >&2; exit 1; }
 
 echo "PASS: real 4755 taos-pin-grace binary verified (unlock, wrong PIN clear, PIN change clear)"

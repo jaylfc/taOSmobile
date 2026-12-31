@@ -16,7 +16,7 @@
  * - Non-blocking per-UID flock + CLOCK_BOOTTIME next_try_allowed_at_ns counted
  *   UP BEFORE PAM check, reset only on PAM success; zero sleeping.
  * - Race-free clear: clear updates <uid>.cleared without taking the lock;
- *   record checks <uid>.cleared before rename so a concurrent clear always wins.
+ *   record checks <uid>.cleared before and after rename so a concurrent clear always wins.
  * - Candidate PIN read from stdin (max 128 bytes) and wiped with explicit_bzero
  *   on every exit path.
  * - Timing note: Alpine/postmarketOS sha512 crypt (5000 rounds) is expected to
