@@ -113,6 +113,8 @@ for f in "$apps"/*.desktop; do
 done
 cp -r "$here/../../taos/native/apps/icons/hicolor" /usr/local/share/icons/
 sock=$(find $XDG_RUNTIME_DIR -name 'sway-ipc*' | head -1)
+# taos-kwin-session exports the profile for every program; without it the bar takes its desktop form.
+export TAOS_KWIN_PROFILE=mobile
 set -a; . "$bundle/kwin/profiles/mobile/shell.env"; set +a
 export QT_QUICK_BACKEND=software
 case $(taos-wallpaper path --size 1080x2400) in
