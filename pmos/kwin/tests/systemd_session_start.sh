@@ -1287,6 +1287,10 @@ systemctl daemon-reload
 mode part8
 reset
 setting native
+# Part 7 ends with the kiosk enabled, and then taos-screen-start starts nothing (a
+# rule, not a fault). The phone this part is about has native as its normal screen.
+systemctl disable taos-kiosk.service 2>/dev/null
+[ "$(systemctl is-enabled taos-kiosk.service)" != enabled ] || fail "part8: the kiosk is still enabled, nothing below would start"
 
 # The baseline: version A installed and its session running. A is started by
 # hand (no trial): it is the phone's normal screen, not an update.
@@ -1297,6 +1301,9 @@ rm -f "$STATE/trial"
 : >"$LOG"; rm -f /run/taos-start-test.healthy
 systemctl start --no-block taos-mobile.service
 wait_for 30 taos-mobile active || fail "part8: A's session did not come up"
+# "active" comes before the session's first line, so wait for the line.
+n=50
+while [ "$n" -gt 0 ] && ! grep -q 'version=A' "$LOG"; do sleep 0.2; n=$((n - 1)); done
 grep -q 'version=A' "$LOG" || fail "part8: A's session did not run"
 
 # 8a: put version B aside WHILE the session runs, then start the screen step
@@ -1342,7 +1349,11 @@ make_version "$STATE/current" X
 make_version "$STATE/previous" F
 xid=$(sha256sum "$STATE/current/SUMS" | cut -d' ' -f1)
 echo "$xid" >"$STATE/installed.id"
-echo "tried $xid" >"$STATE/trial"   # the version in current never came up
+# `new`, not `tried`: taos-screen-start marks it and starts X, X fails, and the
+# FALLBACK brings F back. With `tried` the start itself would go back to F and the
+# fallback's native block would never run.
+echo "new $xid" >"$STATE/trial"
+fid=$(sha256sum "$STATE/previous/SUMS" | cut -d' ' -f1)
 # Make every version fail in its first second, at ExecStartPre (the pin check).
 printf '#!/bin/sh\nexit 1\n' >/usr/local/bin/taos-mobile-pin-check
 : >"$LOG"; rm -f /run/taos-start-test.healthy
@@ -1350,7 +1361,9 @@ systemctl restart taos-screen.service || fail "part8: the screen step did not ru
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do sleep 0.2; n=$((n - 1)); done
 grep -q 'no status page is installed' "$LOG" || fail "part8: the dark row did not run for the failing version"
-echo "part8 8c: dark row ran (kiosk=$(state taos-kiosk))"
+grep -q 'the old version is installed; starting it once' "$LOG" || fail "part8: the fallback did not bring the old version back (8c)"
+[ "$(cat "$STATE/installed.id")" = "$fid" ] || fail "part8: the way back is not the installed version (8c)"
+echo "part8 8c: the way back was started once, failed too, dark row ran (kiosk=$(state taos-kiosk))"
 printf '#!/bin/sh\nexit 0\n' >/usr/local/bin/taos-mobile-pin-check
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
