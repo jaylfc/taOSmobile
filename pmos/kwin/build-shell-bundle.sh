@@ -72,7 +72,11 @@ sed 's/"\(dark\|light\)": {[^}]*"1080x2400": "\([^"]*\)"[^}]*}/"\1": {"1080x2400
     mkdir -p "$out/wallpapers/$(dirname "$f")"
     cp "$wp/share/taos/wallpapers/$f" "$out/wallpapers/$f"
 done
-! grep -qE '"(3840|3440|5120)x' "$out/wallpapers/index.json" || { echo "wallpapers: the list names a size the bundle does not have" >&2; exit 1; }
+# The list and the folder must say the same, and nothing but the phone's size: also catches a list in another layout and a failed copy.
+[ -z "$(grep -oE '"[0-9]+x[0-9]+"' "$out/wallpapers/index.json" | grep -vx '"1080x2400"')" ] || { echo "wallpapers: the list names another size than the phone's" >&2; exit 1; }
+grep -oE '"1080x2400": *"[^"]*"' "$out/wallpapers/index.json" | sed 's/.*: *"//; s/"$//' | sort -u >/tmp/wp-named
+(cd "$out/wallpapers" && find . -type f ! -name index.json | sed 's|^\./||' | sort) >/tmp/wp-files
+[ -s /tmp/wp-named ] && cmp -s /tmp/wp-named /tmp/wp-files || { echo "wallpapers: the list and the pictures differ" >&2; exit 1; }
 sed "s|^dir=.*|dir=\${TAOS_WALLPAPER_DIR:-$P/wallpapers}|" "$wp/bin/taos-wallpaper" >"$out/bin/taos-wallpaper"
 chmod 755 "$out/bin/taos-wallpaper"
 for v in dark light; do
