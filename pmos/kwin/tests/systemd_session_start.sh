@@ -603,9 +603,9 @@ P6_OURS="$polkit_status_rule $polkit_lock_rule"
 # Display slot whatever was open before.
 #
 # CI-ONLY: this part installs units and an account and runs on a throwaway machine as root with
-# TAOS_THROWAWAY=1. This seat is uid 996 with no logind, so the real-systemd proof runs on the CI
-# runner, not here. taos-dev runs CI on the tests-only commit (scenario (a) must be RED on Display,
-# and for that reason) and on the repair commit (green).
+# TAOS_THROWAWAY=1, so the real-systemd proof runs on the CI runner. taos-dev runs CI on the
+# tests-only commit (scenario (a) must be RED on Display, and for that reason) and on the repair
+# commit (green).
 # =================================================================================================
 
 # pkcheck_refused_process TRIPLE ACTION: exit 1 means our rule refused it. Poll up to 10 s for
@@ -690,13 +690,18 @@ p6_start_scope() {
     return 0
 }
 
-# p6_ask_seat0 TAG: the questions both scenarios ask. The seat0 phone session decides the
+# p6_ask_seat0 TAG CODES: the questions both scenarios ask. The seat0 phone session decides the
 # user-scope process's reboot and power-off, whatever the Display session says: hint yes = refused
-# (exit 1), hint no = not refused (0, 2 or 3). One shell function, not a copy (taos-dev 18039). It
-# re-reads the process triple and confirms the scope process is still the same one on every call, so
-# the second scenario never reuses the first's stale ids.
+# (exit 1), hint no = one of CODES, and nothing else. One shell function, not a copy (taos-dev 18039).
+# CODES is the accepted set with hint no: "0" in scenario (a), where a tty stand-in is open and the
+# phone's wayland session is the Display session, so exactly 0 is the new behaviour and 2 (the
+# password prompt) is the very fault of the card; "0 2 3" in scenario (b), where the stand-in is the
+# Display session and says no, so only the refusal while locked proves the seat0 rule. The loop waits
+# for the wanted code, not for the first of the three. It re-reads the process triple and confirms the
+# scope process is still the same one on every call, so the second scenario never reuses the first's
+# stale ids.
 p6_ask_seat0() {
-    TAG="$1"
+    TAG="$1"; CODES="${2:-0 2 3}"
     guard_session
     if [ -z "$UPID" ] || [ -z "$UPSTART" ] || [ "$(proc_start "$UPID")" != "$UPSTART" ]; then
         fail "polkit: $TAG: the user-scope process is gone or was replaced; the question cannot be asked"
@@ -716,7 +721,8 @@ p6_ask_seat0() {
         done
         case $rc in
             1) echo "polkit: $TAG: hint yes, $a is refused (exit 1)" ;;
-            0|2|3) fail "polkit: $TAG: hint yes, $a was NOT refused although the seat0 session is locked" ;;
+            0) fail "polkit: $TAG: hint yes, $a was NOT refused although the seat0 session is locked" ;;
+            2) fail "polkit: $TAG: hint yes, $a asked for the password although the seat0 session is locked" ;;
             *) fail "polkit: $TAG: hint yes, $a gave an error code ($rc), expected 1" ;;
         esac
     done
@@ -726,18 +732,21 @@ p6_ask_seat0() {
     UTRI=$(proc_triple "$UPID")
     [ -n "$UTRI" ] || { fail "polkit: $TAG: cannot read the user-scope process triple for $UPID"; return 1; }
     for a in reboot power-off; do
-        n=50; rc=""
+        n=50; rc=""; got=0
         while [ "$n" -gt 0 ]; do
             pkcheck --process "$UTRI" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
             rc=$?
-            case $rc in 0|2|3) break ;; esac
+            for c in $CODES; do
+                [ "$rc" = "$c" ] && got=1
+            done
+            [ "$got" = 1 ] && break
             sleep 0.2; n=$((n - 1))
         done
-        case $rc in
-            0|2|3) echo "polkit: $TAG: hint no, $a is not refused (exit $rc)" ;;
-            1) fail "polkit: $TAG: hint no, $a was refused although the seat0 session is unlocked" ;;
-            *) fail "polkit: $TAG: hint no, $a gave an error code ($rc), expected 0, 2 or 3" ;;
-        esac
+        if [ "$got" = 1 ]; then
+            echo "polkit: $TAG: hint no, $a is accepted (exit $rc, one of $CODES)"
+        else
+            fail "polkit: $TAG: hint no, $a gave $rc, expected one of $CODES"
+        fi
     done
     set_hint false >/dev/null 2>&1 || true
     return 0
@@ -904,7 +913,10 @@ if [ -n "$SSHPID" ]; then
         else
             p6_start_scope || true
             if [ -n "$UPID" ]; then
-                p6_ask_seat0 "scenario (a)" || true
+                # scenario (a): the tty stand-in is open and the phone's wayland session is the
+                # Display session, so with hint no reboot and power-off must give EXACTLY 0 (2 is
+                # the very fault of the card) and with hint yes exactly 1.
+                p6_ask_seat0 "scenario (a)" "0" || true
             fi
         fi
     fi
@@ -944,8 +956,9 @@ if [ -n "$SSHPID" ]; then
             p6_start_scope || true
             if [ -n "$UPID" ]; then
                 # the user-scope process is refused while the phone (seat0) is locked, although the
-                # Display session (the stand-in) says no: the seat0 session decides.
-                p6_ask_seat0 "scenario (b)" || true
+                # Display session (the stand-in) says no: the seat0 session decides. With hint no
+                # the default stands (0, 2 or 3); with hint yes it must be refused (1).
+                p6_ask_seat0 "scenario (b)" "0 2 3" || true
                 # the stand-in's OWN process has a session id (the seatless one) and no seat, so the
                 # lock rule reads that session's hint (no) and lets the system default stand:
                 # auth_admin_keep, which answers 2 (needs authentication). 0 would mean an ssh login
