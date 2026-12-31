@@ -292,9 +292,12 @@ polkitd, and tested in node with a stand-in for polkit (`pmos/kwin/tests/test_po
   mean NO. A process the launcher starts through `systemd-run --user --scope` lives under `user@UID.service`, not in the
   login session, so polkit gives it an empty `subject.session`; the rule then asks logind for the account's OWN seat0
   session (`loginctl show-user <name> -p Sessions --value`, then `show-session <id> -p Seat -p LockedHint` per id,
-  parsed by key) and uses its LockedHint. It is the seat0 session that decides, NOT the Display session: the phone's
-  session opens as type tty, the same rank as an ssh login, and logind keeps the older one on a tie, so with ssh open
-  first the Display session can be the ssh one and its `no` would unlock a locked phone. The default stands only when
+  parsed by key) and uses its LockedHint. It is the seat0 session that decides, NOT the Display
+  session. A tty ssh login can no longer be the Display session, because `taos-mobile.service`
+  opens its login as type wayland and logind ranks a graphical session above a tty one; another
+  graphical session (an ssh login that also sets `XDG_SESSION_TYPE=wayland`) can be, and on a tie
+  logind keeps the older one, so the seat0 rule stays needed: the Display session's `no` must never
+  unlock a locked phone. The default stands only when
   at least one session is on seat0 AND every seat0 session says `no`; no seat0 session, an error, an odd id, a missing
   or doubled key, or more than 16 ids all mean NO. A process in an ssh login keeps the system's default, which asks
   for the password; the rule closes the phone's own screen. It fires ONLY for the phone's session account, the one

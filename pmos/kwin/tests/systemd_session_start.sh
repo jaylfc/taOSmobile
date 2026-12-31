@@ -603,9 +603,9 @@ P6_OURS="$polkit_status_rule $polkit_lock_rule"
 # Display slot whatever was open before.
 #
 # CI-ONLY: this part installs units and an account and runs on a throwaway machine as root with
-# TAOS_THROWAWAY=1. This seat is uid 996 with no logind, so the real-systemd proof runs on the CI
-# runner, not here. taos-dev runs CI on the tests-only commit (scenario (a) must be RED on Display,
-# and for that reason) and on the repair commit (green).
+# TAOS_THROWAWAY=1, so the real-systemd proof runs on the CI runner. taos-dev runs CI on the
+# tests-only commit (scenario (a) must be RED on Display, and for that reason) and on the repair
+# commit (green).
 # =================================================================================================
 
 # pkcheck_refused_process TRIPLE ACTION: exit 1 means our rule refused it. Poll up to 10 s for
@@ -625,17 +625,20 @@ pkcheck_refused_process() {
 
 # p6_stop_scope: stop the user-scope proof unit and wait until its process is gone (taos-dev 18039
 # scenario (a): "stop the session, the stand-in and the scope, and wait until all are gone").
+# UPID and UPSTART are cleared on EVERY way out (taosmobile-dev 18049 item 4): an early return that
+# leaves them set would let the next scenario ask about a process that is gone or was replaced.
 p6_stop_scope() {
-    [ -n "${UPID:-}" ] || return 0
-    kill "$UPID" 2>/dev/null || true
-    runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 \
-        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
-        systemctl --user stop taos-p6-userscope.scope >/dev/null 2>&1 || true
-    n=25
-    while [ "$n" -gt 0 ]; do
-        [ -d "/proc/$UPID" ] || return 0
-        sleep 0.2; n=$((n - 1))
-    done
+    if [ -n "${UPID:-}" ]; then
+        kill "$UPID" 2>/dev/null || true
+        runuser -u "$ACCOUNT" -- env XDG_RUNTIME_DIR=/run/user/10000 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
+            systemctl --user stop taos-p6-userscope.scope >/dev/null 2>&1 || true
+        n=25
+        while [ "$n" -gt 0 ]; do
+            [ -d "/proc/$UPID" ] || break
+            sleep 0.2; n=$((n - 1))
+        done
+    fi
     UPID=""; UPSTART=""
 }
 
@@ -690,13 +693,18 @@ p6_start_scope() {
     return 0
 }
 
-# p6_ask_seat0 TAG: the questions both scenarios ask. The seat0 phone session decides the
+# p6_ask_seat0 TAG CODES: the questions both scenarios ask. The seat0 phone session decides the
 # user-scope process's reboot and power-off, whatever the Display session says: hint yes = refused
-# (exit 1), hint no = not refused (0, 2 or 3). One shell function, not a copy (taos-dev 18039). It
-# re-reads the process triple and confirms the scope process is still the same one on every call, so
-# the second scenario never reuses the first's stale ids.
+# (exit 1), hint no = one of CODES, and nothing else. One shell function, not a copy (taos-dev 18039).
+# CODES is the accepted set with hint no: "0" in scenario (a), where a tty stand-in is open and the
+# phone's wayland session is the Display session, so exactly 0 is the new behaviour and 2 (the
+# password prompt) is the very fault of the card; "0 2 3" in scenario (b), where the stand-in is the
+# Display session and says no, so only the refusal while locked proves the seat0 rule. The loop waits
+# for the wanted code, not for the first of the three. It re-reads the process triple and confirms the
+# scope process is still the same one on every call, so the second scenario never reuses the first's
+# stale ids.
 p6_ask_seat0() {
-    TAG="$1"
+    TAG="$1"; CODES="${2:-0 2 3}"
     guard_session
     if [ -z "$UPID" ] || [ -z "$UPSTART" ] || [ "$(proc_start "$UPID")" != "$UPSTART" ]; then
         fail "polkit: $TAG: the user-scope process is gone or was replaced; the question cannot be asked"
@@ -716,7 +724,8 @@ p6_ask_seat0() {
         done
         case $rc in
             1) echo "polkit: $TAG: hint yes, $a is refused (exit 1)" ;;
-            0|2|3) fail "polkit: $TAG: hint yes, $a was NOT refused although the seat0 session is locked" ;;
+            0) fail "polkit: $TAG: hint yes, $a was NOT refused although the seat0 session is locked" ;;
+            2) fail "polkit: $TAG: hint yes, $a asked for the password although the seat0 session is locked" ;;
             *) fail "polkit: $TAG: hint yes, $a gave an error code ($rc), expected 1" ;;
         esac
     done
@@ -726,18 +735,111 @@ p6_ask_seat0() {
     UTRI=$(proc_triple "$UPID")
     [ -n "$UTRI" ] || { fail "polkit: $TAG: cannot read the user-scope process triple for $UPID"; return 1; }
     for a in reboot power-off; do
-        n=50; rc=""
+        n=50; rc=""; got=0
         while [ "$n" -gt 0 ]; do
             pkcheck --process "$UTRI" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
             rc=$?
-            case $rc in 0|2|3) break ;; esac
+            for c in $CODES; do
+                [ "$rc" = "$c" ] && got=1
+            done
+            [ "$got" = 1 ] && break
+            sleep 0.2; n=$((n - 1))
+        done
+        if [ "$got" = 1 ]; then
+            echo "polkit: $TAG: hint no, $a is accepted (exit $rc, one of $CODES)"
+        else
+            fail "polkit: $TAG: hint no, $a gave $rc, expected one of $CODES"
+        fi
+    done
+    set_hint false >/dev/null 2>&1 || true
+    return 0
+}
+
+# p6_in_session_and_control TAG: the process INSIDE the phone's session (a subject WITH a session
+# id, the other path of the lock rule; the user-scope process and the stand-in are the other two),
+# then the control. Restored from main (taosmobile-dev 18049 items 1 and 2): the rewrite had dropped
+# both, so a "refused" answer could have another cause and the rule's session-id path went unproven.
+# hint yes: reboot, power-off and suspend are refused (exit 1). CONTROL: with the lock rule taken
+# away and the hint still yes, reboot is NOT refused; without this the check could pass for another
+# reason. hint no: reboot and power-off are EXACTLY 0 now (the phone is wayland and is the Display
+# session, so 2 would be the fault of the card); suspend keeps 0, 2 or 3 and only prints its code.
+p6_in_session_and_control() {
+    TAG="$1"
+    guard_session
+    # Item 6: set the hint and READ IT BACK, and fail when the read-back is not the value that was
+    # set. The fallback is the SAME busctl call run as the session's own account: loginctl
+    # lock-session only sends a signal and sets no hint, so it is not a way to set the hint (the
+    # owner's note). runuser -u runs the command directly, so it works for an account whose shell is
+    # nologin. The read-back is polled for a moment (the property can lag the call a little).
+    HINT=$(set_hint true)
+    echo "polkit: $TAG: LockedHint after set-true = '$HINT'"
+    [ "$HINT" = yes ] || { fail "polkit: $TAG: the hint read-back after set-true is '$HINT', expected yes"; return 1; }
+    # hint yes: reboot, power-off and suspend are refused.
+    for a in reboot power-off suspend; do
+        n=50; rc=""
+        while [ "$n" -gt 0 ]; do
+            triple=$(proc_triple "$PID")
+            [ -n "$triple" ] || { fail "polkit: $TAG: cannot read the process triple for $PID (the session ended during part 6)"; return 2; }
+            pkcheck --process "$triple" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
+            rc=$?
+            [ "$rc" = 1 ] && break
             sleep 0.2; n=$((n - 1))
         done
         case $rc in
-            0|2|3) echo "polkit: $TAG: hint no, $a is not refused (exit $rc)" ;;
-            1) fail "polkit: $TAG: hint no, $a was refused although the seat0 session is unlocked" ;;
-            *) fail "polkit: $TAG: hint no, $a gave an error code ($rc), expected 0, 2 or 3" ;;
+            1) echo "polkit: $TAG: hint yes, $a is refused (exit 1)" ;;
+            0) fail "polkit: $TAG: hint yes, $a was NOT refused" ;;
+            *) fail "polkit: $TAG: hint yes, $a gave an error code ($rc), expected 1" ;;
         esac
+    done
+    # CONTROL: with the lock rule taken away and the hint still yes, the answer is not the refusal.
+    # Without this the check could pass for another reason. Item 7: "not refused" is exactly 0, 2 or
+    # 3; 126 and 127 are errors and fail.
+    guard_session
+    mv "$polkit_lock_rule" "$polkit_lock_rule.off"
+    n=50; control_ok=0; rc=""
+    while [ "$n" -gt 0 ]; do
+        triple=$(proc_triple "$PID")
+        pkcheck --process "$triple" --action-id org.freedesktop.login1.reboot >/dev/null 2>&1
+        rc=$?
+        case $rc in 0|2|3) control_ok=1; break ;; esac
+        sleep 0.2; n=$((n - 1))
+    done
+    mv "$polkit_lock_rule.off" "$polkit_lock_rule"
+    case $rc in
+        0|2|3) echo "polkit: $TAG: control: with the lock rule removed, reboot is not refused (exit $rc)" ;;
+        1) fail "polkit: $TAG: control: the lock rule was removed but reboot was still refused; the check proves nothing" ;;
+        *) fail "polkit: $TAG: control: reboot gave an error code ($rc), expected 0, 2 or 3" ;;
+    esac
+    # hint no: reboot and power-off are EXACTLY 0 (the phone is wayland and is the Display session,
+    # so 2 would be the fault of the card); suspend keeps 0, 2 or 3 and only prints its code. Item 7:
+    # only 0, 2 and 3 count as "not refused"; 126 and 127 are errors and fail.
+    guard_session
+    HINT=$(set_hint false)
+    echo "polkit: $TAG: LockedHint after set-false = '$HINT'"
+    [ "$HINT" = no ] || { fail "polkit: $TAG: the hint read-back after set-false is '$HINT', expected no"; return 1; }
+    for a in reboot power-off suspend; do
+        triple=$(proc_triple "$PID")
+        n=50; ok=0; rc=""
+        while [ "$n" -gt 0 ]; do
+            pkcheck --process "$triple" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
+            rc=$?
+            case $rc in
+                0) [ "$a" = suspend ] || ok=1; break ;;
+                2|3) [ "$a" = suspend ] && ok=1; break ;;
+            esac
+            sleep 0.2; n=$((n - 1))
+        done
+        if [ "$ok" = 1 ]; then
+            if [ "$a" = suspend ]; then
+                echo "polkit: $TAG: hint no, suspend is not refused (exit $rc: 0 authorized, 2/3 needs authentication)"
+            else
+                echo "polkit: $TAG: hint no, $a is exactly 0 (authorized, no password)"
+            fi
+        elif [ "$rc" = 1 ]; then
+            fail "polkit: $TAG: hint no, $a was still refused"
+        else
+            fail "polkit: $TAG: hint no, $a gave an error code ($rc), expected exactly 0 for reboot and power-off, or 0, 2 or 3 for suspend"
+        fi
     done
     set_hint false >/dev/null 2>&1 || true
     return 0
@@ -748,6 +850,10 @@ p6_ask_seat0() {
 # never reuses the first's ids (guard_session compares SESS_START; set_hint/set_hint read SID).
 p6_phone_session() {
     TAG="$1"
+    # Clear the ids FIRST (taosmobile-dev 18049 item 3): when this start fails, the next scenario
+    # must not go on with the PREVIOUS start's session id. PID, SID, SESSOBJ and SESS_START are
+    # cleared before child_up, so a failed start leaves them empty, not stale.
+    PID=""; SID=""; SESSOBJ=""; SESS_START=""
     mode ready; reset; setting kiosk
     systemctl start --no-block taos-mobile.service
     child_up 5 || { fail "polkit: $TAG: the session's child never started"; return 1; }
@@ -787,6 +893,9 @@ p6_phone_session() {
         fi
     fi
     SUID=$(busctl get-property org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session User 2>/dev/null | tr -d '"' | awk '{print $2}') || SUID=""
+    # The session must belong to uid 10000, or this is a fail, not a skip. The uid is read from
+    # logind's own User property of the session (a (uo) tuple: uid then the user object path; after
+    # dropping the quotes the uid is the SECOND field).
     if [ -z "$SID" ] || [ -z "$SESSOBJ" ] || [ "$SUID" != 10000 ]; then
         fail "polkit: $TAG: the session of pid $PID has id '$SID', path '$SESSOBJ' and uid '$SUID', expected a non-empty id of uid 10000"
         return 1
@@ -794,6 +903,8 @@ p6_phone_session() {
     echo "polkit: $TAG: session id $SID (uid $SUID), process $PID"
     set_hint() {
         want=$1
+        # loginctl reports LockedHint as yes/no, not true/false, so compare with yes/no or the poll
+        # never matches and always waits the full 5 s.
         case "$want" in true) hintval=yes ;; false) hintval=no ;; *) hintval="$want" ;; esac
         busctl call org.freedesktop.login1 "$SESSOBJ" org.freedesktop.login1.Session SetLockedHint b "$want" >/dev/null 2>&1 || {
             runuser -u "$ACCOUNT" -- busctl call org.freedesktop.login1 "$SESSOBJ" \
@@ -844,6 +955,8 @@ p6_stand_in() {
             SSHPID=""
             return 1 ;;
     esac
+    # The stand-in's session object path comes from GetSessionByPID of its sleep, as the owner's
+    # recipe says. It is used AS IT IS, never rebuilt by hand.
     SSHOBJ="$SSHS"
     SSHSESS=$(busctl get-property org.freedesktop.login1 "$SSHOBJ" org.freedesktop.login1.Session Id 2>/dev/null | tr -d '"' | awk '{print $2}') || SSHSESS=""
     if [ -z "$SSHSESS" ]; then
@@ -861,15 +974,35 @@ p6_stand_in() {
     return 0
 }
 
-# p6_stop_all TAG: stop the phone's session, the stand-in and the scope, and wait until the child is
-# gone (taos-dev 18039 scenario (a): "wait until all are gone").
+# p6_stop_all TAG: stop the phone's session, the stand-in and the scope, and wait until BOTH the
+# child and the stand-in's session are gone (taos-dev 18039 scenario (a): "wait until all are gone").
+# The wait is checked, not assumed (taosmobile-dev 18049 item 4): at most 10 s, and a FAIL when one
+# is left, else the next scenario can start with an old session there and Display means nothing.
 p6_stop_all() {
     TAG="$1"
     systemctl stop taos-mobile.service 2>/dev/null || true
     [ -n "${SSHSESS:-}" ] && loginctl terminate-session "$SSHSESS" >/dev/null 2>&1 || true
     systemctl stop taos-p6-ssh >/dev/null 2>&1 || true
     p6_stop_scope
-    child_gone 2>/dev/null || true
+    n=50; child_ok=0; sess_ok=0
+    while [ "$n" -gt 0 ]; do
+        [ "$child_ok" = 1 ] || { child_gone 2>/dev/null && child_ok=1; }
+        [ "$sess_ok" = 1 ] || {
+            if [ -z "${SSHSESS:-}" ]; then
+                sess_ok=1
+            else
+                loginctl show-session "$SSHSESS" >/dev/null 2>&1 || sess_ok=1
+            fi
+        }
+        [ "$child_ok" = 1 ] && [ "$sess_ok" = 1 ] && break
+        sleep 0.2; n=$((n - 1))
+    done
+    if [ "$child_ok" != 1 ]; then
+        fail "polkit: $TAG: after the stop, the phone session's child is still there; the next scenario would start with an old session"
+    fi
+    if [ "$sess_ok" != 1 ]; then
+        fail "polkit: $TAG: after the stop, the stand-in's session '$SSHSESS' is still there; the next scenario would start with an old session and Display would mean nothing"
+    fi
     SSHSESS=""; SSHPID=""; SSHOBJ=""
 }
 
@@ -902,9 +1035,19 @@ if [ -n "$SSHPID" ]; then
         elif [ "$PDISP" != "$SID" ]; then
             fail "polkit: scenario (a): Display is '$PDISP', expected the phone's session '$SID' (the phone is wayland and outranks the tty stand-in)"
         else
+            # The process INSIDE the phone's session (a subject WITH a session id, the other path
+            # of the lock rule) and the control, while the tty stand-in is still open
+            # (taosmobile-dev 18049 items 1 and 2): hint yes refuses reboot, power-off and suspend;
+            # with the lock rule taken away and the hint still yes, reboot is NOT refused; with hint
+            # no, reboot and power-off are exactly 0 (the phone is wayland and is the Display
+            # session) and suspend keeps 0, 2 or 3.
+            p6_in_session_and_control "scenario (a)" || true
             p6_start_scope || true
             if [ -n "$UPID" ]; then
-                p6_ask_seat0 "scenario (a)" || true
+                # scenario (a): the tty stand-in is open and the phone's wayland session is the
+                # Display session, so with hint no reboot and power-off must give EXACTLY 0 (2 is
+                # the very fault of the card) and with hint yes exactly 1.
+                p6_ask_seat0 "scenario (a)" "0" || true
             fi
         fi
     fi
@@ -944,8 +1087,9 @@ if [ -n "$SSHPID" ]; then
             p6_start_scope || true
             if [ -n "$UPID" ]; then
                 # the user-scope process is refused while the phone (seat0) is locked, although the
-                # Display session (the stand-in) says no: the seat0 session decides.
-                p6_ask_seat0 "scenario (b)" || true
+                # Display session (the stand-in) says no: the seat0 session decides. With hint no
+                # the default stands (0, 2 or 3); with hint yes it must be refused (1).
+                p6_ask_seat0 "scenario (b)" "0 2 3" || true
                 # the stand-in's OWN process has a session id (the seatless one) and no seat, so the
                 # lock rule reads that session's hint (no) and lets the system default stand:
                 # auth_admin_keep, which answers 2 (needs authentication). 0 would mean an ssh login
