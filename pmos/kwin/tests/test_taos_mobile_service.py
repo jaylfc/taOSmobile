@@ -44,6 +44,21 @@ def test_unit_runs_both_checks_and_the_mobile_profile():
     assert s["ExecStart"].endswith("/taos-kwin-session --profile mobile")
 
 
+def test_unit_opens_its_login_as_wayland_so_it_wins_the_display_session():
+    # tsk-2t26uj: the phone's session must become the account's Display session whatever
+    # was open before. An ssh login (type tty) of the same rank would otherwise keep the
+    # older Display slot, and logind's power actions then answer 2 (password) instead of 0.
+    # XDG_SESSION_TYPE is read by pam_systemd at session open, so it has to be on the unit.
+    # Read the raw text: the unit has several Environment= lines and configparser keeps
+    # only the last, so the key/value view cannot see this one.
+    text = (KWIN / "systemd" / "taos-mobile.service").read_text()
+    env_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("Environment=")]
+    assert "Environment=XDG_SESSION_TYPE=wayland" in env_lines, (
+        "the phone's session must open as wayland to win the Display session; Environment lines: %r" % env_lines)
+    # exactly one, and not a tty one that would lose the Display slot again
+    assert [ln for ln in env_lines if "XDG_SESSION_TYPE=" in ln] == ["Environment=XDG_SESSION_TYPE=wayland"]
+
+
 def test_only_the_session_opens_a_login():
     # ExecStartPost runs beside the session with the same PAMName and TTYPath, and either could get the login on tty1.
     assert not [k for k in unit()["Service"] if k in ("ExecStartPost", "ExecCondition")]
