@@ -1567,3 +1567,34 @@ def test_the_shipped_idle_times_are_thirty_seconds():
             "print(g['LOCKED_IDLE'], g['UNLOCKED_IDLE'])")
     out = subprocess.run([sys.executable, "-c", code, str(guard)], env=env, capture_output=True, text=True)
     assert out.stdout.split() == ["30", "30"], out.stderr
+
+
+def test_swayidle_gets_each_command_as_one_word(tmp_path):
+    """The real swayidle ends at a word it does not know, so the display stayed lit up to the 300 s cap (phone, 31 Dec).
+    The stand-in reads its arguments as swayidle does, and runs both commands through sh as swayidle does."""
+    folder = tmp_path / "a folder"
+    folder.mkdir()
+    ran = tmp_path / "ran"
+    me = folder / "guard"
+    me.write_text('#!/bin/sh\necho "$@" >>"%s"\n' % ran)
+    me.chmod(0o755)
+    idle = tmp_path / "swayidle"
+    idle.write_text("""#!/bin/sh
+while [ $# -gt 0 ]; do
+    case $1 in
+        -w) shift ;;
+        timeout) echo "after $2" >>"%(ran)s"; sh -c "$3"; shift 3 ;;
+        resume) sh -c "$2"; shift 2 ;;
+        *) echo "Unsupported command '$1'" >&2; exit 255 ;;
+    esac
+done
+""" % {"ran": ran})
+    idle.chmod(0o755)
+    mod = _load({"TAOS_SCREEN_GUARD_SWAYIDLE": str(idle)})
+    old, sys.argv = sys.argv, [str(me)]
+    try:
+        proc = mod.spawn_swayidle(30)
+        assert proc.wait(timeout=10) == 0, "swayidle refused the command line"
+    finally:
+        sys.argv = old
+    assert ran.read_text().splitlines() == ["after 30", "--off", "--input"]
