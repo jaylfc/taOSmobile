@@ -1,0 +1,12 @@
+# Exact 5-line /etc/pam.d/kde auth stack for PIN grace record (tsk-mxpykp).
+# Right PIN always unlocks (even if record fails, is rate-limited, missing, or
+# hits its 1 s limit). Wrong or empty PIN always clears grace and fails via
+# requisite pam_deny.so without ever reaching record or pam_permit.so.
+auth [success=2 default=ignore] pam_unix.so
+auth optional pam_exec.so quiet /usr/libexec/taos-pin-grace clear
+auth requisite pam_deny.so
+auth optional pam_exec.so quiet expose_authtok /usr/libexec/taos-pin-grace record
+auth required pam_permit.so
+
+# Changing the PIN immediately clears any active grace record.
+password optional pam_exec.so quiet /usr/libexec/taos-pin-grace clear
