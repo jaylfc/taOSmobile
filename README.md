@@ -197,6 +197,9 @@ What was found about running iOS as an app through an emulator (parked 2026-10-2
 The plan for dual booting taOS and Omarchy Mobile, one OS per A/B boot slot
 sharing userdata, is `docs/dual-boot-plan.md`.
 
+The plan for updates of the native shell and apps, signed by our CI and started with a
+tap in Settings, is `docs/phone-updates-plan.md`.
+
 How the phone tells the controller its screen and power state for presence beats
 (two files under the runtime dir) is `docs/presence-source.md`.
 
