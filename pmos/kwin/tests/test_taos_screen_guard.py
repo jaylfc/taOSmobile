@@ -1557,3 +1557,13 @@ def test_off_first_getactive_fails_quickly_still_sends_the_lock_call(tmp_path):
         "GetActive must say true before the panel goes off; events: %r" % order)
     assert "did not lock" not in err, (
         "the session locked, so there must be no did-not-lock line: %r" % err)
+
+
+def test_the_shipped_idle_times_are_thirty_seconds():
+    """OLED: dark after 30 s without input, locked or not, when nothing overrides it."""
+    guard = Path(__file__).resolve().parents[1] / "bin" / "taos-screen-guard"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TAOS_SCREEN_GUARD_")}
+    code = ("import runpy, sys; g = runpy.run_path(sys.argv[1], run_name='guard'); "
+            "print(g['LOCKED_IDLE'], g['UNLOCKED_IDLE'])")
+    out = subprocess.run([sys.executable, "-c", code, str(guard)], env=env, capture_output=True, text=True)
+    assert out.stdout.split() == ["30", "30"], out.stderr
