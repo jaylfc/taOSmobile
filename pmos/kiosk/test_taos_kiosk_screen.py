@@ -120,10 +120,11 @@ def run(tmp_path, bright_for_s, cap_ms=None, grim_ok=True, lit=True, grim_hangs=
                     ': > "%s/probed"\n'
                     'end=$(awk -v d="$dur" -v n="$(date +%%s%%N)" \'BEGIN{printf "%%.0f", n + d*1e9}\')\n'
                     'while :; do now=$(date +%%s%%N); t0=$(cat "%s")\n'
+                    '  [ $(( (now - t0) / 1000000 )) -lt %d ] && { echo "framelog bright" >> "%s"; }\n'
                     '  [ $(( (now - t0) / 1000000 )) -ge %d ] && { echo "framelog black" >> "%s"; exit 0; }\n'
                     '  [ "$now" -ge "$end" ] && { echo "framelog timeout" >> "%s"; exit 1; }\n'
                     '  sleep 0.008; done\n'
-                    % (log, tmp_path, start, int(bright_for_s * 1000), log, log))
+                    % (log, tmp_path, start, int(bright_for_s * 1000), log, int(bright_for_s * 1000), log, log))
         elif framelog == "broken":
             body = 'echo "framelog broken" >> "%s"\nexit 1\n' % log
         elif framelog == "dark":
@@ -337,9 +338,20 @@ def test_with_the_frame_logger_black_is_seen_on_the_frame_it_happens(tmp_path):
     lines, err, took = run(tmp_path, bright_for_s=0.5, framelog="ok")
     i = power_off_index(lines)
     before = lines[:i]
-    assert "framelog black" in before, lines
+    # The wait is proven by the recorded order and count, not by a wall clock:
+    # `took` is Python time around the whole run, while the stand-in decides
+    # black from `date` against the start file, and CI measured 0.432 s for a
+    # run that did wait (the old lower bound of 0.5 s). The looks carry the
+    # property: the logger watched a bright frame, then exactly one black one,
+    # and only then the power off. Same fault and same fix as
+    # test_power_goes_off_only_after_the_screen_is_black.
+    bright = [n for n, l in enumerate(before) if l == "framelog bright"]
+    black = [n for n, l in enumerate(before) if l == "framelog black"]
+    assert bright, lines                     # at least one bright frame was watched
+    assert len(black) == 1, lines            # then exactly one black frame
+    assert black[0] > bright[0], lines       # the black came after a bright look
     assert not any(l.startswith("grim") for l in lines), lines
-    assert 0.5 <= took < 1.0, took
+    assert took < 1.0, took
     assert err == ""
     flags = next(l for l in lines if l.startswith("framelog --"))
     assert "--until-black" in flags and "--region 268,0,4x1200" in flags and "--duration 2.000" in flags
