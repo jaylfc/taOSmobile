@@ -115,12 +115,17 @@ cp -r "$here/../../taos/native/apps/icons/hicolor" /usr/local/share/icons/
 sock=$(find $XDG_RUNTIME_DIR -name 'sway-ipc*' | head -1)
 set -a; . "$bundle/kwin/profiles/mobile/shell.env"; set +a
 export QT_QUICK_BACKEND=software
+case $(taos-wallpaper path --size 1080x2400) in
+    /opt/taos/shell/wallpapers/*) ;;
+    *) echo "the wallpaper does not come from the installed shell" >&2; rc=1 ;;
+esac
 for sc in 2 2.75; do for v in dark light; do
     swaymsg -s "$sock" output HEADLESS-1 scale $sc >/dev/null; sleep 1
     export TAOS_THEME_VARIANT=$v
     python3 "$bundle/kwin/wallpaper/taos-kwin-wallpaper" >/tmp/w.log 2>&1 & w=$!
     sleep 3; grim "$shots/wallpaper-$sc-$v.png"
-    cmp -s "$shots/empty.png" "$shots/wallpaper-$sc-$v.png" && { echo "scale $sc $v: no wallpaper" >&2; cat /tmp/w.log >&2; rc=1; }
+    # Without a picture the program paints one colour, which is not the empty screen either: a PNG of one colour is tiny.
+    [ "$(wc -c <"$shots/wallpaper-$sc-$v.png")" -gt 200000 ] || { echo "scale $sc $v: no wallpaper" >&2; cat /tmp/w.log >&2; rc=1; }
     taos-launcher daemon $TAOS_SHELL_ARGS_TAOS_LAUNCHER >/tmp/l.log 2>&1 & l=$!
     taos-bar $TAOS_SHELL_ARGS_TAOS_BAR >/tmp/b.log 2>&1 & b=$!
     sleep 8
