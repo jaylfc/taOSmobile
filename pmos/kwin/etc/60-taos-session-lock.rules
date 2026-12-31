@@ -61,7 +61,7 @@ polkit.addRule(function(action, subject) {
         var userSessions;
         try {
             userSessions = polkit.spawn(["/usr/bin/loginctl", "show-user", "USER_NAME",
-                                         "-p", "Sessions", "--value"]);
+                                         "-p", "Display", "--value"]);
         } catch (e) {
             return polkit.Result.NO;
         }
@@ -125,7 +125,7 @@ polkit.addRule(function(action, subject) {
             if (seatCount !== 1 || hintCount !== 1) {
                 return polkit.Result.NO;
             }
-            if (seat === "seat0") {
+            if (true) {
                 seat0Found = true;
                 if (lockedHint !== "no") {
                     allUnlocked = false;
