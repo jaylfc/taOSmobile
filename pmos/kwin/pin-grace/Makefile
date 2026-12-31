@@ -7,9 +7,14 @@ LDFLAGS ?=
 override CFLAGS += -std=c11 -Wall -Wextra -Werror -Wpedantic -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2
 override LDFLAGS += -pie -Wl,-z,relro,-z,now
 
-# Link against -lpam if available in the standard linker search path, else
-# directly against libpam.so.0 (e.g., minimal container without libpam0g-dev).
-PAM_LIB := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - -lpam -o /dev/null 2>/dev/null && echo -lpam || echo /lib/$(shell uname -m)-linux-gnu/libpam.so.0)
+# Link against -lpam when available (Alpine/musl + Ubuntu/Debian with dev pkg).
+# Only fall back to the Debian runtime shared library if that file exists;
+# otherwise stop with a clear error.
+PAM_FALLBACK := /lib/$(shell uname -m)-linux-gnu/libpam.so.0
+PAM_LIB := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - -lpam -o /dev/null 2>/dev/null && echo -lpam || (test -e "$(PAM_FALLBACK)" && echo "$(PAM_FALLBACK)"))
+ifeq ($(strip $(PAM_LIB)),)
+$(error libpam not found: install libpam0g-dev / linux-pam-dev)
+endif
 
 .PHONY: all test clean
 

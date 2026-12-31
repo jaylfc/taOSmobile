@@ -468,6 +468,17 @@ static void test_hygiene_and_helper_e2e(const char *bin) {
     };
     CHECK(run_helper(bin, rec_argv, env_race, "123456", NULL, 0, -1) == 1);
     CHECK(run_helper(bin, st_argv, env_t1010, NULL, out, sizeof(out), -1) == 1);
+
+    /* 14. Full clear (bump + unlink) landing directly BEFORE renameat still loses no race */
+    char *env_race2[] = {
+        e_run, e_var, e_usr, e_boot, e_seat,
+        "TAOS_TEST_EXPECT_PIN=123456",
+        "TAOS_TEST_NOW_NS=1030000000000",
+        "TAOS_TEST_CLEAR_BEFORE_RENAME=1",
+        NULL
+    };
+    CHECK(run_helper(bin, rec_argv, env_race2, "123456", NULL, 0, -1) == 1);
+    CHECK(run_helper(bin, st_argv, env_t1010, NULL, out, sizeof(out), -1) == 1);
 }
 
 int main(int argc, char **argv) {

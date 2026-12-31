@@ -19,8 +19,9 @@
  *   record checks <uid>.cleared before rename so a concurrent clear always wins.
  * - Candidate PIN read from stdin (max 128 bytes) and wiped with explicit_bzero
  *   on every exit path.
- * - Timing note: Alpine/postmarketOS sha512 crypt (5000 rounds) takes ~2-5 ms
- *   on ARM64, well within the 1 s alarm(1) hard bound.
+ * - Timing note: Alpine/postmarketOS sha512 crypt (5000 rounds) is expected to
+ *   take a few milliseconds on ARM64 (not yet measured on the phone), well
+ *   within the 1 s alarm(1) hard bound.
  */
 #define _GNU_SOURCE
 
@@ -107,6 +108,7 @@ static uid_t g_test_owner_uid = 0;
 static int  g_test_dump_hygiene = 0;
 static int  g_test_hang_s = 0;
 static int  g_test_clear_during_pam = 0;
+static int  g_test_clear_before_rename = 0;
 
 static void init_test_hooks_before_clearenv(void) {
     const char *v;
@@ -138,6 +140,9 @@ static void init_test_hooks_before_clearenv(void) {
     if ((v = getenv("TAOS_TEST_CLEAR_DURING_PAM")) != NULL && v[0] == '1') {
         g_test_clear_during_pam = 1;
     }
+    if ((v = getenv("TAOS_TEST_CLEAR_BEFORE_RENAME")) != NULL && v[0] == '1') {
+        g_test_clear_before_rename = 1;
+    }
 }
 
 static const char *path_run_dir(void)     { return g_test_run_dir[0] ? g_test_run_dir : "/run/taos-pin-grace"; }
@@ -150,10 +155,7 @@ static uid_t expected_file_owner(void)    { return g_test_owner_uid; }
 
 static void secure_wipe(void *p, size_t n) {
     if (!p || n == 0) return;
-    volatile unsigned char *vp = (volatile unsigned char *)p;
-    while (n--) {
-        *vp++ = 0;
-    }
+    explicit_bzero(p, n);
 }
 
 static void on_sigalrm(int sig) {
@@ -334,6 +336,10 @@ static int read_seat0_active_session(uid_t expected_uid, char *out, size_t cap) 
     return 0;
 }
 
+/* Read allowed phone session username from root-owned /etc/taos-pin-grace-user
+ * (must be owned by root and not group/world-writable so an unprivileged user
+ * cannot redirect caller identity checks).
+ */
 static int read_allowed_user(char *uname_out, size_t uname_cap, uid_t *uid_out) {
     int fd = open(path_user_file(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -405,6 +411,22 @@ static int atomic_write_at(int dirfd, const char *target_name,
         (void)unlinkat(dirfd, tmp_name, 0);
         return -1;
     }
+#ifdef TAOS_PIN_GRACE_TEST_HOOKS
+    /* Optional hook for testing a concurrent clear landing directly before renameat. */
+    if (g_test_clear_before_rename && target_name[0] >= '0' && target_name[0] <= '9' &&
+        strchr(target_name, '.') == NULL) {
+        uid_t u = (uid_t)strtoul(target_name, NULL, 10);
+        char clname[64], clbuf[64];
+        snprintf(clname, sizeof(clname), "%u.cleared", (unsigned)u);
+        int clfd = openat(dirfd, clname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (clfd >= 0) {
+            int cln = snprintf(clbuf, sizeof(clbuf), "999999\n");
+            if (cln > 0) (void)!write(clfd, clbuf, (size_t)cln);
+            close(clfd);
+        }
+        (void)unlinkat(dirfd, target_name, 0);
+    }
+#endif
     if (renameat(dirfd, tmp_name, dirfd, target_name) != 0) {
         (void)unlinkat(dirfd, tmp_name, 0);
         return -1;
@@ -471,6 +493,9 @@ static int read_pin_stdin(char *pin_out, size_t cap) {
         total += (size_t)n;
     }
     pin_out[total] = '\0';
+    /* pam_exec expose_authtok terminates the token with NUL; interactive/pipe
+     * callers may append \r or \n. Strip trailing NUL/CR/LF.
+     */
     while (total > 0 &&
            (pin_out[total - 1] == '\0' || pin_out[total - 1] == '\n' ||
             pin_out[total - 1] == '\r')) {
@@ -610,6 +635,7 @@ static int check_pin_rate_limited(int run_dirfd, uid_t uid,
         return -1;
     }
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        /* Another helper is already running for this UID: refuse at once (never wait). */
         close(lock_fd);
         return -1;
     }
@@ -623,6 +649,7 @@ static int check_pin_rate_limited(int run_dirfd, uid_t uid,
 
     struct pin_grace_rate cur_rate, bumped_rate;
     if (read_rate_file(run_dirfd, rate_name, &cur_rate) != 0) {
+        /* Corrupted rate file: fail closed without resetting backoff state. */
         close(lock_fd);
         return -1;
     }
@@ -742,6 +769,17 @@ static int cmd_record(void) {
         close(run_dirfd);
         return 1;
     }
+    /* Re-check clear generation AFTER renameat: because clear bumps first and
+     * unlinks second, checking again after renameat closes the window where a
+     * full clear landed between the earlier check and renameat.
+     */
+    uint64_t clear_gen_post = 0;
+    if (read_clear_gen(run_dirfd, caller, &clear_gen_post) != 0 ||
+        clear_gen_post != clear_gen_before) {
+        (void)unlinkat(run_dirfd, rec_name, 0);
+        close(run_dirfd);
+        return 1;
+    }
     close(run_dirfd);
     return 0;
 }
@@ -804,6 +842,9 @@ static int cmd_set(int argc, char **argv) {
     }
     close(var_dirfd);
 
+    /* Setting Always (0) clears any active grace record immediately so no
+     * stale grace window survives after the user tightens the setting.
+     */
     if (new_sec == 0U) {
         int run_dirfd = open_safe_dir(path_run_dir());
         if (run_dirfd >= 0) {
