@@ -44,6 +44,37 @@ mkdir -p $XDG_RUNTIME_DIR $HOME
 chmod 700 $XDG_RUNTIME_DIR
 taos-bar --version
 taos-launcher --version
+# taos-session is in the bundle (tsk-4rdqny). With a fresh XDG_RUNTIME_DIR and no controller it must answer
+# within 20 s with exit 1 or 2 (signed out / controller unreachable) and no missing library. A missing library
+# is exit 127 from the loader, and "not found" in the output; both fail here. The 20 s bound is the timeout's.
+rt2=$(mktemp -d); chmod 700 "$rt2"
+rc=0
+XDG_RUNTIME_DIR=$rt2 timeout 20 taos-session status >"$rt2/out" 2>&1 || rc=$?
+case $rc in
+    1|2) ;;  # signed out, or controller unreachable: both are a real answer, not a crash
+    127) echo "taos-session status: a library is missing (exit 127)" >&2; rc=1 ;;
+    *) echo "taos-session status: exit $rc, not 1 or 2" >&2; rc=1 ;;
+esac
+grep -qi "not found\|error while loading\|cannot open shared" "$rt2/out" && { echo "taos-session status: a library is missing" >&2; rc=1; }
+rm -rf "$rt2"
+[ "$rc" = 0 ] || exit 1
+# The real taos-shell-session must start taos-session as `sso --wait` (tsk-4rdqny). A stand-in that records its
+# argv takes the place of the real taos-session in a private bin dir; the supervisor execs it with the args the
+# session gives it. Asserting the recorded argv proves the session passes `sso --wait`, not something else.
+sso=$(mktemp -d); sbin=$(mktemp -d)
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"$SSO_ARGS"\nwhile :; do sleep 1; done\n' >"$sbin/taos-session"
+chmod +x "$sbin/taos-session"
+export SSO_ARGS=$sso/args
+rm -f "$SSO_ARGS"
+TAOS_SHELL_BIN_DIR=$sbin TAOS_SHELL_COMPONENTS=taos-session TAOS_SHELL_ARGS_TAOS_SESSION="sso --wait" \
+    PATH=/opt/taos/shell/bin:$PATH taos-shell-session start >/tmp/sso-start.log 2>&1
+n=0
+until [ -f "$SSO_ARGS" ]; do n=$((n + 1)); [ $n -lt 40 ] || break; sleep 0.25; done
+got=$(cat "$SSO_ARGS" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+[ "$got" = "sso --wait" ] || { echo "taos-shell-session started taos-session with [$got], not [sso --wait]" >&2; cat /tmp/sso-start.log >&2; rc=1; }
+taos-shell-session stop taos-session >/dev/null 2>&1 || true
+rm -rf "$sso" "$sbin"
+[ "$rc" = 0 ] || exit 1
 printf 'output HEADLESS-1 mode 1080x2400 scale 2.5\noutput HEADLESS-1 bg #203040 solid_color\n' >/tmp/sway.conf
 # A copy: the packaged file has a capability (sys_nice) that a container may not grant, and then it cannot start.
 cp /usr/bin/sway /tmp/sway
