@@ -823,10 +823,8 @@ p6_in_session_and_control() {
         while [ "$n" -gt 0 ]; do
             pkcheck --process "$triple" --action-id "org.freedesktop.login1.$a" >/dev/null 2>&1
             rc=$?
-            case $rc in
-                0) [ "$a" = suspend ] || ok=1; break ;;
-                2|3) [ "$a" = suspend ] && ok=1; break ;;
-            esac
+            # 0 is right for all three; 2 and 3 only for suspend.
+            case $a:$rc in *:0|suspend:2|suspend:3) ok=1; break ;; esac
             sleep 0.2; n=$((n - 1))
         done
         if [ "$ok" = 1 ]; then
@@ -986,7 +984,8 @@ p6_stop_all() {
     p6_stop_scope
     n=50; child_ok=0; sess_ok=0
     while [ "$n" -gt 0 ]; do
-        [ "$child_ok" = 1 ] || { child_gone 2>/dev/null && child_ok=1; }
+        # child_alive, not child_gone: that one waits 10 s by itself, in every round.
+        [ "$child_ok" = 1 ] || child_alive || child_ok=1
         [ "$sess_ok" = 1 ] || {
             if [ -z "${SSHSESS:-}" ]; then
                 sess_ok=1
