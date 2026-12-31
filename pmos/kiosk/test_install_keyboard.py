@@ -15,6 +15,7 @@ Run: python3 -m pytest -q pmos/kiosk/test_install_keyboard.py
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -166,9 +167,9 @@ def test_sign_in_client_under_the_old_name_is_never_touched(tmp_path):
 def test_a_link_at_the_old_name_is_never_touched(tmp_path):
     rig = Rig(tmp_path)
     rig.stage_checkout(new_tool=True)
-    # A symlink at /usr/local/bin/taos-session (e.g. the sign-in client linked there). Never removed.
     target = rig.root / "usr/local/bin/taos-session-target"
-    write(target, "#!/bin/sh\n# taos-session -- per-device session settings.\nexit 0\n", 0o755)
+    # The target has the old tool's own marker: only the link itself keeps it from being removed.
+    write(target, "#!/bin/sh\n%s\nexit 0\n" % OLD_MARKER, 0o755)
     link = rig.root / "usr/local/bin/taos-session"
     link.symlink_to(target)
     r = rig.run()
@@ -178,15 +179,24 @@ def test_a_link_at_the_old_name_is_never_touched(tmp_path):
     assert link.readlink() == target
 
 
-def test_wrapper_finds_its_tool_after_install(tmp_path):
-    # The card's last test: after each command the installed taos-kiosk-keyboard finds the tool
-    # it names. The wrapper looks for taos-kiosk-settings as a sibling (same dir) or on PATH.
+def test_the_wrapper_is_never_without_its_tool(tmp_path):
+    """After every install and rm the keyboard wrapper that is in place finds the tool it names: the
+    old one needs taos-session, the new one taos-kiosk-settings."""
     rig = Rig(tmp_path)
     rig.stage_checkout(new_tool=True)
+    bin_, steps = rig.root / "usr/local/bin", tmp_path / "steps"
+    write(rig.checkout / "bin/taos-kiosk-keyboard", "#!/bin/sh\n# needs taos-kiosk-settings\nexit 0\n", 0o755)
+    write(bin_ / "taos-kiosk-keyboard", "#!/bin/sh\n# needs taos-session\nexit 0\n", 0o755)
+    write(bin_ / "taos-session", "#!/bin/sh\n%s\nexit 0\n" % OLD_MARKER, 0o755)
+    for name in ("install", "rm"):
+        write(rig.stubs / name, """#!/bin/sh
+%s "$@" || exit
+need=$(sed -n 's/^# needs //p' "%s/taos-kiosk-keyboard")
+[ -x "%s/$need" ] && echo "ok $need" >>"%s" || echo "MISSING $need after %s $*" >>"%s"
+""" % (shutil.which(name), bin_, bin_, steps, name, steps), 0o755)
     r = rig.run()
     assert r.returncode == 0, r.stderr
-    # Both land in the same /usr/local/bin, so the wrapper's sibling lookup finds the tool.
-    tool = rig.root / "usr/local/bin/taos-kiosk-settings"
-    wrapper = rig.root / "usr/local/bin/taos-kiosk-keyboard"
-    assert tool.exists() and wrapper.exists()
-    assert tool.parent == wrapper.parent
+    seen = steps.read_text().splitlines()
+    assert not [l for l in seen if l.startswith("MISSING")], seen
+    assert seen[0] == "ok taos-session" and seen[-1] == "ok taos-kiosk-settings", seen   # both wrappers were looked at
+    assert not (bin_ / "taos-session").exists()
