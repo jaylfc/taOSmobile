@@ -121,14 +121,16 @@ m=$(cat /run/taos-start-test.mode)
 # ready-fail (tsk-gzy3xj part 8): the ready check fails at once, so a version
 # brought back does not come up and the fallback goes on with the tsk-7hzida rows.
 [ "$m" = ready-fail ] && exit 1
-# part8 (tsk-gzy3xj): wait for the version's healthy marker. A healthy stand-in
-# session touches it as it starts; a version that hangs never does, so the check
+# part8 (tsk-gzy3xj): wait for the version's HEALTHY line. It goes into the log and
+# not into a file of its own: the session runs as the phone's user, who can write
+# the log but cannot make a file in /run. A healthy stand-in
+# session writes it as it starts; a version that hangs never does, so the check
 # fails and the fallback brings the way back. This is what lets part 8 tell a
 # version that comes up from one that does not, on a runner with no KWin.
 if [ "$m" = part8 ]; then
     n=75
     while [ "$n" -gt 0 ]; do
-        [ -f /run/taos-start-test.healthy ] && exit 0
+        grep -q '^HEALTHY' /run/taos-start-test && exit 0
         sleep 0.2; n=$((n - 1))
     done
     exit 1
@@ -224,15 +226,15 @@ rm -rf "$HOLD"
 exit 0
 I
     chmod 755 "$d/kwin/install-native-session.sh"
-    # The healthy stand-in session touches the ready marker as it starts, so the
+    # The healthy stand-in session writes HEALTHY as it starts, so the
     # part8 ready check (which waits for that marker, a runner having no KWin)
     # can tell a version that comes up from one that does not. A hanging version
-    # never touches it; a version that fails exits at once.
+    # never writes it; a version that fails exits at once.
     {
         printf '#!/bin/sh\n'
         [ "$hang" = fail ] && printf 'exit 1\n'
         printf 'echo "MAIN session=${XDG_SESSION_ID:-none} vt=${XDG_VTNR:-none} rt=${XDG_RUNTIME_DIR:-none} version=%s" >>/run/taos-start-test\n' "$marker"
-        [ "$hang" = hang ] || printf 'touch /run/taos-start-test.healthy\n'
+        [ "$hang" = hang ] || printf 'echo HEALTHY >>/run/taos-start-test\n'
         [ "$hang" = hang ] && printf 'while :; do sleep 1; done\n' || printf 'setsid sleep 98765 &\necho "CHILD started $!" >/run/taos-start-test.child\nwhile :; do sleep 1 & wait $!; done\n'
     } >"$d/kiosk/bin/taos-kwin-session"
     chmod 755 "$d/kiosk/bin/taos-kwin-session"
@@ -1298,7 +1300,7 @@ make_version "$STATE/next" A
 taos-native-apply >/dev/null 2>&1 || fail "part8: applying A failed"
 [ -d "$STATE/current" ] || fail "part8: A was not installed"
 rm -f "$STATE/trial"
-: >"$LOG"; rm -f /run/taos-start-test.healthy
+: >"$LOG"
 systemctl start --no-block taos-mobile.service
 wait_for 30 taos-mobile active || fail "part8: A's session did not come up"
 # "active" comes before the session's first line, so wait for the line.
@@ -1311,9 +1313,10 @@ grep -q 'version=A' "$LOG" || fail "part8: A's session did not run"
 # restarted: it is RemainAfterExit, and the old session is stopped first, or
 # `start taos-mobile.service` on the running unit would be a no-op.)
 make_version "$STATE/next" B
+bid=$(sha256sum "$STATE/next/SUMS" | cut -d' ' -f1)
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
-: >"$LOG"; rm -f /run/taos-start-test.healthy
+: >"$LOG"
 systemctl restart taos-screen.service || fail "part8: the screen step did not run"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'version=B' "$LOG"; do sleep 0.2; n=$((n - 1)); done
@@ -1321,6 +1324,9 @@ grep -q 'version=B' "$LOG" || fail "part8: B did not run after the screen step"
 n=300
 while [ "$n" -gt 0 ] && [ -f "$STATE/trial" ]; do sleep 0.2; n=$((n - 1)); done
 [ ! -f "$STATE/trial" ] || fail "part8: the trial is still there after B came up"
+# The trial also goes when the fallback takes B back: say WHICH version is there.
+[ "$(cat "$STATE/installed.id")" = "$bid" ] || fail "part8: B is not the installed version (8a)"
+[ "$(state taos-mobile)" = active ] || fail "part8: B's session is not up (8a)"
 echo "part8 8a: B=$(state taos-mobile) trial=gone kiosk=$(state taos-kiosk)"
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
@@ -1329,11 +1335,16 @@ reset
 # never started. C is staged and installed by the screen step; its ready check
 # never answers, so the fallback runs the native block and brings B back.
 make_version "$STATE/next" C hang
-: >"$LOG"; rm -f /run/taos-start-test.healthy
+: >"$LOG"
 systemctl restart taos-screen.service || fail "part8: the screen step did not run (8b)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'version=B' "$LOG"; do sleep 0.2; n=$((n - 1)); done
 grep -q 'version=B' "$LOG" || fail "part8: the hanging version did not bring B back"
+# The fallback stays until B is known; then B is what is installed and running.
+wait_for 60 taos-screen-fallback inactive || fail "part8: the fallback did not end (8b)"
+[ "$(cat "$STATE/installed.id")" = "$bid" ] || fail "part8: B is not the installed version (8b)"
+[ "$(state taos-mobile)" = active ] || fail "part8: B's session is not up (8b)"
+[ ! -f "$STATE/trial" ] || fail "part8: a trial is left after the way back (8b)"
 [ "$(state taos-kiosk)" != active ] || fail "part8: the kiosk started (it must not)"
 echo "part8 8b: B=$(state taos-mobile) kiosk=$(state taos-kiosk) (the kiosk never started)"
 systemctl stop taos-mobile.service 2>/dev/null || true
@@ -1356,7 +1367,7 @@ echo "new $xid" >"$STATE/trial"
 fid=$(sha256sum "$STATE/previous/SUMS" | cut -d' ' -f1)
 # Make every version fail in its first second, at ExecStartPre (the pin check).
 printf '#!/bin/sh\nexit 1\n' >/usr/local/bin/taos-mobile-pin-check
-: >"$LOG"; rm -f /run/taos-start-test.healthy
+: >"$LOG"
 systemctl restart taos-screen.service || fail "part8: the screen step did not run (8c)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do sleep 0.2; n=$((n - 1)); done
@@ -1374,7 +1385,7 @@ reset
 make_version "$STATE/next" C hang
 taos-native-apply >/dev/null 2>&1 || fail "part8: applying C (control) failed"
 rm -f "$STATE/trial"   # no trial: the native block must stay out
-: >"$LOG"; rm -f /run/taos-start-test.healthy
+: >"$LOG"
 systemctl restart taos-screen.service || fail "part8: the screen step did not run (8d)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do sleep 0.2; n=$((n - 1)); done
@@ -1386,5 +1397,5 @@ reset
 rm -rf "$STATE"
 systemctl daemon-reload
 
-[ "$bad" = 0 ] || { journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -60; exit 1; }
+[ "$bad" = 0 ] || { journalctl -b --no-pager -u 'taos-*' -u plasma-mobile | tail -250; exit 1; }
 echo "session start: ok"
