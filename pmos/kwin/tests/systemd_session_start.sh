@@ -596,7 +596,8 @@ P6_OURS="$polkit_status_rule $polkit_lock_rule"
 SSHSESS=""
 SSHPID=""
 # Round 6: set to 1 only when the ssh case's setup check passed (Seat empty,
-# LockedHint no, Display is the stand-in), so the teardown check below knows the
+# LockedHint no, Display is the phone's session: tsk-2t26uj, the phone is wayland
+# and outranks the tty stand-in), so the teardown check below knows the
 # ssh case was really proven before it re-asks the user-scope process.
 SSHCASE_OK=""
 echo "polkit: ssh case: starting the seatless stand-in (taos-p6-ssh) before the session"
@@ -946,10 +947,20 @@ else
                 done
                 SSHDISP=$(loginctl show-user "$ACCOUNT" -p Display --value 2>/dev/null) || SSHDISP=""
                 echo "polkit: ssh case: seatless session $SSHSESS (Seat='$SSHSEAT', LockedHint='$SSHHINT'), Display is '$SSHDISP'"
-                if [ -n "$SSHSEAT" ] || [ "$SSHHINT" != no ] || [ "$SSHDISP" != "$SSHSESS" ]; then
-                    # The check cannot tell the two sessions apart unless the stand-in
-                    # is the Display session and says no: fail, do not prove nothing.
-                    fail "polkit: ssh case is not set up: Seat='$SSHSEAT' (want empty), LockedHint='$SSHHINT' (want no), Display='$SSHDISP' (want '$SSHSESS')"
+                # tsk-2t26uj: the phone's session opens as type wayland (taos-mobile.service
+                # carries Environment=XDG_SESSION_TYPE=wayland). logind elects the Display
+                # session by type and only ever upgrades to a more graphical one, so a
+                # graphical session outranks this tty stand-in: the PHONE's session is now the
+                # Display session even with the stand-in open. That is the fault this card
+                # fixes (before it, a tty ssh login of the same rank kept the older Display
+                # slot and reboot/power-off after the PIN answered 2, not 0). The check below
+                # therefore expects Display to be the phone's session, not the stand-in's.
+                # CI-only: this seat is uid 996 with no logind, so the real-systemd proof
+                # runs on the CI runner, not here.
+                if [ -n "$SSHSEAT" ] || [ "$SSHHINT" != no ] || [ "$SSHDISP" != "$SID" ]; then
+                    # The check cannot tell the two sessions apart unless the phone is the
+                    # Display session (Seat empty, hint no on the stand-in): fail, prove nothing.
+                    fail "polkit: ssh case is not set up: Seat='$SSHSEAT' (want empty), LockedHint='$SSHHINT' (want no), Display='$SSHDISP' (want the phone's session '$SID')"
                 else
                     SSHCASE_OK=1
                     # Round 4 point 1: the question goes to the user-scope process, and
