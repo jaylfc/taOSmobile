@@ -9,7 +9,7 @@ override LDFLAGS += -pie -Wl,-z,relro,-z,now
 
 # Link against -lpam if available in the standard linker search path, else
 # directly against libpam.so.0 (e.g., minimal container without libpam0g-dev).
-PAM_LIB := $(shell $(CC) -x c - -lpam -o /dev/null </dev/null 2>/dev/null && echo -lpam || echo /lib/$(shell uname -m)-linux-gnu/libpam.so.0)
+PAM_LIB := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - -lpam -o /dev/null 2>/dev/null && echo -lpam || echo /lib/$(shell uname -m)-linux-gnu/libpam.so.0)
 
 .PHONY: all test clean
 
