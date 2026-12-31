@@ -27,13 +27,15 @@ PAM_SRC="$SCRIPT_DIR/../etc/pam.d"
 TEST_USER="taospintest"
 TEST_PIN="246810"
 NEW_PIN="135791"
+NEW_PIN2="975312"
 SVC="taos-pin-grace-matrix"
 SVC_REAL="taos-pin-grace-real-kde"
-SVC_PW="taos-pin-grace-real-pw"
 WORK="$(mktemp -d /tmp/taos-pam-matrix.XXXXXX)"
 
 cleanup() {
-    rm -f "/etc/pam.d/$SVC" "/etc/pam.d/$SVC_REAL" "/etc/pam.d/$SVC_PW" "/etc/pam.d/taos-pin-grace"
+    [ -f "$WORK/orig-passwd" ] && cp -a "$WORK/orig-passwd" /etc/pam.d/passwd || true
+    [ -f "$WORK/orig-chpasswd" ] && cp -a "$WORK/orig-chpasswd" /etc/pam.d/chpasswd || true
+    rm -f "/etc/pam.d/$SVC" "/etc/pam.d/$SVC_REAL" "/etc/pam.d/taos-pin-grace"
     rm -f /usr/libexec/taos-pin-grace /etc/taos-pin-grace-user
     rm -rf /run/taos-pin-grace /var/lib/taos-pin-grace
     userdel -r "$TEST_USER" >/dev/null 2>&1 || true
@@ -154,7 +156,10 @@ chmod 0644 /run/systemd/seats/seat0
 
 cp "$PAM_SRC/taos-pin-grace" /etc/pam.d/taos-pin-grace
 render_kde_pam "/usr/libexec/taos-pin-grace clear" "/usr/libexec/taos-pin-grace record" >"/etc/pam.d/$SVC_REAL"
-cp "$PAM_SRC/base-password" "/etc/pam.d/$SVC_PW"
+[ -f /etc/pam.d/passwd ] && cp -a /etc/pam.d/passwd "$WORK/orig-passwd"
+[ -f /etc/pam.d/chpasswd ] && cp -a /etc/pam.d/chpasswd "$WORK/orig-chpasswd"
+cp "$PAM_SRC/base-password" /etc/pam.d/passwd
+cp "$PAM_SRC/base-password" /etc/pam.d/chpasswd
 
 # 1. Right PIN as unprivileged TEST_USER -> unlocks, root:0644 record created, status=0
 printf '%s\n' "$TEST_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
@@ -175,12 +180,38 @@ if su -s /bin/sh "$TEST_USER" -c "/usr/libexec/taos-pin-grace status" >/dev/null
     exit 1
 fi
 
-# 3. Re-establish record with right PIN, then change PIN via real base-password -> record gone
-# Note: pamtester is not setuid root, so chauthtok runs as root (just like setuid /usr/sbin/passwd
-# holds euid 0 to lock /etc/shadow).
+# 3a. Re-establish record with right PIN, then change PIN as unprivileged user
+#     through real setuid /usr/bin/passwd -> record gone + status inactive
 printf '%s\n' "$TEST_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
-[ -f "$REC" ] || { echo "FAIL: record not re-created" >&2; exit 1; }
-printf '%s\n%s\n' "$NEW_PIN" "$NEW_PIN" | pamtester "$SVC_PW" "$TEST_USER" chauthtok >/dev/null
-[ ! -e "$REC" ] || { echo "FAIL: record still exists after PIN change" >&2; exit 1; }
+[ -f "$REC" ] || { echo "FAIL: record not re-created before passwd" >&2; exit 1; }
+printf '%s\n%s\n%s\n' "$TEST_PIN" "$NEW_PIN" "$NEW_PIN" | su -s /bin/sh "$TEST_USER" -c "passwd" >/dev/null 2>&1
+[ ! -e "$REC" ] || { echo "FAIL: record still exists after setuid passwd" >&2; exit 1; }
+if su -s /bin/sh "$TEST_USER" -c "/usr/libexec/taos-pin-grace status" >/dev/null 2>&1; then
+    echo "FAIL: status still active after setuid passwd" >&2
+    exit 1
+fi
 
-echo "PASS: real 4755 taos-pin-grace binary verified (unlock, wrong PIN clear, PIN change clear)"
+# 3b. Verify NEW_PIN unlocks and creates a record, while OLD TEST_PIN is refused
+printf '%s\n' "$NEW_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
+[ -f "$REC" ] || { echo "FAIL: NEW_PIN did not create record" >&2; exit 1; }
+if printf '%s\n' "$TEST_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null 2>&1; then
+    echo "FAIL: old TEST_PIN still unlocked after passwd" >&2
+    exit 1
+fi
+[ ! -e "$REC" ] || { echo "FAIL: record not cleared after refused old TEST_PIN" >&2; exit 1; }
+
+# 3c. Re-establish with NEW_PIN, then change PIN as root via chpasswd -> record gone
+printf '%s\n' "$NEW_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
+[ -f "$REC" ] || { echo "FAIL: record not re-created before chpasswd" >&2; exit 1; }
+printf '%s:%s\n' "$TEST_USER" "$NEW_PIN2" | chpasswd
+[ ! -e "$REC" ] || { echo "FAIL: record still exists after root chpasswd" >&2; exit 1; }
+
+# 3d. Verify NEW_PIN2 unlocks and creates a record, while NEW_PIN is refused
+printf '%s\n' "$NEW_PIN2" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null
+[ -f "$REC" ] || { echo "FAIL: NEW_PIN2 did not create record" >&2; exit 1; }
+if printf '%s\n' "$NEW_PIN" | su -s /bin/sh "$TEST_USER" -c "pamtester '$SVC_REAL' '$TEST_USER' authenticate" >/dev/null 2>&1; then
+    echo "FAIL: old NEW_PIN still unlocked after chpasswd" >&2
+    exit 1
+fi
+
+echo "PASS: real 4755 taos-pin-grace binary verified (unlock, wrong PIN clear, setuid passwd clear, root chpasswd clear)"
