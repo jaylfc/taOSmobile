@@ -67,8 +67,8 @@ grep -q -- '--enable-wayland-ime' "$ROOT/usr/local/bin/taos-kiosk-launch" || {
 install -m 644 "$HERE/etc/sway-kiosk.conf" "$ROOT/etc/taos/sway-kiosk.conf"
 
 # Now, and only now, remove an old /usr/local/bin/taos-session left over from a
-# previous install. ONLY a regular file (not a link) whose second line starts
-# with the old tool's marker. The sign-in client or a link under that name is
+# previous install. ONLY a regular file (not a link) whose second line is
+# exactly the old tool's marker. The sign-in client or a link under that name is
 # never touched.
 old="$ROOT/usr/local/bin/taos-session"
 if [ -f "$old" ] && [ ! -L "$old" ]; then
