@@ -97,4 +97,23 @@ for gl in software egl; do
     unset QT_QUICK_BACKEND
     echo "== $gl"; tail -n 20 /tmp/launcher-$gl.log /tmp/bar-$gl.log
 done
+# --- pictures only (draft): the phone's own profile, its apps and font, at the two sizes to choose from
+A=/w/taos/native/shell/launcher/tests/fixtures/phone-apps; mkdir -p /usr/local/share/applications /usr/local/share/icons
+for f in $A/*.desktop; do
+    n=${f##*/}
+    case $n in my.taos.*) case $n in *.agents.*|*.dashboard.*|*.decisions.*|*.messages.*|*.notifications.*|*.projects.*|*.settings.*|*.store.*|*.taostask.*|*.task.*) ;; *) continue ;; esac ;; esac
+    cp $f /usr/local/share/applications/
+done
+ls /usr/local/share/applications
+cp -r /w/taos/native/apps/icons/hicolor /usr/local/share/icons/
+sock=$(find $XDG_RUNTIME_DIR -name 'sway-ipc*' | head -1)
+set -a; . "$bundle/kwin/profiles/mobile/shell.env"; set +a
+for sc in 2 2.75; do for v in dark light; do
+    swaymsg -s "$sock" output HEADLESS-1 scale $sc; sleep 1
+    export TAOS_THEME_VARIANT=$v QT_QUICK_BACKEND=software
+    taos-launcher daemon $TAOS_SHELL_ARGS_TAOS_LAUNCHER >/tmp/l.log 2>&1 & l=$!
+    taos-bar $TAOS_SHELL_ARGS_TAOS_BAR >/tmp/b.log 2>&1 & b=$!
+    sleep 9; grim "$shots/look-$sc-$v.png"; tail -3 /tmp/l.log /tmp/b.log
+    kill $l $b; wait $l $b 2>/dev/null || true
+done; done
 exit $rc
