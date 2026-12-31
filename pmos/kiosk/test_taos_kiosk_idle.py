@@ -119,6 +119,6 @@ def test_the_file_is_parsed_never_executed(tmp_path):
     assert not marker.exists()
 
 
-def test_the_shipped_default_is_one_minute():
+def test_the_shipped_default_is_thirty_seconds():
     text = (HERE / "etc" / "display.conf").read_text()
-    assert "SCREEN_OFF_SECONDS=60\n" in text
+    assert "SCREEN_OFF_SECONDS=30\n" in text
