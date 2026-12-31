@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import glob
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -475,9 +476,11 @@ def update_inhibitor():
 
 
 def spawn_swayidle(idle_threshold):
+    # swayidle takes each command as ONE word and hands it to sh; a second word is "Unsupported command" and it ends.
+    me = shlex.quote(sys.argv[0])
     cmd = [SWAYIDLE, "-w",
-           "timeout", str(idle_threshold), sys.argv[0], "--off",
-           "resume", sys.argv[0], "--input"]
+           "timeout", str(idle_threshold), me + " --off",
+           "resume", me + " --input"]
     try:
         return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:
