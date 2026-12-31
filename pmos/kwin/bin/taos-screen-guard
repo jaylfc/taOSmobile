@@ -583,6 +583,10 @@ def daemon():
         # call below, because taos-kwin-session ends the session after three bad
         # checks of 20 s and a slow tick may already take 55 s; the health line
         # must be on disk before any call that slow can start.
+        # tsk-2t26uj: the slowest tick is about 58 s, three failing kscreen-doctor
+        # calls against the 60 s taos-kwin-session allows. Nothing slow may be added
+        # to this loop without moving a health write ahead of it, or the session can
+        # be ended before the guard has said it is still alive.
         if state is None:
             write_health("blind")
         elif state == "on" and cap_enabled and cap_for >= CAP_SECONDS:

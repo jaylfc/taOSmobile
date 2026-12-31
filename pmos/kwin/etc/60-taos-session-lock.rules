@@ -82,13 +82,13 @@ polkit.addRule(function(action, subject) {
         var seat0Found = false;
         var allUnlocked = true;
         for (var i = 0; i < ids.length; i++) {
-            var id = ids[i];
-            if (!/^[A-Za-z0-9]+$/.test(id)) {
+            var sessId = ids[i];
+            if (!/^[A-Za-z0-9]+$/.test(sessId)) {
                 return polkit.Result.NO;
             }
             var info;
             try {
-                info = polkit.spawn(["/usr/bin/loginctl", "show-session", id,
+                info = polkit.spawn(["/usr/bin/loginctl", "show-session", sessId,
                                      "-p", "Seat", "-p", "LockedHint"]);
             } catch (e) {
                 return polkit.Result.NO;

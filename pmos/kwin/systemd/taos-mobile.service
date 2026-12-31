@@ -42,6 +42,12 @@ UtmpMode=user
 
 Environment=LANG=C.UTF-8
 Environment=XDG_SEAT=seat0
+# tsk-2t26uj: open the login as wayland, not tty. logind elects the user's Display
+# session by type, and a graphical session outranks a tty one. Without this the phone
+# opens as tty, an ssh login of the same rank keeps the older Display slot, and the
+# power actions then answer 2 (password) instead of 0. XDG_SESSION_TYPE is read by
+# pam_systemd when the session opens, so it belongs on the unit, not in the shell.
+Environment=XDG_SESSION_TYPE=wayland
 # As root: no PIN, or a login method that never asks for it, means no session.
 ExecStartPre=+/usr/local/bin/taos-mobile-pin-check 10000
 ExecStart=/opt/taos/kwin/bin/taos-kwin-session --profile mobile
