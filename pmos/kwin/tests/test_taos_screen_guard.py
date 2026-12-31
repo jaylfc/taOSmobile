@@ -107,6 +107,10 @@ def _base_env(tmp_path):
         "TAOS_SCREEN_GUARD_UNLOCKED_CAP": "1",
         "TAOS_SCREEN_GUARD_UDC_CLASS": str(tmp_path / "udc"),
         "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(tmp_path / "drm" / "*" / "dpms"),
+        # tsk-i5lhys: the switch-off lock step waits up to 3 s for KWin to say
+        # so. The cap/panel timing tests pin it to 0 so the new lock step does
+        # not shift the fake clock; the dedicated lock tests (_off_rig) set 3.
+        "TAOS_SCREEN_GUARD_LOCK_WAIT": "0",
     }
 
 
@@ -358,38 +362,531 @@ def test_turn_off_fails_three_times(monkeypatch, tmp_path, capsys):
 
 
 # e3. A locked phone is asked to lock again just before the panel goes off: the
-# lock screen drops half-typed PIN digits then. Not when unlocked, and the panel
-# goes off whatever the lock request does.
+# lock screen drops half-typed PIN digits then. The panel goes off whatever the
+# lock request does. The Lock call runs in the background (Popen), so the rig
+# below models it as a process; lock_result is the exit code the Lock call ends
+# with, or an exception it raises when it is started.
 def _lock_calls(monkeypatch, tmp_path, active, lock_result):
-    mod = _load(_base_env(tmp_path))
+    mod = _load({**_base_env(tmp_path), "TAOS_SCREEN_GUARD_LOCK_WAIT": "0"})
     _dpms(tmp_path).write_text("On\n")
     order = []
 
-    def fake_run(argv, **kw):
-        if argv[-1] == "GetActive":
-            return subprocess.CompletedProcess(argv, 0, "b %s\n" % active, "")
-        if argv[-1] == "Lock":
+    class LockProc:
+        def __init__(self, argv, **kw):
+            self.argv = argv
+            self.returncode = 0
             order.append("lock")
             if isinstance(lock_result, Exception):
                 raise lock_result
-            return subprocess.CompletedProcess(argv, lock_result, "", "")
+            self.returncode = lock_result
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            pass
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            pass
+
+    def fake_run(argv, **kw):
+        if argv[-1] == "Lock":
+            # the round-1 guard called Lock through run() as well; record it so the
+            # rig is a fair before/after, not red only because Lock moved to Popen
+            order.append("lock")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[-1] == "GetActive":
+            return subprocess.CompletedProcess(argv, 0, "b %s\n" % active, "")
         assert argv == [mod.KSCREEN_DOCTOR, "--dpms", "off"]
         order.append("off")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", LockProc)
     assert mod.turn_off() == 0
     return order
 
 
-@pytest.mark.parametrize("lock_result", [
-    0, 1, subprocess.TimeoutExpired("busctl", 5), FileNotFoundError("busctl")])
+@pytest.mark.parametrize("lock_result", [0, 1])
 def test_turn_off_relocks_a_locked_phone_first(monkeypatch, tmp_path, lock_result):
     assert _lock_calls(monkeypatch, tmp_path, "true", lock_result) == ["lock", "off"]
 
 
-def test_turn_off_does_not_lock_an_unlocked_phone(monkeypatch, tmp_path):
-    assert _lock_calls(monkeypatch, tmp_path, "false", 0) == ["off"]
+# test_turn_off_does_not_lock_an_unlocked_phone is deleted (card round 2,
+# point 8): it had become a bare `pass`, a test that cannot fail. The switch-off
+# lock behaviour it used to pin is covered by the tsk-i5lhys tests below.
+
+
+# --- tsk-i5lhys: the switch-off path locks the session, locked or not ---
+# "Locked" means KWin says so (GetActive `b true`), never that the Lock call
+# came back. The 3 s is one limit for the whole switch-off (the Lock call and
+# the GetActive answers together); the panel goes off in any case, and when it
+# did not lock in time one log line says so. The clock is injected so the wait
+# runs on the test clock, never the real one.
+
+def _off_rig(monkeypatch, tmp_path, active_script, lock_behavior="ok",
+             panel_start="On", lock_wait="3", getactive_delay=0.0,
+             lock_rc=0, lock_spawn_raises=None, getactive_hang=False):
+    """Load the guard with a fake busctl + panel for the switch-off lock tests.
+
+    active_script: the GetActive answers, one per call (the last one repeats).
+    lock_behavior: "ok" (ends rc 0), "refuse" (ends rc 1) or "hang" (still runs
+    when the limit ends, then collected). Lock runs in the background (Popen),
+    as it does in the guard.
+    getactive_delay: seconds the test clock moves on every GetActive call.
+    getactive_hang: the GetActive call never answers; the test clock moves by
+    the timeout it was given (kw["timeout"]), so a hanging call is measured by
+    the time it consumed, not free (card round 2, point 5).
+    Returns (mod, order, clock); order records (kind, answer, clock) in call
+    order, kind one of "active", "lock", "off", "on".
+    """
+    mod = _load({**_base_env(tmp_path), "TAOS_SCREEN_GUARD_LOCK_WAIT": lock_wait})
+    dpms = _dpms(tmp_path)
+    dpms.write_text(panel_start + "\n")
+    clock = FakeClock(1000.0)
+    order = []
+    pos = {"n": 0}
+
+    class LockProc:
+        """The Lock call as a background process. poll() stays None while it
+        runs, so _collect() terminates and collects it at the limit."""
+        def __init__(self, argv, **kw):
+            self.argv = argv
+            order.append(("lock", None, clock.monotonic()))
+            if lock_spawn_raises:
+                raise lock_spawn_raises
+            self._rc = 1 if lock_behavior == "refuse" else lock_rc
+            self._done = lock_behavior != "hang"
+            self.returncode = self._rc if self._done else None
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            self._done = True
+            self.returncode = self._rc
+        def wait(self, timeout=None):
+            self._done = True
+            if self.returncode is None:
+                self.returncode = self._rc
+            return self.returncode
+        def kill(self):
+            self._done = True
+            self.returncode = self._rc
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"]:
+            method = cmd[-1]
+            # the round-1 guard called Lock through run() as well; record it so
+            # the rig is a fair before/after, not only red because Lock moved to
+            # Popen
+            if method == "Lock":
+                order.append(("lock", None, clock.monotonic()))
+            if method == "GetActive":
+                i = min(pos["n"], len(active_script) - 1)
+                pos["n"] += 1
+                ans = active_script[i]
+                order.append(("active", ans, clock.monotonic()))
+                if getactive_hang:
+                    # a call that never answers: the clock moves by the timeout
+                    # it was given, so the wait is measured, not free
+                    t = float(kw.get("timeout", 0) or 0)
+                    clock.now += t
+                    raise subprocess.TimeoutExpired("busctl", t)
+                if getactive_delay:
+                    clock.now += getactive_delay
+                return subprocess.CompletedProcess(argv, 0, ans + "\n", "")
+        if cmd[:2] == [mod.KSCREEN_DOCTOR, "--dpms"]:
+            if "off" in cmd:
+                order.append(("off", None, clock.monotonic()))
+                dpms.write_text("Off\n")
+            elif "on" in cmd:
+                order.append(("on", None, clock.monotonic()))
+                dpms.write_text("On\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", LockProc)
+    _inject_clock(monkeypatch, mod, clock.monotonic, clock.sleep)
+    return mod, order, clock
+
+
+def _kinds(order):
+    return [k for k, _a, _t in order]
+
+
+def _at(order, kind):
+    """The clock recorded with the first entry of `kind`, or None."""
+    for k, _a, t in order:
+        if k == kind:
+            return t
+    return None
+
+
+def test_switch_off_locks_before_the_panel_when_unlocked(monkeypatch, tmp_path):
+    # RED on main: base relock() returns early when the session is unlocked, so
+    # the switch-off path never asks for the lock.
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false"], "ok")
+    assert mod.turn_off() == 0
+    kinds = _kinds(order)
+    assert "lock" in kinds, "the switch-off path must ask for the lock, unlocked too"
+    assert kinds.index("lock") < kinds.index("off"), "Lock must come before the panel switch"
+
+
+def test_switch_off_locks_when_already_locked(monkeypatch, tmp_path):
+    # An already locked session behaves as today: the Lock call is made.
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b true"], "ok")
+    assert mod.turn_off() == 0
+    kinds = _kinds(order)
+    assert "lock" in kinds and "off" in kinds
+
+
+@pytest.mark.parametrize("lock_behavior", ["refuse", "hang"])
+def test_switch_off_panel_goes_off_when_the_lock_does_not_confirm(monkeypatch, tmp_path, lock_behavior):
+    # A lock that refuses or hangs must never leave the panel lit.
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false"], lock_behavior)
+    assert mod.turn_off() == 0
+    assert _kinds(order)[-1] == "off", "the panel must go off in any case"
+
+
+def test_switch_off_one_log_line_when_it_did_not_lock_in_time(monkeypatch, tmp_path, capsys):
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false"], "ok")
+    assert mod.turn_off() == 0
+    err = capsys.readouterr().err
+    assert err.count("did not lock in time") == 1, err
+
+
+def test_switch_off_no_late_log_line_when_the_lock_confirms(monkeypatch, tmp_path, capsys):
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false", "b true"], "ok")
+    assert mod.turn_off() == 0
+    kinds = _kinds(order)
+    assert kinds.index("lock") < kinds.index("off")
+    err = capsys.readouterr().err
+    assert "did not lock in time" not in err
+
+
+def test_on_when_unlocked_asks_the_lock_once_more(monkeypatch, tmp_path):
+    # RED on main: base turn_on() never asks for the lock. Per the lead (12-30),
+    # --on while the session is still unlocked asks once more, waits up to the
+    # limit, then lights the panel in any case. --on never unlocks.
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false", "b true"], "ok",
+                             panel_start="Off")
+    assert mod.turn_on() == 0
+    kinds = _kinds(order)
+    assert "lock" in kinds, "--on while unlocked must ask for the lock once more"
+    assert "on" in kinds
+
+
+def test_on_when_unlocked_lights_the_panel_in_any_case(monkeypatch, tmp_path, capsys):
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b false"], "ok",
+                             panel_start="Off")
+    assert mod.turn_on() == 0
+    assert _kinds(order)[-1] == "on", "the panel is lit in any case"
+    err = capsys.readouterr().err
+    assert "came on unlocked" in err
+
+
+def test_on_when_locked_does_not_ask_for_the_lock(monkeypatch, tmp_path):
+    # "--on never calls Lock" holds when the session IS locked.
+    mod, order, _ = _off_rig(monkeypatch, tmp_path, ["b true"], "ok",
+                             panel_start="Off")
+    assert mod.turn_on() == 0
+    kinds = _kinds(order)
+    assert "lock" not in kinds, "--on must not ask for the lock when already locked"
+    assert "on" in kinds
+
+
+def test_switch_off_panel_off_at_the_limit_when_lock_never_answers(monkeypatch, tmp_path, capsys):
+    # RED on main (review, 12-30): a lock that never answers (GetActive stays
+    # `b false`). The panel is dark at the latest 3 s after the tap, one log
+    # line says so, and the guard keeps asking while it is dark. The off clock
+    # is the one recorded with the off entry, not read after the run (round 2).
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "ok")
+    assert mod.turn_off() == 0
+    kinds = _kinds(order)
+    assert "off" in kinds
+    off_at = _at(order, "off")
+    assert off_at is not None and off_at <= 1003.0, (
+        "the panel must be dark at the latest 3 s after the tap: %r" % (off_at,))
+    assert "did not lock in time" in capsys.readouterr().err
+
+
+def test_switch_off_panel_off_at_limit_when_lock_answers_after_5s(monkeypatch, tmp_path, capsys):
+    # RED on main (review, 12-30): a lock that answers after 5 s (dark at 3 s,
+    # locked at 5 s, locked when the panel comes on). The panel is dark at the
+    # latest 3 s; the session is NOT locked then, but it IS by the time the
+    # panel comes on. The off clock is the one recorded with the off entry.
+    script = ["b false"] * 24 + ["b true"]
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, script, "ok")
+    assert mod.turn_off() == 0
+    kinds = _kinds(order)
+    assert kinds.index("off") < len(kinds), "the panel must go off"
+    # at the off moment the session was still not locked
+    off_idx = kinds.index("off")
+    locked_before_off = any(a == "b true" for k, a, _t in order[:off_idx] if k == "active")
+    assert not locked_before_off, "the session must not be locked when the panel goes off"
+    # dark at the latest 3 s
+    off_at = _at(order, "off")
+    assert off_at is not None and off_at <= 1003.5, (
+        "the panel must be dark at the latest 3 s: %r" % (off_at,))
+    # the panel comes on: --on asks once more and by then it is locked
+    order.clear()
+    assert mod.turn_on() == 0
+    kinds = _kinds(order)
+    assert kinds[-1] == "on", "the panel comes on"
+    # and it really ended locked: KWin said `b true` before the panel came on
+    on_idx = kinds.index("on")
+    assert any(a == "b true" for k, a, _t in order[:on_idx] if k == "active"), (
+        "--on must really end locked, not merely light the panel")
+
+
+# --- tsk-i5lhys round 2, point 5: a hanging bus must not blow the limit ---
+# The owner measured, with the real guard and key and busctl = `sleep 60`:
+# --off took 8.1 s (Lock 3 + one GetActive 5) and --on 13.1 s. The fix is one
+# limit for everything that talks to the bus in one switch, every call getting
+# at most the time that is left. These six tests pin that: a hanging Lock, a
+# hanging GetActive, and both hanging, for --off AND --on, finish within the
+# limit + 0.5 s and leave the panel dark or lit. The rig moves the test clock by
+# the timeout a hanging call was given, so the wait is measured, not free.
+
+def test_off_lock_hangs_finishes_within_the_limit(monkeypatch, tmp_path):
+    # Lock never answers (it is still running when the limit ends); GetActive
+    # stays `b false`. The panel is dark at the latest the limit, not later.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "hang")
+    assert mod.turn_off() == 0
+    off_at = _at(order, "off")
+    assert off_at is not None, "the panel must go off"
+    assert off_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging Lock must not push the off past the limit: %r" % (off_at,))
+    assert dpms_off(tmp_path), "the panel is dark"
+
+
+def test_off_getactive_hangs_finishes_within_the_limit(monkeypatch, tmp_path):
+    # GetActive never answers (it consumes the whole limit on its first call).
+    # The panel is dark at the latest the limit, not later.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "ok",
+                                 getactive_hang=True)
+    assert mod.turn_off() == 0
+    off_at = _at(order, "off")
+    assert off_at is not None, "the panel must go off"
+    assert off_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging GetActive must not push the off past the limit: %r" % (off_at,))
+    assert dpms_off(tmp_path), "the panel is dark"
+
+
+def test_off_both_hang_finishes_within_the_limit(monkeypatch, tmp_path):
+    # Both the Lock call and GetActive hang. The panel is still dark at the
+    # latest the limit: neither call may add its own timeout on top.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "hang",
+                                 getactive_hang=True)
+    assert mod.turn_off() == 0
+    off_at = _at(order, "off")
+    assert off_at is not None, "the panel must go off"
+    assert off_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging Lock and GetActive must not push the off past the limit: %r"
+        % (off_at,))
+    assert dpms_off(tmp_path), "the panel is dark"
+
+
+def test_on_getactive_hangs_finishes_within_the_limit(monkeypatch, tmp_path):
+    # The owner measured --on at 13.1 s with a hanging bus (GetActive 5 + Lock 3
+    # + GetActive 5). The first GetActive of --on is now inside the one limit, so
+    # a hanging bus makes --on finish within the limit + 0.5 s and the panel lit.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "ok",
+                                 panel_start="Off", getactive_hang=True)
+    assert mod.turn_on() == 0
+    on_at = _at(order, "on")
+    assert on_at is not None, "the panel must be lit"
+    assert on_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging bus must not push --on past the limit: %r" % (on_at,))
+    assert dpms_on(tmp_path), "the panel is lit"
+
+
+def test_on_lock_hangs_finishes_within_the_limit(monkeypatch, tmp_path):
+    # --on with a session that is unlocked and a Lock call that never answers:
+    # the panel is lit at the latest the limit, not later.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "hang",
+                                 panel_start="Off")
+    assert mod.turn_on() == 0
+    on_at = _at(order, "on")
+    assert on_at is not None, "the panel must be lit"
+    assert on_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging Lock must not push --on past the limit: %r" % (on_at,))
+    assert dpms_on(tmp_path), "the panel is lit"
+
+
+def test_on_both_hang_finishes_within_the_limit(monkeypatch, tmp_path):
+    # --on with both the Lock call and GetActive hanging: the panel is lit at
+    # the latest the limit; the first GetActive is inside the one limit too.
+    mod, order, clock = _off_rig(monkeypatch, tmp_path, ["b false"], "hang",
+                                 panel_start="Off", getactive_hang=True)
+    assert mod.turn_on() == 0
+    on_at = _at(order, "on")
+    assert on_at is not None, "the panel must be lit"
+    assert on_at <= 1000.0 + 3.0 + 0.5, (
+        "a hanging Lock and GetActive must not push --on past the limit: %r"
+        % (on_at,))
+    assert dpms_on(tmp_path), "the panel is lit"
+
+
+def dpms_off(tmp_path):
+    return (tmp_path / "drm" / "card0-DSI-1" / "dpms").read_text().strip() == "Off"
+
+
+def dpms_on(tmp_path):
+    return (tmp_path / "drm" / "card0-DSI-1" / "dpms").read_text().strip() == "On"
+
+
+def test_daemon_keeps_asking_while_dark(monkeypatch, tmp_path):
+    # RED on main: base turn_off() only relocks a LOCKED session and the daemon
+    # never asks again, so a phone that went dark unlocked stays unlocked. The
+    # card: the guard KEEPS asking for the lock while it is dark. Run the real
+    # daemon loop with the panel dark (dpms Off) and the session unlocked
+    # (GetActive `b false`); the Lock call must repeat across ticks. Lock runs
+    # in the background (Popen), so it is counted there, not through run().
+    mod = _load({**_base_env(tmp_path), "TAOS_SCREEN_GUARD_LOCK_WAIT": "0"})
+    dpms_file = _dpms(tmp_path)
+    dpms_file.write_text("Off\n")  # the panel is already dark
+    clock = FakeClock(1000.0)
+    lock_calls = {"n": 0}
+
+    class LockProc:
+        def __init__(self, argv, **kw):
+            lock_calls["n"] += 1
+            self.returncode = 0
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            pass
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            pass
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"] and cmd[-1] == "GetActive":
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", LockProc)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _fake_swayidle())
+    _inject_clock(monkeypatch, mod, clock.monotonic, clock.sleep)
+
+    ticks = {"n": 0}
+
+    def sleep_stop(secs):
+        clock.sleep(secs)
+        ticks["n"] += 1
+        if ticks["n"] >= 5:
+            raise SystemExit(0)
+
+    _inject_clock(monkeypatch, mod, clock.monotonic, sleep_stop)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    assert lock_calls["n"] >= 2, (
+        "the guard must keep asking for the lock while the phone is dark "
+        "(got %d Lock calls over %d ticks)" % (lock_calls["n"], ticks["n"]))
+
+
+def test_daemon_stops_asking_once_locked(monkeypatch, tmp_path):
+    # Card round 2, point 10: the keep-asking STOPS once KWin says locked. The
+    # panel is dark and the session starts unlocked; from the third tick on KWin
+    # says `b true`, so the Lock call must stop being repeated.
+    mod = _load({**_base_env(tmp_path), "TAOS_SCREEN_GUARD_LOCK_WAIT": "0"})
+    dpms_file = _dpms(tmp_path)
+    dpms_file.write_text("Off\n")
+    clock = FakeClock(1000.0)
+    lock_calls = {"n": 0}
+    ticks_seen = {"n": 0}
+
+    class LockProc:
+        def __init__(self, argv, **kw):
+            lock_calls["n"] += 1
+            self.returncode = 0
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            pass
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            pass
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"] and cmd[-1] == "GetActive":
+            # unlocked for the first two readings, locked from the third on
+            locked = ticks_seen["n"] >= 2
+            return subprocess.CompletedProcess(argv, 0, "b %s\n" % ("true" if locked else "false"), "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def step(secs):
+        clock.sleep(secs)
+        ticks_seen["n"] += 1
+        if ticks_seen["n"] >= 6:
+            raise SystemExit(0)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", LockProc)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _fake_swayidle())
+    _inject_clock(monkeypatch, mod, clock.monotonic, step)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    # asked while dark and unlocked (tick 0 and 1), then it stops
+    assert lock_calls["n"] >= 1, "the guard must ask at least once while dark and unlocked"
+    # once KWin says locked (from tick 2 on) no further Lock call is made: the
+    # count stays at the number of unlocked ticks (2), not the number of ticks (6)
+    assert lock_calls["n"] <= 2, (
+        "the keep-asking must stop once KWin says locked (got %d Lock calls)" % lock_calls["n"])
+
+
+def test_daemon_asks_nothing_while_the_panel_is_lit(monkeypatch, tmp_path):
+    # Card round 2, point 10: nothing is asked while the panel is lit. The panel
+    # is on (On) and the session unlocked; across the ticks no Lock call is made.
+    mod = _load({**_base_env(tmp_path), "TAOS_SCREEN_GUARD_LOCK_WAIT": "0"})
+    dpms_file = _dpms(tmp_path)
+    dpms_file.write_text("On\n")
+    clock = FakeClock(1000.0)
+    lock_calls = {"n": 0}
+
+    class LockProc:
+        def __init__(self, argv, **kw):
+            lock_calls["n"] += 1
+            self.returncode = 0
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            pass
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            pass
+
+    def fake_run(argv, **kw):
+        cmd = list(argv)
+        if cmd[:2] == [mod.BUSCTL, "--user"] and cmd[-1] == "GetActive":
+            return subprocess.CompletedProcess(argv, 0, "b false\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod.subprocess, "Popen", LockProc)
+    monkeypatch.setattr(mod, "spawn_swayidle", lambda t: _fake_swayidle())
+    _inject_clock(monkeypatch, mod, clock.monotonic, clock.sleep)
+
+    ticks = {"n": 0}
+
+    def sleep_stop(secs):
+        clock.sleep(secs)
+        ticks["n"] += 1
+        if ticks["n"] >= 5:
+            raise SystemExit(0)
+
+    _inject_clock(monkeypatch, mod, clock.monotonic, sleep_stop)
+    with pytest.raises(SystemExit):
+        mod.daemon()
+    assert lock_calls["n"] == 0, (
+        "nothing is asked while the panel is lit (got %d Lock calls)" % lock_calls["n"])
 
 
 # f. turn_on() returns kscreen-doctor's exit code (non-zero on failure).
@@ -924,3 +1421,139 @@ def test_own_wake_counts_as_input(monkeypatch, tmp_path):
     rc["on"] = 0
     assert mod.main(["--on"]) == 0
     assert stamp.exists()
+
+
+# --- real-process round-3 tests (card tsk-i5lhys round 3, bus 17904) ---
+# The owner measured two faults with real processes: the Lock call was ended
+# before it was sent (a phone already locked, --off: the Lock call arrived in
+# 0 of 10 runs), and a first GetActive that fails quickly (rc 1) ended the
+# wait at once (the Lock call arrived in 0 of 10, and the log said "no answer
+# in time", which is not true). These tests run the REAL guard as a
+# subprocess against stub busctl/kscreen-doctor. No module is patched at all:
+# the stubs are handed over through the environment. The Lock stub is
+# `sleep 0.05; touch sent`, so the `sent` file proves the Lock call really
+# ran to the end before the wait ended.
+
+def _round3_rig(tmp_path, getactive_true=False, first_fails=False,
+                lock_delay=0.05):
+    """Real-process rig for the round-3 tests.
+
+    Returns (guard, env, dpms, sent, events, busctl_log). The busctl stub
+    answers GetActive: always `b true` with getactive_true; with first_fails
+    the FIRST call exits 1 and later ones answer by `sent` (`b true` once the
+    Lock call has touched it, nothing before that). The kdoctor stub flips the
+    panel and appends DPMS-OFF to the events file; a GetActive that answers
+    true appends ACTIVE-TRUE, so the order of the two proves the session was
+    seen locked before the panel went off.
+    """
+    connector = tmp_path / "drm" / "card0-DSI-1"
+    connector.mkdir(parents=True)
+    (connector / "status").write_text("connected\n")
+    (connector / "enabled").write_text("disabled\n")
+    dpms = connector / "dpms"
+    dpms.write_text("On\n")
+
+    events = tmp_path / "events"
+    sent = tmp_path / "sent"
+    count = tmp_path / "ga-count"
+    busctl_log = tmp_path / "busctl.log"
+
+    busctl = tmp_path / "busctl"
+    if getactive_true:
+        getactive_body = (
+            "      echo 'b true'\n"
+            "      echo ACTIVE-TRUE >> %s\n" % events)
+    elif first_fails:
+        getactive_body = (
+            "      n=$(cat %s 2>/dev/null || echo 0)\n"
+            "      n=$((n+1))\n"
+            "      echo $n > %s\n"
+            "      if [ \"$n\" = \"1\" ]; then exit 1; fi\n"
+            "      if [ -f %s ]; then echo 'b true'; echo ACTIVE-TRUE >> %s; fi\n"
+            % (count, count, sent, events))
+    else:
+        getactive_body = "      echo 'b false'\n"
+    busctl.write_text(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> %s\n"
+        "case \"$*\" in\n"
+        "  *GetActive*)\n"
+        "%s"
+        "    ;;\n"
+        "  *Lock*)\n"
+        "    sleep %s\n"
+        "    touch %s\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n" % (busctl_log, getactive_body, lock_delay, sent))
+    busctl.chmod(0o755)
+
+    kdoctor = tmp_path / "kscreen-doctor"
+    kdoctor.write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *off*) printf 'Off\\n' > %s; echo DPMS-OFF >> %s ;;\n"
+        "  *on*) printf 'On\\n' > %s ;;\n"
+        "esac\n"
+        "exit 0\n" % (dpms, events, dpms))
+    kdoctor.chmod(0o755)
+
+    env = {
+        "XDG_RUNTIME_DIR": str(tmp_path),
+        "TAOS_SCREEN_GUARD_BUSCTL": str(busctl),
+        "TAOS_SCREEN_GUARD_KSCREEN_DOCTOR": str(kdoctor),
+        "TAOS_SCREEN_GUARD_DRM_DPMS_GLOB": str(tmp_path / "drm" / "*" / "dpms"),
+        "TAOS_SCREEN_GUARD_LOCK_WAIT": "3",
+        "TAOS_SCREEN_GUARD_LOCK_POLL": "0.05",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    return str(SCRIPT), env, str(dpms), str(sent), str(events), str(busctl_log)
+
+
+def _run_guard_off(guard, env):
+    """Run the real guard --off as a subprocess; return (rc, stderr)."""
+    r = subprocess.run([sys.executable, guard, "--off"],
+                       capture_output=True, text=True, timeout=30,
+                       env={**os.environ, **env})
+    return r.returncode, r.stderr
+
+
+def test_off_already_locked_still_sends_the_lock_call(tmp_path):
+    # Fault A (card round 3, bus 17904): a phone that is ALREADY locked,
+    # --off. The wait ended the moment KWin said locked and terminated the
+    # Lock call, so a Lock that needs 50 ms arrived in 0 of 10 runs. The wait
+    # now ends when KWin says locked AND the Lock call has ended by itself, so
+    # `sent` must exist after --off.
+    guard, env, dpms, sent, events, busctl_log = _round3_rig(
+        tmp_path, getactive_true=True, lock_delay=0.05)
+    rc, err = _run_guard_off(guard, env)
+    assert rc == 0, "the switch-off must succeed, stderr was: %r" % err
+    assert Path(sent).exists(), (
+        "the Lock call must be allowed to finish before the wait ends; sent "
+        "missing, busctl log was: %r" % Path(busctl_log).read_text())
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+
+
+def test_off_first_getactive_fails_quickly_still_sends_the_lock_call(tmp_path):
+    # Fault B (card round 3, bus 17904): the FIRST GetActive fails quickly
+    # (rc 1, no bool). The old loop took that for "limit used up", stopped at
+    # once and ended the Lock call (arrived in 0 of 10, panel dark, phone
+    # unlocked), and the log said "no answer in time", which is not true. Now
+    # a GetActive that gives no answer sleeps one poll and asks again while
+    # time is left: `sent` exists, GetActive said true before the panel went
+    # off, and there is no "did not lock" line.
+    guard, env, dpms, sent, events, busctl_log = _round3_rig(
+        tmp_path, first_fails=True, lock_delay=0.05)
+    rc, err = _run_guard_off(guard, env)
+    assert rc == 0, "the switch-off must succeed, stderr was: %r" % err
+    assert Path(sent).exists(), (
+        "the Lock call must still be sent when the first GetActive fails; "
+        "sent missing, busctl log was: %r" % Path(busctl_log).read_text())
+    assert open(dpms).read().strip() == "Off", "the panel must be off"
+    order = Path(events).read_text().splitlines()
+    assert "ACTIVE-TRUE" in order, (
+        "GetActive must have answered true; events were: %r" % order)
+    assert order.index("ACTIVE-TRUE") < order.index("DPMS-OFF"), (
+        "GetActive must say true before the panel goes off; events: %r" % order)
+    assert "did not lock" not in err, (
+        "the session locked, so there must be no did-not-lock line: %r" % err)

@@ -118,14 +118,14 @@ cat >"$READY" <<'S'
 #!/bin/sh
 echo "READY session=${XDG_SESSION_ID:-none} vt=${XDG_VTNR:-none}" >>/run/taos-start-test
 m=$(cat /run/taos-start-test.mode)
-# ready-fail (tsk-gzy3xj part 7): the ready check fails at once, so a version
+# ready-fail (tsk-gzy3xj part 8): the ready check fails at once, so a version
 # brought back does not come up and the fallback goes on with the tsk-7hzida rows.
 [ "$m" = ready-fail ] && exit 1
-# part7 (tsk-gzy3xj): wait for the version's healthy marker. A healthy stand-in
+# part8 (tsk-gzy3xj): wait for the version's healthy marker. A healthy stand-in
 # session touches it as it starts; a version that hangs never does, so the check
-# fails and the fallback brings the way back. This is what lets part 7 tell a
+# fails and the fallback brings the way back. This is what lets part 8 tell a
 # version that comes up from one that does not, on a runner with no KWin.
-if [ "$m" = part7 ]; then
+if [ "$m" = part8 ]; then
     n=75
     while [ "$n" -gt 0 ]; do
         [ -f /run/taos-start-test.healthy ] && exit 0
@@ -175,7 +175,7 @@ make_version() {
     mkdir -p "$d/kwin" "$d/kiosk/bin" "$d/bundle"
     cat >"$d/kwin/install-native-session.sh" <<'I'
 #!/bin/sh
-# The version's own stand-in installer (CI part 7). It proves the wiring only.
+# The version's own stand-in installer (CI part 8). It proves the wiring only.
 STATE=/var/lib/taos-native-session
 HOLD=$STATE/txn
 set -u
@@ -225,7 +225,7 @@ exit 0
 I
     chmod 755 "$d/kwin/install-native-session.sh"
     # The healthy stand-in session touches the ready marker as it starts, so the
-    # part7 ready check (which waits for that marker, a runner having no KWin)
+    # part8 ready check (which waits for that marker, a runner having no KWin)
     # can tell a version that comes up from one that does not. A hanging version
     # never touches it; a version that fails exits at once.
     {
@@ -1153,7 +1153,122 @@ systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 P6_DONE=1
 
-# ---- 7: the install at the start and the way back (tsk-gzy3xj) ----------------------------------------
+# ---- 7: the boot step on real systemd --------------------------------------------------------------------------
+# The boot step is taos-screen-boot moving the enable between taos-kiosk.service
+# and taos-screen.service, and taos-screen-start reading /var/lib/taos/screen and
+# starting ONE screen. This part runs the real taos-screen-boot, taos-screen-start
+# and taos-screen.service on real systemd, in the five cases of the card:
+#   a. native-once with a good session: the session is up and the setting says kiosk.
+#   b. native-once with a failing session (each mode of part 2): the kiosk comes back.
+#   c. native with a failing start and a status stand-in: the status page.
+#   d. native failing with no status page: nothing active, the log line there.
+#   e. taos-screen-boot off: the kiosk is enabled, taos-screen is not.
+# taos-screen-boot on is proven first (it needs a finished install), then the five
+# cases run with the boot choice on the screen step; case e switches back with off.
+# taos-screen.service is started by hand here, the way graphical.target would at
+# boot: it is never left enabled at the end, and enabling it would race this part's
+# own systemctl calls. The real programs run; nothing is stubbed.
+
+echo "boot: installing the screen step"
+cp "$KWIN"/bin/taos-screen-boot /usr/local/bin/taos-screen-boot
+cp "$KWIN"/bin/taos-screen-start /usr/local/bin/taos-screen-start
+cp "$KWIN"/bin/taos-screen-set /usr/local/bin/taos-screen-set
+cp "$KWIN"/systemd/taos-screen.service /etc/systemd/system/taos-screen.service
+chmod 755 /usr/local/bin/taos-screen-boot /usr/local/bin/taos-screen-start /usr/local/bin/taos-screen-set
+chmod 644 /etc/systemd/system/taos-screen.service
+# taos-screen-boot on/off enable and disable taos-kiosk.service. The kiosk stand-in
+# the earlier parts made has no [Install], so systemctl enable would refuse it; the
+# real kiosk unit has [Install] WantedBy=graphical.target. Give the stand-in that
+# section (same Conflicts and ExecStart as before), so the switch is real.
+printf '[Unit]\nConflicts=plasma-mobile.service getty@tty1.service\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=graphical.target\n' \
+    >/etc/systemd/system/taos-kiosk.service
+# The finished-install marker taos-screen-boot on checks (installed.list a file and
+# no txn/undo journal; `on` refuses an unfinished install).
+mkdir -p /var/lib/taos-native-session
+: >/var/lib/taos-native-session/installed.list
+systemctl daemon-reload
+
+# boot_run SETTING: set the setting, clear the boot step and the screens, run it.
+# taos-screen.service is RemainAfterExit, so it is stopped first or a second start
+# would not run taos-screen-start again.
+boot_run() {
+    setting "$1"
+    systemctl stop taos-screen.service taos-status.service 2>/dev/null || true
+    reset
+    systemctl start taos-screen.service || fail "boot: taos-screen.service did not start"
+}
+
+# The switch the card asks for, before the five cases: the boot choice moves to the
+# screen step (taos-screen enabled, taos-kiosk disabled), which is the state cases
+# a to d run in. taos-screen-start starts nothing while the kiosk is enabled, so the
+# kiosk must be off for them.
+setting kiosk
+taos-screen-boot on || fail "boot: taos-screen-boot on refused"
+[ "$(systemctl is-enabled taos-screen.service)" = enabled ] || fail "boot: taos-screen.service is not enabled after on"
+[ "$(systemctl is-enabled taos-kiosk.service)" = disabled ] || fail "boot: taos-kiosk.service is not disabled after on"
+echo "boot: taos-screen-boot on -> taos-screen enabled, taos-kiosk disabled"
+
+# a. native-once with a good session: the step sets kiosk FIRST, then the session
+#    comes up (mode ready), and the setting says kiosk.
+mode ready; boot_run native-once
+wait_for 25 taos-mobile active || fail "boot a: the session is not up (native-once, good session)"
+sleep 1
+[ "$(cat "$SCREEN")" = kiosk ] || fail "boot a: the setting is '$(cat "$SCREEN")', expected kiosk"
+echo "boot a: native-once good: session up, setting=$(cat "$SCREEN")"
+
+# b. native-once with each failing mode of part 2: the trial already set kiosk, so
+#    the session's failure brings the kiosk back through the fallback's kiosk row.
+for m in hangs ends ends-later fails-later; do
+    mode "$m"; boot_run native-once
+    wait_for 25 taos-kiosk active || fail "boot b($m): the kiosk did not come back (session $(state taos-mobile))"
+    sleep 1
+    [ "$(state taos-mobile)" != active ] || fail "boot b($m): the session still runs under the kiosk"
+    echo "boot b($m): kiosk=$(state taos-kiosk) session=$(state taos-mobile)"
+done
+
+# c. native with a failing start and a status stand-in: the status page. The setting
+#    stays native (NOT native-once, which would set kiosk first), so the fallback's
+#    status row starts taos-status.
+mode fails-later
+printf '[Unit]\nDescription=taos-status stand-in (boot test)\n[Service]\nExecStart=/bin/sleep infinity\n' >/etc/systemd/system/taos-status.service
+systemctl daemon-reload
+boot_run native
+wait_for 25 taos-status active || fail "boot c: the status stand-in did not come up (session $(state taos-mobile))"
+sleep 1
+[ "$(state taos-kiosk)" != active ] || fail "boot c: the kiosk came back (it must not)"
+[ "$(state taos-mobile)" != active ] || fail "boot c: the session still runs"
+echo "boot c: status=$(state taos-status) kiosk=$(state taos-kiosk)"
+
+# d. native failing with no status page: nothing active, the log line there. The
+#    status stand-in is GONE (LoadState not loaded), so the fallback goes dark.
+mode fails-later
+systemctl stop taos-status.service 2>/dev/null || true
+rm -f /etc/systemd/system/taos-status.service
+systemctl daemon-reload
+boot_run native
+n=200
+while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do
+    sleep 0.2; n=$((n - 1))
+done
+grep -q 'no status page is installed' "$LOG" || fail "boot d: the fallback did not log the dark row"
+sleep 5
+[ "$(state taos-kiosk)" != active ] || fail "boot d: the kiosk came back (it must not)"
+[ "$(state taos-mobile)" != active ] || fail "boot d: the session is still active"
+[ "$(state taos-status)" != active ] || fail "boot d: the status page is active (it must not be installed)"
+echo "boot d: nothing active, the log line is there"
+
+# e. taos-screen-boot off: the kiosk is enabled, taos-screen is not.
+taos-screen-boot off || fail "boot e: taos-screen-boot off refused"
+[ "$(systemctl is-enabled taos-kiosk.service)" = enabled ] || fail "boot e: taos-kiosk.service is not enabled after off"
+[ "$(systemctl is-enabled taos-screen.service)" = disabled ] || fail "boot e: taos-screen.service is not disabled after off"
+echo "boot e: taos-screen-boot off -> taos-kiosk enabled, taos-screen disabled"
+
+# Leave the machine clean: the boot step stopped, no screen running. The boot choice
+# stays on the kiosk (case e's off), which is what the phone boots.
+systemctl stop taos-screen.service 2>/dev/null || true
+systemctl stop taos-mobile.service taos-kiosk.service plasma-mobile.service taos-screen-fallback.service taos-status.service 2>/dev/null || true
+systemctl reset-failed
+# ---- 8: the install at the start and the way back (tsk-gzy3xj) ----------------------------------------
 # REAL systemd, stand-in installer. This part proves the WIRING of the units
 # only: the real apply, start, fallback and trial-ok programs run, but the real
 # installer does NOT (the runner is not postmarketOS and not aarch64, and the
@@ -1164,27 +1279,27 @@ P6_DONE=1
 # version's healthy marker (a runner has no KWin), so it can tell a version that
 # comes up from one that does not.
 STATE=/var/lib/taos-native-session
-# No status page: the dark row of tsk-7hzida must run in 7c and 7d. Parts 4 and
+# No status page: the dark row of tsk-7hzida must run in 8c and 8d. Parts 4 and
 # 6 may have left the stand-in status unit here; take the file away so LoadState
 # is not-found (the real systemctl answers, not a stub).
 rm -f /etc/systemd/system/taos-status.service
 systemctl daemon-reload
-mode part7
+mode part8
 reset
 setting native
 
 # The baseline: version A installed and its session running. A is started by
 # hand (no trial): it is the phone's normal screen, not an update.
 make_version "$STATE/next" A
-taos-native-apply >/dev/null 2>&1 || fail "part7: applying A failed"
-[ -d "$STATE/current" ] || fail "part7: A was not installed"
+taos-native-apply >/dev/null 2>&1 || fail "part8: applying A failed"
+[ -d "$STATE/current" ] || fail "part8: A was not installed"
 rm -f "$STATE/trial"
 : >"$LOG"; rm -f /run/taos-start-test.healthy
 systemctl start --no-block taos-mobile.service
-wait_for 30 taos-mobile active || fail "part7: A's session did not come up"
-grep -q 'version=A' "$LOG" || fail "part7: A's session did not run"
+wait_for 30 taos-mobile active || fail "part8: A's session did not come up"
+grep -q 'version=A' "$LOG" || fail "part8: A's session did not run"
 
-# 7a: put version B aside WHILE the session runs, then start the screen step
+# 8a: put version B aside WHILE the session runs, then start the screen step
 # again. The new version runs and the trial is gone. (The screen step is
 # restarted: it is RemainAfterExit, and the old session is stopped first, or
 # `start taos-mobile.service` on the running unit would be a no-op.)
@@ -1192,32 +1307,32 @@ make_version "$STATE/next" B
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 : >"$LOG"; rm -f /run/taos-start-test.healthy
-systemctl restart taos-screen.service || fail "part7: the screen step did not run"
+systemctl restart taos-screen.service || fail "part8: the screen step did not run"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'version=B' "$LOG"; do sleep 0.2; n=$((n - 1)); done
-grep -q 'version=B' "$LOG" || fail "part7: B did not run after the screen step"
+grep -q 'version=B' "$LOG" || fail "part8: B did not run after the screen step"
 n=300
 while [ "$n" -gt 0 ] && [ -f "$STATE/trial" ]; do sleep 0.2; n=$((n - 1)); done
-[ ! -f "$STATE/trial" ] || fail "part7: the trial is still there after B came up"
-echo "part7 7a: B=$(state taos-mobile) trial=gone kiosk=$(state taos-kiosk)"
+[ ! -f "$STATE/trial" ] || fail "part8: the trial is still there after B came up"
+echo "part8 8a: B=$(state taos-mobile) trial=gone kiosk=$(state taos-kiosk)"
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 
-# 7b: a version that hangs (C). The one before it (B) runs again, and the kiosk
+# 8b: a version that hangs (C). The one before it (B) runs again, and the kiosk
 # never started. C is staged and installed by the screen step; its ready check
 # never answers, so the fallback runs the native block and brings B back.
 make_version "$STATE/next" C hang
 : >"$LOG"; rm -f /run/taos-start-test.healthy
-systemctl restart taos-screen.service || fail "part7: the screen step did not run (7b)"
+systemctl restart taos-screen.service || fail "part8: the screen step did not run (8b)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'version=B' "$LOG"; do sleep 0.2; n=$((n - 1)); done
-grep -q 'version=B' "$LOG" || fail "part7: the hanging version did not bring B back"
-[ "$(state taos-kiosk)" != active ] || fail "part7: the kiosk started (it must not)"
-echo "part7 7b: B=$(state taos-mobile) kiosk=$(state taos-kiosk) (the kiosk never started)"
+grep -q 'version=B' "$LOG" || fail "part8: the hanging version did not bring B back"
+[ "$(state taos-kiosk)" != active ] || fail "part8: the kiosk started (it must not)"
+echo "part8 8b: B=$(state taos-mobile) kiosk=$(state taos-kiosk) (the kiosk never started)"
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 
-# 7c: the old version that fails in its first second (its ExecStartPre fails):
+# 8c: the old version that fails in its first second (its ExecStartPre fails):
 # the dark row runs. The way back is a version whose ExecStartPre fails, so when
 # the fallback brings it back and stays until it is known, the start fails and
 # the fallback goes on with the tsk-7hzida rows: no status page, the dark row.
@@ -1231,27 +1346,27 @@ echo "tried $xid" >"$STATE/trial"   # the version in current never came up
 # Make every version fail in its first second, at ExecStartPre (the pin check).
 printf '#!/bin/sh\nexit 1\n' >/usr/local/bin/taos-mobile-pin-check
 : >"$LOG"; rm -f /run/taos-start-test.healthy
-systemctl restart taos-screen.service || fail "part7: the screen step did not run (7c)"
+systemctl restart taos-screen.service || fail "part8: the screen step did not run (8c)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do sleep 0.2; n=$((n - 1)); done
-grep -q 'no status page is installed' "$LOG" || fail "part7: the dark row did not run for the failing version"
-echo "part7 7c: dark row ran (kiosk=$(state taos-kiosk))"
+grep -q 'no status page is installed' "$LOG" || fail "part8: the dark row did not run for the failing version"
+echo "part8 8c: dark row ran (kiosk=$(state taos-kiosk))"
 printf '#!/bin/sh\nexit 0\n' >/usr/local/bin/taos-mobile-pin-check
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 
-# 7d: the control: without trial the same hang ends in the dark row. Setting
+# 8d: the control: without trial the same hang ends in the dark row. Setting
 # native, no trial: the fallback does NOT run the native block, so the hang ends
-# in the dark row (tsk-7hzida), proving the native block is what 7b changed.
+# in the dark row (tsk-7hzida), proving the native block is what 8b changed.
 make_version "$STATE/next" C hang
-taos-native-apply >/dev/null 2>&1 || fail "part7: applying C (control) failed"
+taos-native-apply >/dev/null 2>&1 || fail "part8: applying C (control) failed"
 rm -f "$STATE/trial"   # no trial: the native block must stay out
 : >"$LOG"; rm -f /run/taos-start-test.healthy
-systemctl restart taos-screen.service || fail "part7: the screen step did not run (7d)"
+systemctl restart taos-screen.service || fail "part8: the screen step did not run (8d)"
 n=300
 while [ "$n" -gt 0 ] && ! grep -q 'no status page is installed' "$LOG"; do sleep 0.2; n=$((n - 1)); done
-grep -q 'no status page is installed' "$LOG" || fail "part7: control: the hang without trial did not end in the dark row"
-echo "part7 7d: control dark row ran (kiosk=$(state taos-kiosk))"
+grep -q 'no status page is installed' "$LOG" || fail "part8: control: the hang without trial did not end in the dark row"
+echo "part8 8d: control dark row ran (kiosk=$(state taos-kiosk))"
 systemctl stop taos-mobile.service 2>/dev/null || true
 reset
 # Leave the machine clean: the staged folders and the state go.
