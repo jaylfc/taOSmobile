@@ -31,5 +31,5 @@ def test_launcher_passes_both_ime_flags_to_chromium():
 def test_installer_parses_and_never_runs_the_generic_session_installer():
     assert subprocess.run(["sh", "-n", str(INSTALL)]).returncode == 0
     code = "\n".join(l for l in INSTALL.read_text().splitlines() if not l.lstrip().startswith("#"))
-    assert "taos-session keyboard on" in code  # control: comments were stripped, code remains
+    assert "taos-kiosk-settings\" keyboard on" in code  # control: comments were stripped, code remains
     assert "install-session.sh" not in code
