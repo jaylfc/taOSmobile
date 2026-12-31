@@ -21,23 +21,18 @@ cmake --build "$b" --parallel "$(nproc)" --target $programs
 
 # taos-session (tsk-4rdqny) lives in native/qt/tools and is not in the shell tree, so it is built from native/qt
 # in the same container against the same Qt and the SAME cargo target dir (the Rust FFI is built once, shared).
-# No second copy of Qt: it is the container's one Qt. taosqt is shared, so the bundle carries libtaosqt.so.0 too.
+# Its libtaosqt.so.0 is found through the program's build RUNPATH by the loop below, like every other library.
 cmake -S "$src/native/qt" -B "$b-qt" -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAOS_CARGO_TARGET_DIR="$b/cargo"
 cmake --build "$b-qt" --parallel "$(nproc)" --target taos-session
 
 mkdir -p "$out/bin" "$out/lib" "$out/plugins" "$out/qml"
-for a in $programs; do
-    f=$(find "$b" -type f -name "$a" -perm -u+x | head -1)
+for a in $programs taos-session; do
+    f=$(find "$b" "$b-qt" -type f -name "$a" -perm -u+x | head -1)
     [ -n "$f" ] || { echo "missing binary: $a" >&2; exit 1; }
     install -m755 "$f" "$out/bin/$a"
     strip "$out/bin/$a"
 done
 install -m755 "$src/native/shell/taos-shell-session" "$out/bin/taos-shell-session"
-# taos-session from the native/qt build (tsk-4rdqny): same strip, same loader, same RUNPATH as the shell programs.
-qtf=$(find "$b-qt" -type f -name taos-session -perm -u+x | head -1)
-[ -n "$qtf" ] || { echo "missing binary: taos-session" >&2; exit 1; }
-install -m755 "$qtf" "$out/bin/taos-session"
-strip "$out/bin/taos-session"
 printf '[Paths]\nPrefix=..\nPlugins=plugins\nQmlImports=qml\nLibraries=lib\n' >"$out/bin/qt.conf"
 
 # Only what the bar and the home screen use: QtQuick with Shapes and Effects, on Wayland.
@@ -53,11 +48,6 @@ cp -L "/lib/$LD" "$out/lib/$LD"
 for l in /usr/lib/libEGL.so.1 /usr/lib/libGLESv2.so.2 /usr/lib/libwayland-egl.so.1 /usr/lib/libwayland-cursor.so.0; do
     cp -L "$l" "$out/lib/"
 done
-# taos-session links libtaosqt, which the native/qt build produced in $b-qt, not in a system path, so the ldd loop
-# below would not find it. Copy it in first (tsk-4rdqny); the closure loop then sees it already present.
-qtlib=$(find "$b-qt" -type f -name 'libtaosqt.so*' | head -1)
-[ -n "$qtlib" ] || { echo "missing library: libtaosqt" >&2; exit 1; }
-cp -L "$qtlib" "$out/lib/"
 elves() { find "$out" -type f | while read -r e; do [ "$(od -An -tx1 -N4 "$e" | tr -d ' ')" != 7f454c46 ] || echo "$e"; done; }
 elves >/tmp/elves
 while read -r e; do ldd "$e" 2>/dev/null | awk '/=> \// { print $3 }'; done </tmp/elves | sort -u | while read -r l; do

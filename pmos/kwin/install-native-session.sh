@@ -786,7 +786,7 @@ plasma_shell=
 # The session finds the shell's programs by name, so each gets a link in /usr/local/bin. Never over a stranger's file.
 # taos-session is the one exception (tsk-4rdqny): the session finds it in its own folder (find_bin), and
 # /usr/local/bin may still hold the kiosk's old tool, which must stay untouched. So it is never linked here.
-links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf ! -name taos-session | sed 's|^\.\/||' | sort)
+links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf ! -name taos-session | sed 's|^\./||' | sort)
 for n in $links; do
     dest=$ROOT/usr/local/bin/$n
     ! present "$dest" || listed "/usr/local/bin/$n" || die "/usr/local/bin/$n exists and is not ours"
