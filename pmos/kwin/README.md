@@ -371,7 +371,8 @@ The bundle is made by the `Phone shell bundle` CI job (`build-shell-bundle.sh`, 
 
 ```
 MANIFEST            sha256sum lines for every other file in the bundle, paths relative to it
-bin/                taos-shell-session (script), taos-bar, taos-launcher, taos-power-menu (required), taos-overview and the rest
+bin/                taos-shell-session (script), taos-bar, taos-launcher, taos-power-menu, taos-session (required),
+                    taos-overview and the rest
 bin/qt.conf         optional, not linked
 lib/                the bundle's own Qt and LayerShellQt libraries
 plugins/            platforms/libqwayland.so and wayland-shell-integration/liblayer-shell.so (required), others
@@ -387,7 +388,7 @@ The installer does not check that they load.
 |---|---|
 | `bin/`, `lib/`, `plugins/`, `qml/`, `MANIFEST` | `/opt/taos/shell` (the old one stays in `shell.previous`) |
 | `kwin/`, through its `install.sh` | `/opt/taos/kwin` |
-| a link for each program in `bin/` (the session finds them by name) | `/usr/local/bin` |
+| a link for each program in `bin/` (the session finds them by name), except `taos-session` | `/usr/local/bin` |
 | `taos-mobile-pin-check`, `taos-mobile-ready`, `taos-screen-guard`, `taos-session-mode` | `/usr/local/bin` |
 | `taos-screen-set`, `taos-screen-boot`, `taos-screen-start`, `taos-screen-fallback` | `/usr/local/bin` |
 | `taos-mobile.service` and `taos-mobile-ready.service`, `taos-screen-guard.service` (user unit), `taos-screen.service`, `taos-screen-fallback.service` | `/etc/systemd/system`, `/etc/systemd/user` |

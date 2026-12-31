@@ -25,7 +25,8 @@ OWN = "home/jay/.local/share/plasma/shells/org.taos.mobileshell"
 RC = "home/jay/.config/plasmashellrc"
 KEY = "ShellPackage=org.taos.mobileshell\n"
 PLASMA = "[PlasmaViews][Panel 2]\nfloating=0\nshell=org.kde.plasma.mobileshell\n\n[Shell]\n" + KEY + "\n[Updates]\nperformed=a.js,b.js\n"
-ELVES = ["bin/taos-bar", "bin/taos-launcher", "bin/taos-power-menu", "bin/taos-overview", "lib/libQt6Core.so.6",
+ELVES = ["bin/taos-bar", "bin/taos-launcher", "bin/taos-power-menu", "bin/taos-session", "bin/taos-overview",
+         "lib/libQt6Core.so.6",
          "plugins/platforms/libqwayland.so", "plugins/wayland-shell-integration/liblayer-shell.so"]
 # The shape of native/kwin/install.sh: same arguments, copies into destdir/prefix.
 KWIN_INSTALL = """#!/bin/sh
@@ -192,6 +193,10 @@ def test_good_install(rig):
     for name in ("taos-bar", "taos-launcher", "taos-overview", "taos-shell-session"):
         assert os.readlink(rig.root / "usr/local/bin" / name) == "/opt/taos/shell/bin/" + name
     assert not os.path.lexists(rig.root / "usr/local/bin/qt.conf")
+    # taos-session is required and installed, but NEVER linked into /usr/local/bin: the session
+    # finds it in its own folder (find_bin), and that path may hold the kiosk's old tool (tsk-4rdqny).
+    assert (rig.root / "opt/taos/shell/bin/taos-session").read_bytes() == (rig.bundle / "bin/taos-session").read_bytes()
+    assert not os.path.lexists(rig.root / "usr/local/bin/taos-session")
     listed = rig.read("var/lib/taos-native-session/installed.list").splitlines()
     assert "B\t/etc/pam.d/kde-fingerprint" in listed and "F\t/etc/systemd/system/taos-mobile.service" in listed
     assert "F\t/opt/taos/shell/bin/taos-bar" in listed and "F\t/opt/taos/kwin/bin/taos-kwin-session" in listed
@@ -262,6 +267,11 @@ def not_executable(rig):
     (rig.bundle / "bin/taos-launcher").chmod(0o644)
 
 
+def no_taos_session(rig):
+    (rig.bundle / "bin/taos-session").unlink()
+    manifest(rig.bundle)
+
+
 def no_kwin(rig):
     (rig.bundle / "kwin/install.sh").unlink()
     manifest(rig.bundle)
@@ -271,7 +281,7 @@ def no_kwin(rig):
     (not_executable, "not executable"), (no_kwin, "no kwin/install.sh"),
     (bad_checksum, "checksum mismatch"), (unlisted, "does not list exactly"), (missing, "does not list exactly"),
     (link, "links or special files"), (wrong_arch, "not an aarch64 ELF"), (not_elf, "bin/taos-bar is missing or is not"),
-    (no_layer_shell, "liblayer-shell.so is missing"),
+    (no_layer_shell, "liblayer-shell.so is missing"), (no_taos_session, "bin/taos-session is missing"),
 ])
 def test_a_bad_bundle_changes_nothing(rig, spoil, why):
     used_phone(rig)
@@ -289,6 +299,45 @@ def test_a_bad_bundle_changes_nothing(rig, spoil, why):
 def test_refuses_the_wrong_machine_or_a_strangers_file(rig, change, why):
     change(rig)
     refused(rig, why)
+
+
+def test_a_bundle_without_taos_session_is_refused_and_changes_nothing(rig):
+    """tsk-4rdqny: bin/taos-session is required. A bundle without it is refused before anything
+    is changed, on the plain install path (check_bundle runs before the copy)."""
+    used_phone(rig)
+    no_taos_session(rig)
+    refused(rig, "bin/taos-session is missing")
+
+
+def test_a_staged_bundle_without_taos_session_is_refused(rig):
+    """The same refusal on the --stage path: check_bundle runs there too, so a staged bundle
+    without bin/taos-session is refused before anything is changed (tsk-4rdqny, the --stage note)."""
+    used_phone(rig)
+    ok(rig, rig.install())                       # a version is installed, so --stage gets that far
+    no_taos_session(rig)
+    before = rig.snapshot()
+    r = stage(rig)
+    assert r.returncode != 0 and "bin/taos-session is missing" in r.stderr, r.stderr
+    assert rig.snapshot() == before
+
+
+def test_a_file_at_usr_local_bin_taos_session_is_never_touched(rig):
+    """tsk-4rdqny: NO link /usr/local/bin/taos-session. The session finds taos-session in its own
+    folder, and /usr/local/bin may still hold the kiosk's old tool, which stays byte-identical
+    before and after an install, a reinstall and an uninstall."""
+    used_phone(rig)
+    write(rig.root / "usr/local/bin/taos-session", "#!/bin/sh\n# the kiosk's old tool\nexit 3\n", 0o755)
+    before = (rig.root / "usr/local/bin/taos-session").read_bytes()
+    ok(rig, rig.install())
+    assert (rig.root / "usr/local/bin/taos-session").read_bytes() == before
+    assert not os.path.islink(rig.root / "usr/local/bin/taos-session")
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"v2", 0o755)
+    manifest(rig.bundle)
+    ok(rig, rig.install())                       # a reinstall
+    assert (rig.root / "usr/local/bin/taos-session").read_bytes() == before
+    ok(rig, rig.run("--uninstall"))
+    assert (rig.root / "usr/local/bin/taos-session").read_bytes() == before
+    assert not os.path.islink(rig.root / "usr/local/bin/taos-session")
 
 
 def test_another_account_than_the_units_is_refused(rig):

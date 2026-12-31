@@ -44,6 +44,34 @@ mkdir -p $XDG_RUNTIME_DIR $HOME
 chmod 700 $XDG_RUNTIME_DIR
 taos-bar --version
 taos-launcher --version
+# The shared sign-in (tsk-4rdqny): the real program, no controller. 1 = signed out, 2 = controller not reachable; a missing
+# library is 127, one that hangs is ended by timeout with another number.
+rt=/tmp/rt-signin; mkdir -m700 $rt
+sso_rc=0
+XDG_RUNTIME_DIR=$rt timeout 20 taos-session status >$rt/out 2>&1 || sso_rc=$?
+case $sso_rc in 1|2) echo "taos-session status: exit $sso_rc" ;; *) echo "taos-session status: exit $sso_rc, not 1 or 2" >&2; cat $rt/out >&2; exit 1 ;; esac
+# As the phone starts it, it waits for the sign-in service and does not end.
+XDG_RUNTIME_DIR=$rt taos-session sso --wait >$rt/wait 2>&1 & w=$!
+sleep 3
+kill -0 $w 2>/dev/null || { echo "taos-session sso --wait ended by itself" >&2; cat $rt/wait >&2; exit 1; }
+kill $w; wait $w 2>/dev/null || true
+# The bundle's own session script with the bundle's own phone profile: it must start the taos-session of its own folder, as
+# `sso --wait`. The programs beside it are stand-ins that note how they were called; another taos-session is first on PATH.
+s=/tmp/signin; mkdir -p $s/own $s/other
+for n in taos-kwin-bridge taos-bar taos-launcher taos-session; do
+    for d in own other; do
+        printf '#!/bin/sh\necho "%s %s $*" >>%s/calls\nexec sleep 60\n' $d $n $s >$s/$d/$n
+        chmod +x $s/$d/$n
+    done
+done
+cp /opt/taos/shell/bin/taos-shell-session $s/own/
+signin() { env PATH=$s/other:$PATH XDG_RUNTIME_DIR=$rt TAOS_SHELL_ENV_FILE="$bundle/kwin/profiles/mobile/shell.env" $s/own/taos-shell-session "$@"; }
+signin start >$s/log 2>&1
+n=0
+until grep -q ' taos-session ' $s/calls 2>/dev/null; do n=$((n + 1)); [ $n -lt 40 ] || break; sleep 0.25; done
+signin stop >>$s/log 2>&1
+[ "$(grep ' taos-session ' $s/calls)" = "own taos-session sso --wait" ] || { echo "the phone's session does not start taos-session as sso --wait from its own folder:" >&2; cat $s/calls $s/log >&2; exit 1; }
+echo "sign-in: ok"
 printf 'output HEADLESS-1 mode 1080x2400 scale 2.5\noutput HEADLESS-1 bg #203040 solid_color\n' >/tmp/sway.conf
 # A copy: the packaged file has a capability (sys_nice) that a container may not grant, and then it cannot start.
 cp /usr/bin/sway /tmp/sway

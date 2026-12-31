@@ -392,10 +392,10 @@ check_bundle() {
     printf '%s\n' "$actual_files" | while IFS= read -r f; do
         ! is_elf "$BUNDLE/$f" || is_aarch64 "$BUNDLE/$f" || die "$f is not an aarch64 ELF"
     done
-    for f in bin/taos-bar bin/taos-launcher bin/taos-power-menu plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
+    for f in bin/taos-bar bin/taos-launcher bin/taos-power-menu bin/taos-session plugins/platforms/libqwayland.so plugins/wayland-shell-integration/liblayer-shell.so; do
         [ -f "$BUNDLE/$f" ] && is_aarch64 "$BUNDLE/$f" || die "$f is missing or is not an aarch64 ELF"
     done
-    for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher bin/taos-power-menu; do
+    for f in bin/taos-shell-session bin/taos-bar bin/taos-launcher bin/taos-power-menu bin/taos-session; do
         [ -x "$BUNDLE/$f" ] || die "$f is missing or not executable"
     done
     [ -f "$BUNDLE/kwin/install.sh" ] || die "the bundle has no kwin/install.sh"
@@ -784,7 +784,9 @@ plasma_shell=
 [ "$plasma_shell" != "$PACKAGE" ] || [ ! -L "$ROOT$rc" ] || die "$rc is a link and names $PACKAGE: put the file itself there"
 
 # The session finds the shell's programs by name, so each gets a link in /usr/local/bin. Never over a stranger's file.
-links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf | sed 's|^\./||' | sort)
+# taos-session is the one exception (tsk-4rdqny): the session finds it in its own folder (find_bin), and
+# /usr/local/bin may still hold the kiosk's old tool, which must stay untouched. So it is never linked here.
+links=$(cd "$BUNDLE/bin" && find . -type f ! -name qt.conf ! -name taos-session | sed 's|^\./||' | sort)
 for n in $links; do
     dest=$ROOT/usr/local/bin/$n
     ! present "$dest" || listed "/usr/local/bin/$n" || die "/usr/local/bin/$n exists and is not ours"
