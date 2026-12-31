@@ -152,11 +152,20 @@ class Rig:
         # A taos-native-apply stand-in (card tsk-gzy3xj): the native block runs
         # it with --back. Like the real apply it removes the trial first (so the
         # block happens once), logs the call, and ends 0 unless
-        # TAOS_TEST_APPLY_EXIT says otherwise.
+        # TAOS_TEST_APPLY_EXIT says otherwise. Item 7: a real --back installs the
+        # way back and CHANGES installed.id, so the stand-in changes it too (to
+        # TAOS_TEST_APPLY_BACK_ID, default A) unless TAOS_TEST_APPLY_BACK_SAME=1
+        # says the id did not change. The native block only starts the old version
+        # when the id CHANGED, so a stand-in that keeps the id would assert the
+        # fault the owner measured (bus 17950 item 7).
         apply = self.bindir / "taos-native-apply"
         apply.write_text('#!/bin/sh\n'
                          'if [ "$1" = "--back" ]; then\n'
                          '  rm -f "${TAOS_ROOT}/var/lib/taos-native-session/trial"\n'
+                         '  if [ "${TAOS_TEST_APPLY_BACK_SAME:-0}" != "1" ]; then\n'
+                         '    printf "%s\\n" "${TAOS_TEST_APPLY_BACK_ID:-A}" > '
+                         '"${TAOS_ROOT}/var/lib/taos-native-session/installed.id"\n'
+                         '  fi\n'
                          'fi\n'
                          'printf "%s\\n" "$*" >> "$TAOS_TEST_APPLY_LOG"\n'
                          'exit ${TAOS_TEST_APPLY_EXIT:-0}\n')
@@ -948,6 +957,47 @@ class TestNativeBlock:
         # The block settles BOTH session units before --back.
         assert r.stops() == ["--no-block stop taos-mobile.service",
                              "--no-block stop taos-mobile-ready.service"]
+
+    def test_back_that_did_not_change_the_id_runs_the_rows(self, tmp_path):
+        # Item 7 (bus 17950): --back that changes NOTHING (no previous, or the
+        # way back was not installed) must NOT start the version that just failed
+        # once more. The stand-in keeps installed.id the same, so the block runs
+        # the tsk-7hzida rows instead of staying on the old version.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_APPLY_BACK_SAME=1)
+        self.state_dir(tmp_path)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert "--back" in r.apply_runs()
+        # The block did not stay on an old version: the rows ran (status started).
+        assert "--no-block start taos-status.service" in r.starts()
+        # And the "old version is installed; starting it once" line was NOT logged.
+        assert "starting it once" not in r.logged()
+
+    def test_old_version_fails_too_no_loop_and_the_rows_run(self, tmp_path):
+        # Card test (g): no loop when the old version fails too, and then the rows
+        # of tsk-7hzida do run. The block starts the old version ONCE and stays
+        # until the ready check answers; when that start fails (the old version
+        # fails too), the block does NOT start it again - it falls through to the
+        # tsk-7hzida rows. A second fallback run does not loop either.
+        r = Rig(tmp_path, screen="native\n", TAOS_TEST_BLOCK_START_FAIL=1)
+        self.state_dir(tmp_path)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        # --back ran and the old version was started once (the stay-once start).
+        assert "--back" in r.apply_runs()
+        starts_of_old = [c for c in r.systemctl_calls()
+                         if c == "start taos-mobile.service taos-mobile-ready.service"]
+        assert len(starts_of_old) == 1, "the old version was started exactly once"
+        # The start failed (the old version fails too), so the block fell through
+        # to the tsk-7hzida rows: a status page was started.
+        assert "--no-block start taos-status.service" in r.starts()
+        # No loop: a second fallback run does not start the old version again.
+        r.apply_log.write_text("")
+        second = r.run()
+        assert second.returncode == 0, second.stderr
+        starts_of_old_2 = [c for c in r.systemctl_calls()
+                           if c == "start taos-mobile.service taos-mobile-ready.service"]
+        assert len(starts_of_old_2) == 1, "no loop: the old version is not started again"
 
     def test_the_block_runs_once_and_not_again(self, tmp_path):
         # --back removes the trial, so a second run finds no trial and the

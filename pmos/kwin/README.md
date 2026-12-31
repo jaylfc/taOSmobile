@@ -480,10 +480,11 @@ so anyone who can write `$STATE` could stage anything. `--uninstall` removes all
 
 ## What happens at the start (card tsk-gzy3xj)
 
-`taos-screen-start.service` runs `taos-native-apply` at the start, after the kiosk-enabled question and
-only when the answer is no; a version put aside with `--stage` is installed there, without the session
-down. The program holds the installer's lock, writes the trial `tried <ID>` before the session starts and
-never starts or stops a unit itself. When the run ends with the journal `txn/undo` there, native is not
+`taos-screen.service` runs `taos-screen-start`, which runs `taos-native-apply` at the start, after the
+kiosk-enabled question and only when the answer is no; a version put aside with `--stage` is installed
+there, without the session down. `taos-screen-start` holds the installer's lock and writes the trial
+`tried <ID>` before the session starts (apply itself never starts or stops a unit). When the run ends
+with the journal `txn/undo` there, native is not
 started: the fallback unit is started instead (or the kiosk for `native-once`). A hanging or crashing
 apply is logged in one line and a screen starts anyway.
 

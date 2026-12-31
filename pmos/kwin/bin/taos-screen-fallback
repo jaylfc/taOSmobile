@@ -131,12 +131,17 @@ SETTLED_STATES = ("inactive", "failed")
 # units are stopped and settled, taos-native-apply --back runs (it removes the
 # trial first, so this happens once), and when the old version is there the run
 # starts it ONCE and STAYS until the ready check says it came up. Limits: 30 s
-# to settle the two units, 600 s for --back, 70 s for the one start (the ready
-# unit's own 60 s and a margin). The sum is in taos-screen-fallback.service.
+# to settle the two units, 660 s for --back, 70 s for the one start (the ready
+# unit's own 60 s and a margin). Sum 120 + 30 + 660 + 70 = 880; the unit ends
+# the run at 900 s (taos-screen-fallback.service TimeoutStartSec=900).
 STATE = "/var/lib/taos-native-session"
 READY_UNIT = "taos-mobile-ready.service"
 NATIVE_SETTLE_TIMEOUT = 30
-NATIVE_BACK_TIMEOUT = 600
+# The owner's item 12: --back gets the exact sum of its parts, 660 s (its own
+# budget is recover 150 + install 450 + margin), and a command that hits the
+# limit is stopped with SIGTERM first (run_limited below), never SIGKILL, so the
+# installer is not left alone in its own session mid-undo.
+NATIVE_BACK_TIMEOUT = 660
 NATIVE_START_TIMEOUT = 70
 # The screen units that are "another screen" for the stay-once rule: the person
 # may have switched. taos-mobile.service itself does not count.
@@ -245,10 +250,27 @@ def _read(path):
         return "unreadable", ""
 
 
-def _run(argv, timeout):
+def _run(argv, timeout, term_first=False):
     """Run one command. Returns its exit code; a command that cannot run or hangs
-    is reported and read as exit 1."""
+    is reported and read as exit 1.
+
+    With term_first (the --back install, item 12): a command that hits the limit
+    is stopped with SIGTERM first, so it can finish its undo, and only a command
+    that ignores the SIGTERM is SIGKILLed. subprocess.run's default SIGKILL would
+    leave the installer alone in its own session mid-undo."""
     try:
+        if term_first:
+            proc = subprocess.Popen(argv)
+            try:
+                return proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.terminate()  # SIGTERM first (item 12)
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()  # only after the SIGTERM was ignored
+                    proc.wait()
+                return 1
         done = subprocess.run(argv, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print("taos-screen-fallback: %s: %s" % (" ".join(argv), exc),
@@ -446,22 +468,44 @@ def native_back():
     if not _native_settle():
         # not settled: no install, on with tsk-7hzida (that logs it)
         return "rows"
-    code = _run(["taos-native-apply", "--back"], NATIVE_BACK_TIMEOUT)
+    # The owner's item 7: remember the ID BEFORE --back and compare it after. The
+    # old version is started only when the ID in installed.id CHANGED (the way
+    # back was really installed); a --back that changed nothing must not start
+    # the version that just failed once more.
+    state = _state_path()
+    try:
+        with open(os.path.join(state, "installed.id"), "r", encoding="utf-8") as fh:
+            id_before = fh.read().strip()
+    except OSError:
+        id_before = ""
+    # SIGTERM first on the limit (item 12), so a hanging --back is not SIGKILLed
+    # alone in its own session.
+    code = _run(["taos-native-apply", "--back"], NATIVE_BACK_TIMEOUT, term_first=True)
     if code != 0:
         _log("taos-native-apply --back ended with %d; the screen fallback rows run" % code)
         return "rows"
     # --back ran (it removed the trial first, so this happens once). current
     # there, no txn/undo, and the ID in installed.id changed: start the old
     # version ONCE and STAY until it is known.
-    state = _state_path()
     if not os.path.isdir(os.path.join(state, "current")):
         return "rows"  # nothing to start: tsk-7hzida rows
+    if _undo_there():
+        # --back left a journal: the files are half old, half new, do not start
+        _log("the way back left a journal; the screen fallback rows run")
+        return "rows"
     try:
         with open(os.path.join(state, "installed.id"), "r", encoding="utf-8") as fh:
             now_id = fh.read().strip()
     except OSError:
         now_id = ""
     if not now_id:
+        return "rows"
+    # Item 7: the ID must have CHANGED. Same ID = --back changed nothing (no
+    # previous, or the way back was not installed): starting now would run the
+    # version that just failed once more, so the tsk-7hzida rows run instead.
+    if now_id == id_before:
+        _log("the way back did not change the installed version; the screen "
+             "fallback rows run")
         return "rows"
     _log("the old version is installed; starting it once and staying until it is known")
     # WITHOUT --no-block: stay until the ready check answers. It answers 0 only

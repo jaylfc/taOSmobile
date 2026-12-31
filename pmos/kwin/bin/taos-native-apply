@@ -39,7 +39,9 @@ d.  without --back, next is there: check it, a bad one becomes refused. When
 e.  current is missing and previous is there: what is installed is not good.
     Rename previous to applying, install it, no trial. At most once per run.
 
---back is step b alone, the way the screen fallback calls it.
+--back is the way the screen fallback calls it: step a (recover what a cut left),
+step b (the trial rule), and step e (install the way back, at most once). It is
+NOT step b alone.
 
 Time: the install gets 180 s, then SIGTERM to its whole process group once
 (its own session, so a hanging child is reached), then wait up to 120 s for
@@ -78,6 +80,9 @@ INSTALL_SECONDS = 180
 INSTALL_UNDO_WAIT = 120
 RECOVER_SECONDS = 120
 RECOVER_GROUP_WAIT = 30
+# Removing a refused folder: a whole bundle can take longer than a panel tick
+# (item 5), and the timeout must be caught, not crash apply half way.
+REMOVE_TREE_SECONDS = 60
 PANEL_SECONDS = 5
 PANEL_TEXT = "Installing an update, do not switch off"
 # ANSI clear screen + home, what "cleared afterwards" writes to the panel.
@@ -88,11 +93,23 @@ _TERM = False
 # Set when step c ran the installer (the way back that was cut): that install is
 # the one try of e, so step e does not run another install this run.
 _C_RAN_INSTALL = False
+# Set once the shared way-back install ran this run: at most one per run (the
+# card's "at most once per run", items 1 and 2).
+_WAY_BACK_RAN = False
 
 
 def _on_term(signum, frame):
     global _TERM
     _TERM = True
+    # The owner's rule (bus 17982): the installer sees EXACTLY ONE TERM however
+    # many arrive at the wrapper. apply runs the installer in the SAME cgroup
+    # (start_new_session makes a new session, not a new cgroup), so the phone's
+    # systemd SIGTERM reaches the installer through its own path - that is the
+    # ONE term. apply must NOT add a second one: no forward here, and run_limited
+    # sends none once _TERM is set. What _TERM does is stop apply's OWN further
+    # disruption - the guards before every rename, --recover and install (item
+    # 6). A later TERM just re-sets the flag; nothing is forwarded, so the
+    # installer still sees exactly one.
 
 
 def root_or_fail():
@@ -228,7 +245,21 @@ def remove_trial():
 
 
 def remove_tree(path):
-    subprocess.run(["rm", "-rf", path], timeout=PANEL_SECONDS)
+    """`rm -rf` a folder. True when it is gone (or was never there). 60 s: a
+    whole bundle can take longer than a panel tick, and a timeout that is not
+    caught would crash apply half way (item 5). The result is used by refuse()."""
+    try:
+        done = subprocess.run(["rm", "-rf", path], timeout=REMOVE_TREE_SECONDS)
+    except subprocess.TimeoutExpired:
+        log("could not remove %s: the removal did not end in %d s" % (path, REMOVE_TREE_SECONDS))
+        return False
+    except OSError as exc:
+        log("could not remove %s: %s" % (path, exc))
+        return False
+    if done.returncode != 0:
+        log("could not remove %s: rm ended %d" % (path, done.returncode))
+        return False
+    return True
 
 
 def rename(src, dst):
@@ -242,20 +273,36 @@ def rename(src, dst):
 
 
 def refuse(name):
-    """`name` becomes refused: an old refused goes first, then the rename."""
-    remove_tree(folder("refused"))
+    """`name` becomes refused: an old refused goes first, then the rename.
+    False when either step could not be done, so the caller keeps the trial and
+    exits 1 (item 5): a bad version must never look like the way back."""
+    if not remove_tree(folder("refused")):
+        return False
     return rename(folder(name), folder("refused"))
 
 
+def _norm_rel(rel):
+    """Strip ONLY a leading "./" prefix. lstrip("./") would eat the dots of names
+    like `.hidden` (item 13): it strips every leading '.' and '/', not the prefix.
+    A relpath never starts with "./", but a SUMS/MANIFEST line may, so both sides
+    meet on the bare relative path."""
+    if rel.startswith("./"):
+        return rel[2:]
+    return rel
+
+
 def _walk_files(dest, skip=("SUMS",)):
-    """Every regular file under dest, relative to dest, with `skip` excluded."""
+    """Every regular file under dest, relative to dest. `skip` names are excluded
+    ONLY at the top level (item 13): a SUMS in a subfolder is a real file that must
+    be listed and summed, not skipped everywhere."""
     out = set()
     for base, dirs, files in os.walk(dest):
+        top = (base == dest)
         for entry in files:
-            if entry in skip:
+            if top and entry in skip:
                 continue
             path = os.path.join(base, entry)
-            out.add(os.path.relpath(path, dest).lstrip("./"))
+            out.add(_norm_rel(os.path.relpath(path, dest)))
     return out
 
 
@@ -295,7 +342,8 @@ def check_folder(name):
     sums_path = dest + "/SUMS"
     if not os.path.isfile(sums_path):
         return False, "the folder has no SUMS"
-    listed = set()
+    # The sums are read ONCE into a dict (item 13), not again for every file.
+    sums = {}
     with open(sums_path, "r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.rstrip("\n")
@@ -304,21 +352,15 @@ def check_folder(name):
             digest, _, rel = line.partition("  ")
             if not rel:
                 return False, "a SUMS line is not well formed"
-            listed.add(rel.lstrip("./"))
+            sums.setdefault(_norm_rel(rel), digest)
     actual = _walk_files(dest)
-    if listed != actual:
+    if set(sums) != actual:
         return False, "SUMS does not list exactly the files in the folder"
-    for rel in sorted(listed):
-        path = os.path.join(dest, rel)
-        want_digest = None
-        with open(sums_path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                digest, _, r = line.rstrip("\n").partition("  ")
-                if r.lstrip("./") == rel:
-                    want_digest = digest
-                    break
+    for rel in sorted(actual):
+        want_digest = sums.get(rel)
         if want_digest is None:
             return False, "a SUMS line is missing"
+        path = os.path.join(dest, rel)
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
@@ -338,7 +380,7 @@ def check_folder(name):
                 if not line:
                     continue
                 digest, _, rel = line.partition("  ")
-                want_manifest[rel.lstrip("./")] = digest
+                want_manifest[_norm_rel(rel)] = digest
         have_manifest = _walk_files(bundle, skip=("SUMS", "MANIFEST"))
         if set(want_manifest) != have_manifest:
             return False, "the bundle does not list exactly its files"
@@ -375,13 +417,13 @@ def run_limited(argv, seconds, group_wait):
 
     On the limit: SIGTERM to the whole process group ONCE (its own session, so
     a hanging child is reached), then wait up to group_wait for it to end. No
-    SIGKILL before that. When the phone's SIGTERM reaches apply itself, the
-    command got it too (systemd sends it to the whole cgroup): no second one is
-    sent; proc.wait below returns when the installer's undo is done.
-    """
+    SIGKILL before that. When a SIGTERM already reached apply (item 6), the
+    installer got it too through its own cgroup path: NO second one is sent from
+    here; proc.wait below returns when the installer's undo is done. The
+    installer's output goes to the journal, not to /dev/null (item 11): on the
+    phone it is the only thing that says why an install went wrong."""
     try:
-        proc = subprocess.Popen(argv, start_new_session=True,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(argv, start_new_session=True)
     except OSError as exc:
         log("could not run %s: %s" % (argv[0], exc))
         return 1, False
@@ -390,10 +432,15 @@ def run_limited(argv, seconds, group_wait):
         return rc, False
     except subprocess.TimeoutExpired:
         pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except OSError:
-        pass
+    if not _TERM:
+        # A SIGTERM already reached apply (item 6), and the installer got it too
+        # through its own cgroup path: sending a second one from our limit would
+        # interrupt its undo. Only our OWN limit, with no SIGTERM received, sends
+        # one. This is the owner's "installer sees exactly one TERM" (17982).
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            pass
     try:
         rc = proc.wait(timeout=group_wait)
         return rc, True
@@ -531,15 +578,80 @@ def step_b():
         # so the same version is not refused again at every later start.
         remove_trial()
         return
-    if exists("current"):
+    # Item 9: refuse `current` ONLY when its own ID is the ID in installed.id.
+    # After a rotate that failed, `current` is the OLDER, GOOD one (the new
+    # version never made it into place), and refusing it would lose the last
+    # version that worked. A `current` already gone (cut here last time) is fine.
+    if exists("current") and same_id(copy_id("current"), installed_id()):
         if not refuse("current"):
             return
     remove_trial()
 
 
+def install_way_back():
+    """The one try of the way back, shared by step c (branch 3) and step e
+    (items 1 and 2). `applying` holds the last version that worked (a version
+    that worked is never refused). Install it, then settle by the folders and
+    installed.id, never by the exit code:
+      installed (installed.id = its ID): fine.
+      anything else, 75 included: after a --recover that ended 0 and with no
+      txn, `applying` goes back to `previous`, never to `refused`.
+      with txn there: rename nothing, exit 1.
+    At most one install per run (_WAY_BACK_RAN). Returns (rc, renamed): rc is
+    75 for the card's busy clause, 1 when the way back could not be settled,
+    0 when it ended well, None when nothing ran."""
+    global _WAY_BACK_RAN
+    if _TERM or _WAY_BACK_RAN or not exists("applying"):
+        return None, False
+    _WAY_BACK_RAN = True
+    _C_RAN_INSTALL = True  # the card's "one try of e": no second install this run
+    way_back_id = copy_id("applying")
+    log("installing the version that was cut on its way back; this is its one try")
+    show_panel()
+    rc, timed_out = run_installer()
+    clear_panel()
+    if _TERM:
+        return 1, True
+    if rc == 75:
+        # The installer exited at its very first lock check: it never ran, so
+        # nothing was installed and nothing was committed. The lock was busy,
+        # which says nothing about the version: `applying` goes back to
+        # `previous` (the way back stays the way back), exit 75. (installed.id
+        # can never equal way_back_id here, because the installer only writes it
+        # after it got the lock, so this cannot mask a real install.)
+        if exists("applying"):
+            if not exists("previous"):
+                rename(folder("applying"), folder("previous"))
+                sync()
+            else:
+                log("a previous is already there; the leftover applying is left for the next start")
+        return 75, True
+    # The installer ran. Settle by installed.id, never by the exit code (item 2):
+    # the way back is installed when installed.id names it, whatever it returned.
+    if same_id(way_back_id, installed_id()):
+        return 0, True
+    # Not installed: a --recover, then settle. With the journal there, rename
+    # nothing and exit 1 (the card: no folder is renamed with a journal there).
+    # After a --recover that ended 0 and with no txn, `applying` goes back to
+    # `previous`, never to `refused` (item 2).
+    recover_rc = run_recover()
+    if recover_rc != 0:
+        log("the recover after the way back did not end with 0; the next start goes on with it")
+        return 1, True
+    if exists("txn"):
+        log("the journal is still there; nothing is renamed, the next start goes on with it")
+        return 1, True
+    if exists("applying"):
+        if not exists("previous"):
+            rename(folder("applying"), folder("previous"))
+            sync()
+        else:
+            log("a previous is already there; the leftover applying is left for the next start")
+    return 0, True
+
+
 def step_c():
     """applying is still there. Returns None to go on, or an exit code."""
-    global _C_RAN_INSTALL
     if not exists("applying"):
         return None
     ident = copy_id("applying")
@@ -550,60 +662,72 @@ def step_c():
     if trial is not None and trial[0] == "new":
         if same_id(trial[1], ident):
             log("a new version was cut mid-install; it is refused and will not be tried again")
-            refuse("applying")
+            if not refuse("applying"):
+                return 1
             remove_trial()
             return None
         # trial `new` is about next, not this applying: step d reads it
         return None
     # no trial: the way back that was cut, a version that worked: install it
-    # again. This is the one try of e.
-    log("installing the version that was cut on its way back; this is its one try")
-    _C_RAN_INSTALL = True
-    show_panel()
-    run_installer()
-    if _TERM:
-        clear_panel()
-        return 1
-    clear_panel()
-    if exists("applying"):
-        refuse("applying")
-    return None
+    # again. This is the one try of e (items 1 and 2: one function with e).
+    rc, _ = install_way_back()
+    return rc
 
 
 def step_d():
-    """next is there: check it, then install it. Returns an exit code or None."""
+    """next is there: check it, then install it. Returns an exit code or None.
+
+    Order (item 8): the installer's lock comes FIRST, then refuse the never-tried
+    installed version, then write the trial, then rename next to applying, then
+    release. The after-install decision is made by installed.id, never by the
+    exit code (item 4), and the result of every refuse is used (item 5). After a
+    refused update the way back is installed in the SAME run (item 3)."""
     if not exists("next"):
         return None
     good, why = check_folder("next")
     if not good:
         log("the version put aside is not good (%s); it is refused" % why)
-        refuse("next")
+        if not refuse("next"):
+            return 1
         return None
-    trial = read_trial()
-    if (trial is not None and trial[0] == "new"
-            and same_id(trial[1], installed_id()) and exists("previous")):
-        log("the installed version was never tried; it is refused so the update can go in")
-        if exists("current"):
-            refuse("current")
+    # The trial this run may put back when the installer's lock turns out busy.
+    old_trial = read_trial()
     ident = copy_id("next")
-    write_trial("new", ident)
-    sync()
     try:
         with installer_lock():
+            if _TERM:
+                return 1
+            # Re-check under the lock: the version could have been changed since.
             good, why = check_folder("next")
             if not good:
                 log("the version put aside is not good (%s); it is refused" % why)
-                refuse("next")
+                if not refuse("next"):
+                    return 1
                 return None
+            # Item 8: the installed version was never tried and a way back is
+            # there: it must not become the way back, so it is refused now,
+            # before the trial and the rename. Item 5: the result is used.
+            trial = read_trial()
+            if (trial is not None and trial[0] == "new"
+                    and same_id(trial[1], installed_id()) and exists("previous")):
+                log("the installed version was never tried; it is refused so the update can go in")
+                if exists("current") and not refuse("current"):
+                    return 1
+            write_trial("new", ident)
+            sync()
             if not rename(folder("next"), folder("applying")):
                 log("next could not be renamed to applying; the update is tried at the next start")
                 remove_trial()
                 return 75
     except OSError:
         log("the installer's lock is busy; the update is tried at the next start")
-        # the 75 clause of the card: the trial this run wrote goes, so the next
-        # start finds the folders as they were.
-        remove_trial()
+        # The 75 clause of the card, with item 8's twist: applying goes back to
+        # next (already true, nothing was renamed) and the trial that was there
+        # before comes back; the trial this run wrote is not left.
+        if old_trial is not None:
+            write_trial(old_trial[0], old_trial[1])
+        else:
+            remove_trial()
         return 75
     sync()
     if _TERM:
@@ -614,55 +738,53 @@ def step_d():
     clear_panel()
     if _TERM:
         return 1
+    # Item 4: decide by installed.id, never by the exit code. When the version
+    # was rotated to current (installed.id = its id), it IS installed: keep the
+    # trial whatever the exit code, so a version that hangs has a way back.
+    if same_id(ident, installed_id()):
+        return None
     if rc == 75:
         log("the installer's lock was busy; the update is tried at the next start")
-        if exists("applying"):
+        if exists("applying") and not exists("next"):
             rename(folder("applying"), folder("next"))
             sync()
-        remove_trial()
+        if old_trial is not None:
+            write_trial(old_trial[0], old_trial[1])
+        else:
+            remove_trial()
         return 75
+    # Not installed. When the install did not end well, a --recover finishes
+    # any interrupted transaction first (the card's step a rule, applied here).
+    # An install that ended 0 but did not rotate is simply not installed.
     if rc != 0 or timed_out:
         log("the install did not end well (%d); recovering" % rc)
         recover_rc = run_recover()
         if recover_rc != 0 or exists("txn"):
             log("the recover after the install did not end with 0; the next start goes on with it")
             return 1
-        if exists("applying"):
-            refuse("applying")
-        remove_trial()
+    # The version was not installed: it is refused, using the result (item 5),
+    # the trial is removed, and the run goes on to e IN THE SAME RUN (item 3):
+    # after a refused update the way back is installed now.
+    if exists("applying") and not refuse("applying"):
+        # the bad version could not be refused: the trial stays, so it never
+        # looks like the way back (item 5).
         return 1
-    if exists("applying"):
-        log("the install ended 0 but applying is still there; it is refused")
-        refuse("applying")
-        remove_trial()
+    remove_trial()
     return None
 
 
 def step_e():
-    """current is missing and previous is there: install previous, no trial.
-    At most once per run: step c's install of the way back that was cut is the
-    one try of e, so when it ran, this does not run another install."""
+    """current is missing and previous is there: what is installed is not good.
+    Rename previous to applying and install it, no trial. At most once per run,
+    through the same shared way-back install as step c (items 1 and 2)."""
     if _TERM or _C_RAN_INSTALL or exists("current") or not exists("previous"):
         return
-    renamed = False
     if not exists("applying"):
         if not rename(folder("previous"), folder("applying")):
             return
-        renamed = True
         sync()
-    log("what is installed is not good; the last one that worked is installed again")
-    show_panel()
-    rc, timed_out = run_installer()
-    clear_panel()
-    if rc == 75 and renamed and exists("applying"):
-        # the card's 75 clause, in e: applying goes back to previous, so the
-        # way back is the way back and the next run installs it again. The exit
-        # code is 75 like step d's: the lock was busy, which says nothing about
-        # the version; try at the next start.
-        log("the installer's lock was busy; the way back stays the way back")
-        rename(folder("applying"), folder("previous"))
-        sync()
-        return 75
+    rc, _ = install_way_back()
+    return rc
 
 
 def main(argv):

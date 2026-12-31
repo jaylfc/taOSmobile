@@ -220,7 +220,18 @@ def _mark_tried():
         tmp = trial + ".tmp"
         with open(tmp, "w", encoding="utf-8") as h:
             h.write("tried %s\n" % ident)
+            h.flush()
+            # Item 10: fsync the file and the folder, so `tried` is on the disk
+            # BEFORE the start goes out. Without it a power cut in a hanging
+            # start leaves `new`, and the version that never came up is tried
+            # again next boot.
+            os.fsync(h.fileno())
         os.replace(tmp, trial)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         return True
     except OSError as exc:
         _log("the trial file could not be written: %s; starting anyway" % exc)
