@@ -53,6 +53,17 @@ exit ${TAOS_TEST_SET_EXIT:-0}
 """
 
 
+# The stub taos-native-apply (card tsk-gzy3xj) logs that it ran and ends 0. The
+# boot step runs it at the start; a neutral answer keeps the screen tests about
+# the screen. Tests that want a different answer replace the stub. It also logs
+# "apply" into the systemctl log, so a test can prove apply ran BEFORE the start.
+APPLY_STUB = """#!/bin/sh
+printf "%s\\n" "ran" >> "$TAOS_TEST_APPLY_LOG"
+printf "%s\\n" "apply" >> "$TAOS_TEST_SYSTEMCTL_LOG"
+exit ${TAOS_TEST_APPLY_EXIT:-0}
+"""
+
+
 class Rig:
     """A screen file under tmp_path, stub systemctl and stub taos-screen-set on PATH."""
 
@@ -75,6 +86,14 @@ class Rig:
         screen_set = self.bindir / "taos-screen-set"
         screen_set.write_text(SCREEN_SET_STUB)
         screen_set.chmod(0o755)
+        # A neutral taos-native-apply stand-in (card tsk-gzy3xj): the boot step
+        # runs it at the start. It logs that it ran and ends 0, so a screen
+        # still starts and the test controls the order. Tests that want a
+        # different answer replace this stub.
+        apply = self.bindir / "taos-native-apply"
+        apply.write_text(APPLY_STUB)
+        apply.chmod(0o755)
+        self.apply_log = tmp_path / "apply.log"
 
     def env(self, **extra):
         e = dict(os.environ)
@@ -83,6 +102,12 @@ class Rig:
         e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
         e["TAOS_TEST_LOGGER_LOG"] = str(self.logger_log)
         e["TAOS_TEST_SCREEN_SET_LOG"] = str(self.set_log)
+        e["TAOS_TEST_APPLY_LOG"] = str(self.apply_log)
+        # The boot step reads /var/lib/taos-native-session (trial, installed.id,
+        # txn/undo) from TAOS_ROOT when it does not run as root (product rule).
+        # Point it at the tmp dir so a wiring test can place those files; for the
+        # plain screen tests the folder is absent, so nothing changes for them.
+        e["TAOS_ROOT"] = str(self.dir)
         for key, val in extra.items():
             if val is None:
                 e.pop(key, None)
@@ -358,3 +383,115 @@ class TestNoRealSystemctl:
         r = Rig(tmp_path, screen="kiosk\n")
         env = r.env()
         assert env["PATH"].split(os.pathsep)[0] == str(r.bindir)
+
+
+@needs_no_root
+class TestNativeApplyWiring:
+    """tsk-gzy3xj: the install that was put aside runs at the start, before a
+    screen starts, and only when the kiosk is NOT enabled. Missing, hanging or
+    crashing apply logs one line and a screen still starts. After apply a
+    txn/undo means native must never start. Before the native start a `new`
+    trial with the ID in installed.id becomes `tried`."""
+
+    STATE = "var/lib/taos-native-session"
+
+    def state_dir(self, r):
+        d = r.dir / self.STATE
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def apply_ran(self, r):
+        return r.apply_log.exists() and "ran" in r.apply_log.read_text()
+
+    def test_apply_runs_before_the_screen_start_exactly_once(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert self.apply_ran(r), "apply ran at the start"
+        assert r.starts() == ["--no-block start taos-mobile.service"], "one screen start"
+        calls = r.systemctl_calls()
+        assert calls.index("apply") < next(i for i, c in enumerate(calls)
+                                           if "--no-block start" in c), \
+            "apply ran before the start, never after"
+
+    def test_kiosk_enabled_means_apply_is_not_run(self, tmp_path):
+        # The card: apply runs ONLY when the answer to the kiosk question is no.
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_KIOSK_STATE="enabled")
+        assert done.returncode == 1
+        assert not self.apply_ran(r), "kiosk enabled: apply is not run"
+        assert r.starts() == []
+
+    def test_missing_apply_logs_one_line_and_a_screen_starts(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        # the Rig puts a neutral apply stub on PATH; remove it so apply is missing
+        (tmp_path / "stub-bin" / "taos-native-apply").unlink()
+        done = r.run()
+        assert done.returncode == 0
+        assert "is not installed" in r.logged()
+        assert r.starts() == ["--no-block start taos-mobile.service"], "a screen still starts"
+
+    def test_a_crashing_apply_logs_one_line_and_a_screen_starts(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        done = r.run(TAOS_TEST_APPLY_EXIT=1)
+        assert done.returncode == 0
+        assert "ended with 1" in r.logged()
+        assert r.starts() == ["--no-block start taos-mobile.service"], "a screen still starts"
+
+    def test_a_journal_after_apply_means_native_never_starts(self, tmp_path):
+        # txn/undo there: the files are half old, half new. Setting native goes
+        # to the fallback, not to the session.
+        r = Rig(tmp_path, screen="native\n")
+        (self.state_dir(r) / "txn").mkdir(parents=True)
+        (self.state_dir(r) / "txn" / "undo").write_text("x\n")
+        done = r.run()
+        assert done.returncode == 1
+        assert r.starts() == ["--no-block start taos-screen-fallback.service"]
+        assert "half old, half new" in r.logged()
+
+    def test_a_journal_after_apply_with_native_once_starts_the_kiosk(self, tmp_path):
+        r = Rig(tmp_path, screen="native-once\n")
+        (self.state_dir(r) / "txn").mkdir(parents=True)
+        (self.state_dir(r) / "txn" / "undo").write_text("x\n")
+        done = r.run(TAOS_TEST_SET_WRITES="kiosk")
+        assert done.returncode == 0
+        assert r.starts() == ["--no-block start taos-kiosk.service"]
+        assert "starting the kiosk" in r.logged()
+
+    def test_a_new_trial_becomes_tried_before_the_start(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        d = self.state_dir(r)
+        ident = "a" * 64
+        (d / "trial").write_text("new %s\n" % ident)
+        (d / "installed.id").write_text(ident + "\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert (d / "trial").read_text() == "tried %s\n" % ident, \
+            "the trial was written first, then the start"
+        assert r.starts() == ["--no-block start taos-mobile.service"]
+
+    def test_a_trial_that_cannot_be_written_is_logged_and_the_start_goes(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        d = self.state_dir(r)
+        ident = "b" * 64
+        (d / "trial").write_text("new %s\n" % ident)
+        (d / "installed.id").write_text(ident + "\n")
+        d.chmod(0o555)  # readable, not writable: the trial.tmp write fails
+        try:
+            done = r.run()
+            assert done.returncode == 0
+            assert "could not be written" in r.logged()
+            assert r.starts() == ["--no-block start taos-mobile.service"], \
+                "the start goes out anyway"
+        finally:
+            d.chmod(0o755)
+
+    def test_a_trial_about_another_version_is_left_alone(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        d = self.state_dir(r)
+        (d / "trial").write_text("new %s\n" % ("c" * 64))
+        (d / "installed.id").write_text("d" * 64 + "\n")
+        done = r.run()
+        assert done.returncode == 0
+        assert (d / "trial").read_text() == "new %s\n" % ("c" * 64), "not this version"
+        assert r.starts() == ["--no-block start taos-mobile.service"]

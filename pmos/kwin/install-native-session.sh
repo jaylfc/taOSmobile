@@ -293,6 +293,8 @@ space_check() {
 rotate() {
     ROTATED=0
     ROTATED_LEFTOVER=0
+    ROTATE_FAILED=0
+    PROMOTED=0
     # || true: a missing installed.id (a first install, or a recover with nothing committed) must not end the run
     # under set -e; an empty id then simply never matches (point 4).
     id_now=$(cat "$ROOT$STATE/installed.id" 2>/dev/null || true)
@@ -307,7 +309,7 @@ rotate() {
     # This covers both an empty src and a matching applying with a stale incoming beside it. An empty id never
     # matches (point 4), so a leftover without an id is removed too. If the removal fails, warn and stop.
     if [ -d "$ROOT$STATE/incoming" ] && [ "$src" != incoming ]; then
-        rm -rf "$ROOT$STATE/incoming" || { warn "rotate could not remove a leftover incoming; the install stands, run --recover"; return 0; }
+        rm -rf "$ROOT$STATE/incoming" || { ROTATE_FAILED=1; warn "rotate could not remove a leftover incoming; the install stands, run --recover"; return 0; }
         ROTATED_LEFTOVER=1
     fi
     [ -n "$src" ] || { ROTATED=$ROTATED_LEFTOVER; return 0; }
@@ -315,9 +317,9 @@ rotate() {
         # a good PLAIN install: nothing older may go over it at the next start, so first the leftovers go, in this
         # order, and only then is the version promoted. An applying that is being installed is not touched here.
         # A failed removal stops the rotating and leaves the order as it is (point 5); the install stands.
-        rm -rf "$ROOT$STATE/applying" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
-        rm -rf "$ROOT$STATE/next" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
-        rm -f "$ROOT$STATE/trial" || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -rf "$ROOT$STATE/applying" || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -rf "$ROOT$STATE/next" || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        rm -f "$ROOT$STATE/trial" || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
         sync
     fi
     # applying being installed: next and trial are left alone.
@@ -326,17 +328,19 @@ rotate() {
         rm -rf "$ROOT$STATE/$src" || rc=1   # the same version again: the folder that was installed is dropped, previous is kept
     elif [ -d "$ROOT$STATE/current" ]; then
         rm -rf "$ROOT$STATE/previous" || rc=1
-        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        [ $rc -eq 0 ] || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
         mv "$ROOT$STATE/current" "$ROOT$STATE/previous" && sync || rc=1
-        [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+        [ $rc -eq 0 ] || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
         mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1
     else
         mv "$ROOT$STATE/$src" "$ROOT$STATE/current" && sync || rc=1   # after a cut between the two renames, or a refusal
     fi
-    [ $rc -eq 0 ] || { warn "rotate could not finish; the install stands, run --recover"; return 0; }
+    [ $rc -eq 0 ] || { ROTATE_FAILED=1; warn "rotate could not finish; the install stands, run --recover"; return 0; }
     # ROTATED is set only after the last successful step (round 3, point 2): a rotate that failed above returned
-    # already, so reaching here means the version was promoted into place.
+    # already, so reaching here means the version was promoted into place. PROMOTED marks the same fact, so the
+    # recover wording can tell a promotion (17916 a) from the leftover-only line of round 3.
     ROTATED=1
+    PROMOTED=1
     return 0
 }
 
@@ -652,7 +656,15 @@ if [ "$RECOVER" = 1 ]; then
     recover
     if [ "$UNDONE" = 1 ]; then
         systemctl daemon-reload
-    elif [ "$ROTATED" = 1 ] && [ "$ROTATED_LEFTOVER" = 1 ]; then
+    elif [ "$ROTATED_LEFTOVER" = 1 ] && [ "$PROMOTED" = 1 ]; then
+        # a leftover incoming of another version was removed AND the committed version was promoted (17916 a):
+        # say BOTH.
+        echo "removed a leftover incoming; rotated the committed version into place"
+    elif [ "$ROTATED_LEFTOVER" = 1 ] && [ "$ROTATE_FAILED" = 1 ]; then
+        # only a leftover incoming of another version was removed, then the rotation failed (17916 b): say that
+        # the leftover was removed and the rotation is not finished.
+        echo "removed a leftover incoming; the rotation is not finished, run --recover again"
+    elif [ "$ROTATED_LEFTOVER" = 1 ]; then
         # only a leftover incoming of another version was removed; nothing was promoted (round 3, point 2)
         echo "removed a leftover incoming; nothing else was changed"
     elif [ "$ROTATED" = 1 ]; then
@@ -979,6 +991,9 @@ put "$HERE/systemd/taos-screen.service" /etc/systemd/system/taos-screen.service 
 # tsk-7hzida: the screen fallback, the way back that is not always the kiosk.
 put "$HERE/bin/taos-screen-fallback" /usr/local/bin/taos-screen-fallback 755
 put "$HERE/systemd/taos-screen-fallback.service" /etc/systemd/system/taos-screen-fallback.service 644
+# tsk-gzy3xj: apply at the start installs what was put aside; trial-ok ends the trial.
+put "$HERE/bin/taos-native-apply" /usr/local/bin/taos-native-apply 755
+put "$HERE/bin/taos-native-trial-ok" /usr/local/bin/taos-native-trial-ok 755
 
 # The screen step needs its setting's folder and a default. The folder was guarded above; now make it
 # (root 755, journaled) when it is missing, then write the default `kiosk` through the installed

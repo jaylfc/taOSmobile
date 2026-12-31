@@ -38,9 +38,14 @@ no guard runs and a stop could start one, so the guard stop is skipped with no
 log line; every other answer, and no answer, stops the guard as now. A --no-block
 stop or start only queues a job, so it is limited to 10 s. If everything
 hangs up to its limit, the log lines too, a run takes about 111 s; the unit ends
-it at 120 s (TimeoutStartSec=120).
+it at 900 s (TimeoutStartSec=900), which the native block's limits fit inside.
 
-It never starts taos-mobile.service (no loop) and never writes the setting.
+It never starts taos-mobile.service in a loop and never writes the setting, with
+one exception (card tsk-gzy3xj): with the setting native AND trial `tried` with
+the ID in installed.id, the native block runs taos-native-apply --back and starts
+the old version ONCE, staying until the ready check says it came up. That start
+is not a loop: the trial is removed first, so a second fallback run does the
+tsk-7hzida rows.
 When the chosen start fails: log it, exit 1, and start nothing else.
 
 DARK MUST BE DARK (OLED), only in the row without a status page. After the
@@ -121,6 +126,21 @@ UP_STATES = ("active", "activating", "starting", "reloading", "deactivating")
 # Settled means exactly these: anything else, including no answer, is not
 # settled (a hang must not read as stopped).
 SETTLED_STATES = ("inactive", "failed")
+# Card tsk-gzy3xj: the native block. With the setting native AND trial `tried`
+# with the ID in installed.id, before the rows of tsk-7hzida, the two session
+# units are stopped and settled, taos-native-apply --back runs (it removes the
+# trial first, so this happens once), and when the old version is there the run
+# starts it ONCE and STAYS until the ready check says it came up. Limits: 30 s
+# to settle the two units, 600 s for --back, 70 s for the one start (the ready
+# unit's own 60 s and a margin). The sum is in taos-screen-fallback.service.
+STATE = "/var/lib/taos-native-session"
+READY_UNIT = "taos-mobile-ready.service"
+NATIVE_SETTLE_TIMEOUT = 30
+NATIVE_BACK_TIMEOUT = 600
+NATIVE_START_TIMEOUT = 70
+# The screen units that are "another screen" for the stay-once rule: the person
+# may have switched. taos-mobile.service itself does not count.
+SCREEN_UNITS = (KIOSK_UNIT, PLASMA_UNIT, STATUS_UNIT)
 
 
 def _override(name, fixed):
@@ -296,6 +316,13 @@ def stop_session_and_guard():
     code = _run(["systemctl", "--no-block", "stop", MOBILE_UNIT], STOP_TIMEOUT)
     if code != 0:
         _log("could not stop taos-mobile.service (%d); going on" % code)
+    stop_guard()
+
+
+def stop_guard():
+    """Stop the screen guard under the person's user manager. Only when that
+    manager is up (tsk-lnhst2 point 3): without it no guard runs and a stop could
+    start one. A guard stop that fails is only logged."""
     uid = session_uid()
     if not user_manager_up(uid):
         # The user manager is not up: no guard runs under it, and a stop could
@@ -333,6 +360,127 @@ def wait_for_session_settled():
             return True
         _sleep(1)
     return False
+
+
+# ---- the native block of card tsk-gzy3xj ------------------------------------------------------------------------
+# With the setting native AND trial `tried` with the ID in installed.id, before
+# the rows of tsk-7hzida: stop the two session units and the guard, wait until
+# both are settled, run taos-native-apply --back (it removes the trial first, so
+# this happens once), and when the old version is there start it ONCE and STAY
+# until the ready check says it came up. Everything else goes on with tsk-7hzida.
+
+def _state_path():
+    """The state folder. TAOS_ROOT counts ONLY when the program is not root."""
+    if os.geteuid() == 0:
+        return STATE
+    return os.environ.get("TAOS_ROOT", "") + STATE
+
+
+def _trial_is_tried_installed():
+    """True when trial is `tried <ID>` with the ID in installed.id."""
+    state = _state_path()
+    try:
+        with open(os.path.join(state, "trial"), "r", encoding="utf-8") as fh:
+            word, _, cur = fh.read().strip().partition(" ")
+    except OSError:
+        return False
+    if word != "tried" or not cur:
+        return False
+    try:
+        with open(os.path.join(state, "installed.id"), "r", encoding="utf-8") as fh:
+            ident = fh.read().strip()
+    except OSError:
+        return False
+    return bool(ident) and ident == cur
+
+
+def _undo_there():
+    return os.path.exists(os.path.join(_state_path(), "txn", "undo"))
+
+
+def _native_settle():
+    """Stop taos-mobile.service AND taos-mobile-ready.service by name, and the
+    guard as now, then wait until both session units are settled. True when
+    settled. An old ready check that goes on would fail later and end the
+    session that was just brought back, so both are stopped and waited for."""
+    _run(["systemctl", "--no-block", "stop", MOBILE_UNIT], STOP_TIMEOUT)
+    _run(["systemctl", "--no-block", "stop", READY_UNIT], STOP_TIMEOUT)
+    stop_guard()
+    deadline = time.monotonic() + _env_int("TAOS_SCREEN_FALLBACK_NATIVE_SETTLE",
+                                           NATIVE_SETTLE_TIMEOUT)
+    while time.monotonic() < deadline:
+        words = [_output(["systemctl", "is-active", u], query_timeout())
+                 for u in (MOBILE_UNIT, READY_UNIT)]
+        if all(w in SETTLED_STATES for w in words):
+            return True
+        _sleep(1)
+    return False
+
+
+def _another_screen_up():
+    """The first screen unit that is up or coming up among the ones that are NOT
+    taos-mobile.service (the person switched), or None. \"unknown\" when systemctl
+    gives no answer for one of them."""
+    for unit in SCREEN_UNITS:
+        word = _output(["systemctl", "is-active", unit], query_timeout())
+        if word is None:
+            return "unknown"
+        if word in UP_STATES:
+            return unit
+    return None
+
+
+def native_back():
+    """The native block (card tsk-gzy3xj). Returns one of:
+      "done"  the block decided: the old version came up, or another screen is
+              up (the person switched), so the caller exits 0;
+      "rows"  the block did not decide, the caller runs the tsk-7hzida rows.
+    The block runs only when the caller has checked: setting native AND trial
+    `tried` with the ID in installed.id."""
+    if _undo_there():
+        # the files are half old, half new: no install, on with tsk-7hzida
+        _log("the install left a journal; no install is attempted, the screen "
+             "fallback rows run")
+        return "rows"
+    # stop the two session units and the guard, wait until both are settled
+    if not _native_settle():
+        # not settled: no install, on with tsk-7hzida (that logs it)
+        return "rows"
+    code = _run(["taos-native-apply", "--back"], NATIVE_BACK_TIMEOUT)
+    if code != 0:
+        _log("taos-native-apply --back ended with %d; the screen fallback rows run" % code)
+        return "rows"
+    # --back ran (it removed the trial first, so this happens once). current
+    # there, no txn/undo, and the ID in installed.id changed: start the old
+    # version ONCE and STAY until it is known.
+    state = _state_path()
+    if not os.path.isdir(os.path.join(state, "current")):
+        return "rows"  # nothing to start: tsk-7hzida rows
+    try:
+        with open(os.path.join(state, "installed.id"), "r", encoding="utf-8") as fh:
+            now_id = fh.read().strip()
+    except OSError:
+        now_id = ""
+    if not now_id:
+        return "rows"
+    _log("the old version is installed; starting it once and staying until it is known")
+    # WITHOUT --no-block: stay until the ready check answers. It answers 0 only
+    # when the ready check passed.
+    code = _run(["systemctl", "start", MOBILE_UNIT, READY_UNIT], NATIVE_START_TIMEOUT)
+    if code == 0:
+        return "done"  # the ready check passed: the old version is up
+    # Any other answer or none: another screen unit up (the person switched;
+    # taos-mobile.service itself does not count): leave it alone, exit 0.
+    up = _another_screen_up()
+    if up == "unknown":
+        _log("systemctl gave no answer about the screen units; the screen "
+             "fallback rows run")
+        return "rows"
+    if up is not None:
+        _log("%s is up; the person switched, the panel is left alone" % up)
+        return "done"
+    # else: on with the tsk-7hzida rows
+    return "rows"
 
 
 def _is_panel(node):
@@ -445,6 +593,18 @@ def main():
             _log("systemctl --no-block start %s failed (%d)" % (KIOSK_UNIT, code))
             return 1
         return 0
+
+    # Card tsk-gzy3xj: the native block. Only with the setting native AND trial
+    # `tried` with the ID in installed.id, before the rows of tsk-7hzida. The
+    # block stops the session, runs taos-native-apply --back (which removes the
+    # trial first, so this happens once) and, when the old version is there,
+    # starts it once and stays until the ready check says it came up. When it
+    # decides, the run ends here; when it does not, on with the rows below.
+    if word == "native" and _trial_is_tried_installed():
+        outcome = native_back()
+        if outcome == "done":
+            return 0
+        # "rows": the block did not decide, the rows of tsk-7hzida run below
 
     # native or status: the phone's normal screen. The status page is the way
     # back when there is one; without it the screen goes dark. BOTH rows stop

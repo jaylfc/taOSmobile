@@ -108,6 +108,12 @@ case "$*" in
             exit "$TAOS_TEST_START_FAIL"
         fi
         exit 0 ;;
+    start\ *)
+        # The native block of tsk-gzy3xj starts the old version WITHOUT
+        # --no-block and stays until the ready check answers. TAOS_TEST_BLOCK_START_FAIL
+        # makes that stay-once start fail, so the block falls through to the rows.
+        [ -n "$TAOS_TEST_BLOCK_START_FAIL" ] && exit "$TAOS_TEST_BLOCK_START_FAIL"
+        exit 0 ;;
 esac
 exit 0
 """
@@ -143,6 +149,19 @@ class Rig:
         logger = self.bindir / "logger"
         logger.write_text(LOGGER_STUB)
         logger.chmod(0o755)
+        # A taos-native-apply stand-in (card tsk-gzy3xj): the native block runs
+        # it with --back. Like the real apply it removes the trial first (so the
+        # block happens once), logs the call, and ends 0 unless
+        # TAOS_TEST_APPLY_EXIT says otherwise.
+        apply = self.bindir / "taos-native-apply"
+        apply.write_text('#!/bin/sh\n'
+                         'if [ "$1" = "--back" ]; then\n'
+                         '  rm -f "${TAOS_ROOT}/var/lib/taos-native-session/trial"\n'
+                         'fi\n'
+                         'printf "%s\\n" "$*" >> "$TAOS_TEST_APPLY_LOG"\n'
+                         'exit ${TAOS_TEST_APPLY_EXIT:-0}\n')
+        apply.chmod(0o755)
+        self.apply_log = tmp_path / "apply.log"
         # The unit file the program reads User= from.
         self.unit_file = tmp_path / "taos-mobile.service"
         self.unit_file.write_text("[Service]\nUser=%s\n" % unit_user)
@@ -175,6 +194,12 @@ class Rig:
         e["TAOS_TEST_SYSTEMCTL_LOG"] = str(self.systemctl_log)
         e["TAOS_TEST_LOGGER_LOG"] = str(self.logger_log)
         e["TAOS_TEST_STATE"] = str(self.state)
+        e["TAOS_TEST_APPLY_LOG"] = str(self.apply_log)
+        # The fallback reads /var/lib/taos-native-session (trial, installed.id,
+        # txn/undo) from TAOS_ROOT when it does not run as root (product rule).
+        # Point it at the tmp dir so the native block tests can place those files;
+        # for the plain tsk-7hzida tests the folder is absent, so nothing changes.
+        e["TAOS_ROOT"] = str(self.dir)
         e["TAOS_SCREEN_FALLBACK_CONSOLE"] = str(self.console)
         e["TAOS_SCREEN_FALLBACK_FB_BLANK"] = str(self.fb_blank)
         e["TAOS_SCREEN_FALLBACK_DPMS_GLOB"] = str(self.drm_dir) + "/*/dpms"
@@ -255,6 +280,13 @@ class Rig:
         # tsk-lnhst2 item 3: the is-active user@<uid>.service question the
         # program asks before it stops the guard.
         return [c for c in self.systemctl_calls() if c.startswith("is-active user@")]
+
+    def apply_runs(self):
+        """The taos-native-apply calls the native block made, one per line."""
+        try:
+            return self.apply_log.read_text().splitlines()
+        except OSError:
+            return []
 
     def logged(self):
         return self.logger_log.read_text() if self.logger_log.exists() else ""
@@ -746,8 +778,10 @@ class TestLnHst2:
     def test_stop_timeout_is_ten_seconds(self):
         src = SCRIPT.read_text()
         assert "STOP_TIMEOUT = 10" in src
-        # The unit keeps TimeoutStartSec=120.
-        assert int(unit()["Service"]["TimeoutStartSec"]) == 120
+        # Card tsk-gzy3xj: the native block adds 30 (settle) + 600 (--back) + 70
+        # (the one start) to the 120 the dark row needs: 820, set 900, and the
+        # sum is written in the unit.
+        assert int(unit()["Service"]["TimeoutStartSec"]) == 900
 
     def test_worst_case_stays_under_the_unit_limit(self):
         # The dark row, the longest way, with every command hanging up to its limit.
@@ -880,3 +914,97 @@ class TestNoRealSystemctl:
         r = Rig(tmp_path, screen="kiosk\n")
         env = r.env()
         assert env["PATH"].split(os.pathsep)[0] == str(r.bindir)
+
+
+# ---- the native block (card tsk-gzy3xj) ------------------------------------------------------
+# The block runs only when the setting is native AND the trial is `tried <ID>`
+# with the ID in installed.id. It then stops the session, runs
+# taos-native-apply --back (which removes the trial), and starts the old version
+# ONCE, staying until the ready check answers. It must not run the tsk-7hzida
+# rows, and it must not run twice.
+NEEDS_ROOT_OVERRIDE = pytest.mark.skipif(
+    os.geteuid() == 0, reason="the state folder is read from TAOS_ROOT when not root")
+
+
+@NEEDS_ROOT_OVERRIDE
+class TestNativeBlock:
+    def state_dir(self, tmp_path):
+        d = tmp_path / "var" / "lib" / "taos-native-session"
+        (d / "current").mkdir(parents=True)
+        (d / "trial").write_text("tried B\n")
+        (d / "installed.id").write_text("B\n")
+        return d
+
+    def test_tried_with_installed_id_starts_the_old_version_once(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        self.state_dir(tmp_path)
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        # --back ran, the old version started once and the run ended here:
+        # neither the kiosk nor the status row ran, the panel was not touched.
+        assert r.starts() == []
+        assert "--back" in r.apply_runs()
+        assert not r.panel_written()
+        # The block settles BOTH session units before --back.
+        assert r.stops() == ["--no-block stop taos-mobile.service",
+                             "--no-block stop taos-mobile-ready.service"]
+
+    def test_the_block_runs_once_and_not_again(self, tmp_path):
+        # --back removes the trial, so a second run finds no trial and the
+        # block must stay out. The old version is started exactly once.
+        r = Rig(tmp_path, screen="native\n")
+        self.state_dir(tmp_path)
+        first = r.run()
+        assert first.returncode == 0, first.stderr
+        assert len(r.apply_runs()) == 1
+        starts_after_first = len([c for c in r.systemctl_calls()
+                                  if c == "start taos-mobile.service taos-mobile-ready.service"])
+        r.apply_log.write_text("")  # reset, keep the systemctl log for counting
+        second = r.run()
+        assert second.returncode == 0, second.stderr
+        assert r.apply_runs() == []  # the block did not run again
+        starts_after_second = len([c for c in r.systemctl_calls()
+                                   if c == "start taos-mobile.service taos-mobile-ready.service"])
+        assert starts_after_second == starts_after_first  # started once, not twice
+
+    def test_without_the_trial_the_block_does_not_run(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        # installed.id present, but no trial: the block must stay out.
+        d = tmp_path / "var" / "lib" / "taos-native-session"
+        d.mkdir(parents=True)
+        (d / "installed.id").write_text("B\n")
+        done = r.run()  # LoadState defaults to "loaded"
+        assert done.returncode == 0, done.stderr
+        assert r.apply_runs() == []
+        assert r.starts() == ["--no-block start taos-status.service"]
+
+    def test_trial_that_is_not_tried_does_not_run_the_block(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        d = self.state_dir(tmp_path)
+        (d / "trial").write_text("new B\n")  # a trial that was not tried
+        done = r.run()
+        assert done.returncode == 0, done.stderr
+        assert r.apply_runs() == []
+        assert r.starts() == ["--no-block start taos-status.service"]
+
+    def test_journal_left_no_install_the_rows_run(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        self.state_dir(tmp_path)
+        (r.dir / "var" / "lib" / "taos-native-session" / "txn").mkdir(parents=True)
+        (r.dir / "var" / "lib" / "taos-native-session" / "txn" / "undo").write_text("x\n")
+        done = r.run()  # LoadState defaults to "loaded"
+        assert done.returncode == 0, done.stderr
+        assert r.apply_runs() == []
+        # The rows ran: a status page was started.
+        assert "--no-block start taos-status.service" in r.starts()
+
+    def test_settle_timeout_the_rows_run(self, tmp_path):
+        r = Rig(tmp_path, screen="native\n")
+        self.state_dir(tmp_path)
+        # Both session units stay "active": the settle never answers.
+        done = r.run(TAOS_TEST_ACTIVE_CALLS_taos_mobile_service=100,
+                     TAOS_TEST_ACTIVE_CALLS_taos_mobile_ready_service=100,
+                     TAOS_SCREEN_FALLBACK_NATIVE_SETTLE=0)
+        assert done.returncode == 0, done.stderr
+        assert r.apply_runs() == []
+        assert "--no-block start taos-status.service" in r.starts()

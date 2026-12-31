@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""taos-native-trial-ok: the check that ends the trial (card tsk-gzy3xj).
+
+    (no arguments)
+
+taos-screen-start writes `trial` = `tried <ID>` before it starts
+taos-mobile.service. When the ready check passes, taos-mobile-ready.service
+runs this program as `ExecStartPost=-+/usr/local/bin/taos-native-trial-ok`:
+the trial version came up, so the `trial` file goes and only its folder is
+fsynced (no `sync` of the whole phone).
+
+The unit runs as 10000 and the folder is root's, hence `+` (run as root) in the
+unit. `-` because a failure here must not count as "the session is not ready"
+and end a good session. This program ends itself after 5 s: `-` covers a
+failing exit, not a step that hangs until the unit's own limit.
+
+A missing `trial` is not an error: the trial already ended, or never began.
+TAOS_ROOT puts the state folder in front of the path and counts ONLY when the
+program does not run as root (as in taos-screen-boot). As root the path is
+fixed and the owner is 0.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import sys
+
+STATE = "/var/lib/taos-native-session"
+TRIAL = STATE + "/trial"
+# End itself after 5 s: the unit's own limit must not be reached by a hang here.
+SELF_LIMIT = 5
+
+
+def taos_root():
+    """The folder TAOS_ROOT puts in front of the paths, or \"\" as root."""
+    if os.geteuid() == 0:
+        return ""
+    return os.environ.get("TAOS_ROOT", "")
+
+
+def under(path):
+    return taos_root() + path
+
+
+def _fsync_folder(path):
+    """fsync the folder that holds `trial`, so the removal is on the disk."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _on_alarm(signum, frame):
+    """The 5 s limit ran out: end the process. A hanging unlink/fsync must not
+    hold the ready unit past its own limit (the card)."""
+    os._exit(1)
+
+
+def main():
+    try:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(SELF_LIMIT)
+    except (AttributeError, OSError, ValueError):
+        pass  # no SIGALRM (non-POSIX): the unit's TimeoutStopSec is the backstop
+    trial = under(TRIAL)
+    try:
+        os.unlink(trial)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        print("taos-native-trial-ok: could not remove %s: %s" % (trial, exc), file=sys.stderr)
+        return 1
+    try:
+        _fsync_folder(os.path.dirname(trial) or under(STATE))
+    except OSError as exc:
+        # the removal stands; a failed sync is reported, not fatal (the card)
+        print("taos-native-trial-ok: could not fsync %s: %s" % (os.path.dirname(trial), exc),
+              file=sys.stderr)
+    finally:
+        try:
+            signal.alarm(0)
+        except (AttributeError, OSError, ValueError):
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

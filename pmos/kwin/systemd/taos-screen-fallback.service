@@ -17,6 +17,8 @@ ExecStart=/usr/local/bin/taos-screen-fallback
 # nothing enables it and there is no install section.
 # The dark row waits for the session to settle (30 s) and retries the panel, so
 # the start limit is longer than the session's own stop limit. Every systemctl
-# question is limited to 5 s; the unit is killed at 120 s (this replaces the 60
-# of the card), so a question can never end it without a log line.
-TimeoutStartSec=120
+# question is limited to 5 s. The native block of tsk-gzy3xj adds: 30 s to wait
+# for the two session units to settle, 600 s for taos-native-apply --back, and
+# 70 s for the one start of the old version: 120 + 30 + 600 + 70 = 820, set 900,
+# so a question can never end it without a log line.
+TimeoutStartSec=900
