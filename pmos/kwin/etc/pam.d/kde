@@ -1,0 +1,25 @@
+#%PAM-1.0
+# Full /etc/pam.d/kde for postmarketOS/Alpine with PIN grace record (tsk-mxpykp).
+#
+# Replaces `auth include base-auth` (from /usr/lib/pam.d/base-auth) explicitly:
+# - pam_nologin.so: STAYS (blocks non-root login when /etc/nologin is present).
+# - pam_env.so: STAYS (loads /etc/environment for the unlock session).
+# - pam_unix.so: REPLACES `pam_unix.so nullok` (nullok removed so empty PIN
+#   never unlocks) using the exact 5-line auth stack:
+#     right PIN -> jumps past clear & pam_deny -> record (optional) ->
+#                  keyring unlock (optional) -> pam_permit (always unlocks).
+#     wrong/empty PIN -> clear (optional) -> pam_deny (requisite, always refuses).
+# - -auth optional pam_gnome_keyring.so & pam_kwallet5.so: STAY after record so
+#   keyrings unlock only after a right PIN and missing modules are ignored.
+auth       required    pam_nologin.so
+auth       required    pam_env.so
+auth       [success=2 default=ignore] pam_unix.so
+auth       optional    pam_exec.so quiet /usr/libexec/taos-pin-grace clear
+auth       requisite   pam_deny.so
+auth       optional    pam_exec.so quiet expose_authtok /usr/libexec/taos-pin-grace record
+-auth      optional    pam_gnome_keyring.so
+-auth      optional    pam_kwallet5.so
+auth       required    pam_permit.so
+account    include     base-account
+password   include     base-password
+session    include     base-session

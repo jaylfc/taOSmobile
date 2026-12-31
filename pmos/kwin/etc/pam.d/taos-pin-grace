@@ -1,0 +1,4 @@
+# Dedicated PAM service for /usr/libexec/taos-pin-grace independent PIN check.
+# nodelay avoids adding a second 2 s PAM delay on a valid unlock.
+auth required pam_unix.so nodelay
+account required pam_unix.so
