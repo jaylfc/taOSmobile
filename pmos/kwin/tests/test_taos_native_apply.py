@@ -974,29 +974,64 @@ def test_card_f_undo_longer_than_first_wait_and_hang_in_child(rig):
     assert terms == 1, "the installer saw exactly one SIGTERM"
     assert (state(rig) / "undo").exists(), "the undo finished, not killed mid-undo"
 
-    # (ii) hang in a child: the installer spawns a child that ignores TERM. The
-    # group SIGTERM must reach the child through the group.
-    (state(rig) / "terms").unlink(missing_ok=True)
-    (state(rig) / "undo").unlink(missing_ok=True)
-    (state(rig) / "runs").unlink(missing_ok=True)
-    # a fresh staged version for the second install
+    # (ii) hang in a child: the installer waits for a child that never ends. Only
+    # a SIGTERM to the whole group reaches that child. Its pid is asked for, not
+    # its name (another program's sleep is not ours), and no pipe is held open:
+    # with one, the run would wait until the child ended by itself.
+    for name in ("terms", "undo", "runs"):
+        (state(rig) / name).unlink(missing_ok=True)
     ver(rig, b"vC")
     standin(rig, "next",
-            '(trap "" TERM; sleep 30) & echo child >> "$S/runs"\n'
-            'echo parent >> "$S/runs"\n'
             'trap "echo term >> $S/terms; exit 1" TERM\n'
+            'sleep 300 & echo $! > "$S/child"\n'
             'wait')
-    env2 = {**os.environ, "PATH": "%s:%s" % (rig.stubs, os.environ["PATH"]),
-            "TAOS_ROOT": str(rig.root),
-            "TAOS_NATIVE_APPLY_INSTALL_SECONDS": "2",
-            "TAOS_NATIVE_APPLY_INSTALL_UNDO_WAIT": "10"}
-    r2 = subprocess.run(["python3", str(APPLY)], env=env2,
-                        capture_output=True, text=True, timeout=60)
-    terms2 = (state(rig) / "terms").read_text().count("term") \
-        if (state(rig) / "terms").exists() else 0
-    assert terms2 == 1, "the installer parent saw exactly one SIGTERM"
-    # the child (ignoring TERM) is ended through the group by the limit's killpg
+    env2 = {**env, "TAOS_NATIVE_APPLY_INSTALL_UNDO_WAIT": "10"}
+    subprocess.run(["python3", str(APPLY)], env=env2, timeout=60,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert (state(rig) / "terms").read_text().count("term") == 1, \
+        "the installer saw exactly one SIGTERM"
+    child = int((state(rig) / "child").read_text())
     time.sleep(1)
-    child_alive = subprocess.run(["pgrep", "-f", "sleep 30"],
-                                 capture_output=True, text=True).stdout.strip()
-    assert child_alive == "", "the hanging child was ended through the group"
+    try:
+        os.kill(child, 0)
+        alive = True
+        os.kill(child, signal.SIGKILL)
+    except ProcessLookupError:
+        alive = False
+    assert not alive, "the hanging child was ended through the group"
+
+
+@needs_no_root
+def test_back_installs_the_old_version_not_a_cut_new_one(rig):
+    """--back with a NEW version cut in `applying` (trial `new` with its id): it is
+    refused, and what gets installed is `previous`, the version that worked."""
+    install_a(rig)
+    make_previous(rig)
+    good = copy_id(rig, "previous")
+    shutil.rmtree(state(rig) / "current")
+    write(state(rig) / "installed.id", "b" * 64 + "\n")
+    ver(rig, b"vC")
+    cut = standin(rig, "next", 'echo ran >> "$S/runsC"; exit 1')
+    (state(rig) / "next").rename(state(rig) / "applying")
+    write(state(rig) / "trial", "new " + cut + "\n")
+    run_apply(rig, "--back")
+    assert not (state(rig) / "runsC").exists(), "the cut new version was installed"
+    assert copy_id(rig, "current") == good
+    assert copy_id(rig, "refused") == cut
+    assert trial_of(rig) is None
+
+
+@needs_no_root
+def test_a_trial_that_cannot_be_written_is_not_called_a_busy_lock(rig):
+    """A full disk at the trial file: one honest log line, exit 1, no traceback, the
+    update stays put aside and nothing is installed without a trial."""
+    a = install_a(rig)
+    b = ver(rig, b"vB")
+    (state(rig) / "trial.tmp").mkdir()  # the write fails, whoever runs this
+    r = run_apply(rig)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr, r.stderr
+    said = rig.logger_log.read_text()
+    assert "lock is busy" not in said and "trial file could not be written" in said, said
+    assert copy_id(rig, "next") == b
+    assert installed_id(rig) == a and copy_id(rig, "current") == a

@@ -719,16 +719,16 @@ def step_d():
                 log("next could not be renamed to applying; the update is tried at the next start")
                 remove_trial()
                 return 75
-    except OSError:
+    except BlockingIOError:
+        # Raised by the lock itself, before anything was changed: next and the
+        # trial are as they were (item 8).
         log("the installer's lock is busy; the update is tried at the next start")
-        # The 75 clause of the card, with item 8's twist: applying goes back to
-        # next (already true, nothing was renamed) and the trial that was there
-        # before comes back; the trial this run wrote is not left.
-        if old_trial is not None:
-            write_trial(old_trial[0], old_trial[1])
-        else:
-            remove_trial()
         return 75
+    except OSError as exc:
+        # A full disk, for one. Without a trial there is no way back, so nothing
+        # is installed; next stays and is tried again at the next start.
+        log("the trial file could not be written (%s); nothing is installed" % exc)
+        return 1
     sync()
     if _TERM:
         clear_panel()
@@ -813,6 +813,15 @@ def main(argv):
             if not step_a():
                 return 1
         step_b()
+        # A NEW version that was cut (trial `new` with its own id) is not the way
+        # back: refuse it, so step_e takes `previous`, the one that worked.
+        trial = read_trial()
+        if (exists("applying") and trial is not None and trial[0] == "new"
+                and same_id(trial[1], copy_id("applying"))
+                and not same_id(trial[1], installed_id())):
+            if not refuse("applying"):
+                return 1
+            remove_trial()
         step_e()
         return 0
     if exists("applying") or exists("incoming") or exists("txn"):
