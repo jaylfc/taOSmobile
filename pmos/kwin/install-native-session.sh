@@ -904,7 +904,7 @@ fi
 new=/opt/taos/shell.taos-new
 journal gone "$new"
 mkdir "$ROOT$new"
-for d in bin lib plugins qml; do
+for d in bin lib plugins qml wallpapers; do
     [ ! -d "$BUNDLE/$d" ] || cp -a "$BUNDLE/$d" "$ROOT$new/$d"
 done
 cp "$BUNDLE/MANIFEST" "$ROOT$new/MANIFEST"
