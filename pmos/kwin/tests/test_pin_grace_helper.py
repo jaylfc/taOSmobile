@@ -1,4 +1,4 @@
-"""Tests for the single setuid PIN grace helper, parser, and PAM snippets (tsk-mxpykp)."""
+"""Tests for the single setuid PIN grace helper, parser, and PAM files (tsk-mxpykp)."""
 from __future__ import annotations
 
 import shutil
@@ -30,8 +30,8 @@ def test_pin_grace_c_build_and_unit_suite(tmp_path):
     assert (work / "taos-pin-grace").is_file()
 
 
-def test_pam_snippets_match_exact_five_line_stack():
-    """Verify the exact 5-line PAM stack and dedicated service file."""
+def test_pam_files_match_full_kde_and_base_password_stacks():
+    """Verify full /etc/pam.d/kde, /etc/pam.d/base-password, and taos-pin-grace."""
     svc_lines = [
         line.strip()
         for line in (PAM_DIR / "taos-pin-grace").read_text().splitlines()
@@ -43,15 +43,28 @@ def test_pam_snippets_match_exact_five_line_stack():
     ]
 
     kde_lines = [
-        line.strip()
-        for line in (PAM_DIR / "kde-pin-grace.snippet").read_text().splitlines()
+        " ".join(line.split())
+        for line in (PAM_DIR / "kde").read_text().splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     assert kde_lines == [
+        "auth required pam_nologin.so",
+        "auth required pam_env.so",
         "auth [success=2 default=ignore] pam_unix.so",
         "auth optional pam_exec.so quiet /usr/libexec/taos-pin-grace clear",
         "auth requisite pam_deny.so",
         "auth optional pam_exec.so quiet expose_authtok /usr/libexec/taos-pin-grace record",
+        "-auth optional pam_gnome_keyring.so",
+        "-auth optional pam_kwallet5.so",
         "auth required pam_permit.so",
-        "password optional pam_exec.so quiet /usr/libexec/taos-pin-grace clear",
+        "account include base-account",
+        "password include base-password",
+        "session include base-session",
     ]
+
+    pw_lines = [
+        " ".join(line.split())
+        for line in (PAM_DIR / "base-password").read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "password optional pam_exec.so quiet /usr/libexec/taos-pin-grace clear" in pw_lines

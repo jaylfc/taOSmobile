@@ -29,7 +29,7 @@ jobs:
       - name: Start the phone session many times
         run: sudo TAOS_THROWAWAY=1 sh pmos/kwin/tests/systemd_session_start.sh
 
-  # Real PAM (pamtester) 36-case matrix for the 5-line /etc/pam.d/kde PIN grace stack.
+  # Real PAM (pamtester) 36-case matrix + real 4755 binary E2E on ubuntu-latest.
   pam-pin-grace-matrix:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -39,5 +39,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pamtester libpam0g-dev
       - name: Build and run C PIN grace helper tests
         run: make -C pmos/kwin/pin-grace test
-      - name: Run full 36-case pamtester matrix
+      - name: Run full 36-case pamtester matrix and real 4755 binary E2E
         run: sudo TAOS_THROWAWAY=1 sh pmos/kwin/pin-grace/test_pam_matrix.sh
+
+  # Build and run the C PIN grace helper tests on Alpine musl (matching postmarketOS).
+  pin-grace-musl:
+    runs-on: ubuntu-latest
+    container: alpine:3.21
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl build and PAM dev packages
+        run: apk add --no-cache gcc musl-dev linux-pam-dev make
+      - name: Build and run C PIN grace helper tests on musl
+        run: make -C pmos/kwin/pin-grace CFLAGS="-O2" test

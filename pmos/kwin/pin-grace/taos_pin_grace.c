@@ -1,24 +1,32 @@
 /* Single setuid-root helper for taOS Phone PIN Grace Record (tsk-mxpykp).
  *
  * Subcommands:
- *   taos-pin-grace clear [uid]     - unlink grace record (no PIN required)
+ *   taos-pin-grace clear [uid]     - unlink grace record & bump cleared marker (never waits)
  *   taos-pin-grace record          - verify PIN on stdin via PAM, write record
  *   taos-pin-grace set <seconds>   - shorten without PIN; lengthen needs PIN on stdin
  *   taos-pin-grace status          - read-only active check for caller's UID
  *
- * Design invariants (rev 3 / 18294):
- * - Setuid hygiene first: clearenv(), umask(0077), RLIMIT_CORE=0,
- *   PR_SET_DUMPABLE=0, close all FDs >= 3, alarm(1) hard bound.
+ * Design invariants (rev 3 / 18294 / 18311):
+ * - Setuid hygiene first: ensure FDs 0/1/2 open (/dev/null), clearenv(),
+ *   umask(0077), RLIMIT_CORE=0, PR_SET_DUMPABLE=0, close all FDs >= 3 via
+ *   SYS_close_range with /proc/self/fd fallback (musl-safe, ignores soft
+ *   RLIMIT_NOFILE), unblock SIGALRM via sigprocmask, alarm(1) hard bound.
  * - Fixed absolute paths only, O_NOFOLLOW|O_CLOEXEC, zero shell calls.
+ * - seat0 session ownership: requires ACTIVE=<session_id> AND ACTIVE_UID==caller.
  * - Non-blocking per-UID flock + CLOCK_BOOTTIME next_try_allowed_at_ns counted
  *   UP BEFORE PAM check, reset only on PAM success; zero sleeping.
+ * - Race-free clear: clear updates <uid>.cleared without taking the lock;
+ *   record checks <uid>.cleared before rename so a concurrent clear always wins.
  * - Candidate PIN read from stdin (max 128 bytes) and wiped with explicit_bzero
  *   on every exit path.
+ * - Timing note: Alpine/postmarketOS sha512 crypt (5000 rounds) takes ~2-5 ms
+ *   on ARM64, well within the 1 s alarm(1) hard bound.
  */
 #define _GNU_SOURCE
 
 #include "pin_grace_parse.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -32,6 +40,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -97,6 +106,7 @@ static int  g_test_has_now_ns = 0;
 static uid_t g_test_owner_uid = 0;
 static int  g_test_dump_hygiene = 0;
 static int  g_test_hang_s = 0;
+static int  g_test_clear_during_pam = 0;
 
 static void init_test_hooks_before_clearenv(void) {
     const char *v;
@@ -125,6 +135,9 @@ static void init_test_hooks_before_clearenv(void) {
     if ((v = getenv("TAOS_TEST_HANG_S")) != NULL) {
         g_test_hang_s = atoi(v);
     }
+    if ((v = getenv("TAOS_TEST_CLEAR_DURING_PAM")) != NULL && v[0] == '1') {
+        g_test_clear_during_pam = 1;
+    }
 }
 
 static const char *path_run_dir(void)     { return g_test_run_dir[0] ? g_test_run_dir : "/run/taos-pin-grace"; }
@@ -137,7 +150,10 @@ static uid_t expected_file_owner(void)    { return g_test_owner_uid; }
 
 static void secure_wipe(void *p, size_t n) {
     if (!p || n == 0) return;
-    explicit_bzero(p, n);
+    volatile unsigned char *vp = (volatile unsigned char *)p;
+    while (n--) {
+        *vp++ = 0;
+    }
 }
 
 static void on_sigalrm(int sig) {
@@ -145,24 +161,56 @@ static void on_sigalrm(int sig) {
     _exit(124);
 }
 
-static void close_foreign_fds(void) {
-#if defined(__linux__) && defined(__GLIBC__)
-    /* close_range(3, ~0U, 0) is fast and atomic on Linux >= 5.9. */
-    if (close_range(3U, ~0U, 0U) == 0) {
-        return;
-    }
-#endif
-    long maxfd = sysconf(_SC_OPEN_MAX);
-    if (maxfd < 3 || maxfd > 65536) {
-        maxfd = 4096;
-    }
-    for (int fd = 3; fd < (int)maxfd; fd++) {
-        (void)close(fd);
+/* Ensure FDs 0, 1, 2 are open so later open() calls can never land on stdio. */
+static void ensure_stdio_fds(void) {
+    for (int fd = 0; fd <= 2; fd++) {
+        if (fcntl(fd, F_GETFD) == -1) {
+            if (errno != EBADF) _exit(1);
+            int nfd = open("/dev/null", O_RDWR);
+            if (nfd < 0) _exit(1);
+            if (nfd != fd) {
+                if (dup2(nfd, fd) < 0) _exit(1);
+                (void)close(nfd);
+            }
+        }
     }
 }
 
-/* Mandatory setuid hygiene (point 5 of 18294). */
+/* Close all foreign FDs >= 3 regardless of libc (musl/glibc) or soft RLIMIT_NOFILE. */
+static void close_foreign_fds(void) {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    /* Fallback: enumerate /proc/self/fd (never bounded by soft RLIMIT_NOFILE). */
+    int pfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+        _exit(1);
+    }
+    DIR *dir = fdopendir(pfd);
+    if (!dir) {
+        (void)close(pfd);
+        _exit(1);
+    }
+    int dfd = dirfd(dir);
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char *end = NULL;
+        long fd = strtol(de->d_name, &end, 10);
+        if (!end || *end != '\0' || fd < 3 || fd > INT_MAX || (int)fd == dfd) {
+            continue;
+        }
+        (void)close((int)fd);
+    }
+    (void)closedir(dir);
+}
+
+/* Mandatory setuid hygiene (points 1, 2, 4, 5 of 18294/18311). */
 static void pin_grace_harden(void) {
+    /* 0. Ensure FDs 0, 1, 2 are open before opening any file. */
+    ensure_stdio_fds();
     /* 1. Clear environment first. */
     (void)clearenv();
     /* 2. Restrictive umask. */
@@ -173,12 +221,19 @@ static void pin_grace_harden(void) {
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     /* 4. Close every foreign file descriptor >= 3. */
     close_foreign_fds();
-    /* 5. Hard 1-second execution bound so unlock never waits behind helper. */
+    /* 5. Unblock SIGALRM (blocked signals survive exec) and arm 1 s hard bound. */
+    sigset_t empty;
+    sigemptyset(&empty);
+    if (sigprocmask(SIG_SETMASK, &empty, NULL) != 0) {
+        _exit(1);
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigalrm;
     sigemptyset(&sa.sa_mask);
-    (void)sigaction(SIGALRM, &sa, NULL);
+    if (sigaction(SIGALRM, &sa, NULL) != 0) {
+        _exit(1);
+    }
     (void)alarm(1);
 }
 
@@ -231,34 +286,54 @@ static int read_boot_id(char *out, size_t cap) {
     return 0;
 }
 
-static int read_seat0_active_session(char *out, size_t cap) {
+/* Read ACTIVE=<session_id> AND require ACTIVE_UID=<expected_uid> from seat0. */
+static int read_seat0_active_session(uid_t expected_uid, char *out, size_t cap) {
     char buf[2048];
     size_t len = 0;
     if (read_small_file(path_seat0(), buf, sizeof(buf), &len) != 0) {
         return -1;
     }
+    int have_active = 0;
+    int have_uid = 0;
+    unsigned long active_uid = 0;
+    char session[PIN_GRACE_MAX_ID_LEN];
+    memset(session, 0, sizeof(session));
+
     const char *p = buf;
     while (*p) {
         const char *nl = strchr(p, '\n');
         size_t llen = nl ? (size_t)(nl - p) : strlen(p);
         if (llen > 7 && memcmp(p, "ACTIVE=", 7) == 0) {
             size_t vlen = llen - 7;
-            if (vlen > 0 && vlen < cap) {
-                memcpy(out, p + 7, vlen);
-                out[vlen] = '\0';
-                return 0;
+            if (vlen > 0 && vlen < sizeof(session) && vlen < cap) {
+                memcpy(session, p + 7, vlen);
+                session[vlen] = '\0';
+                have_active = 1;
             }
-            return -1;
+        } else if (llen > 11 && memcmp(p, "ACTIVE_UID=", 11) == 0) {
+            char ubuf[32];
+            size_t vlen = llen - 11;
+            if (vlen > 0 && vlen < sizeof(ubuf)) {
+                memcpy(ubuf, p + 11, vlen);
+                ubuf[vlen] = '\0';
+                char *end = NULL;
+                unsigned long v = strtoul(ubuf, &end, 10);
+                if (end && *end == '\0' && v <= UINT32_MAX) {
+                    active_uid = v;
+                    have_uid = 1;
+                }
+            }
         }
         if (!nl) break;
         p = nl + 1;
     }
-    return -1;
+    if (!have_active || !have_uid || (uid_t)active_uid != expected_uid) {
+        return -1;
+    }
+    memcpy(out, session, strlen(session) + 1);
+    return 0;
 }
 
-/* Read allowed phone session username from root-owned /etc/taos-pin-grace-user
- * and verify caller_uid matches it (unless caller is root for clear).
- */
 static int read_allowed_user(char *uname_out, size_t uname_cap, uid_t *uid_out) {
     int fd = open(path_user_file(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -338,7 +413,50 @@ static int atomic_write_at(int dirfd, const char *target_name,
     return 0;
 }
 
-/* Read candidate PIN from stdin (bounded to PIN_MAX_BYTES). */
+/* Read/write the lockless <uid>.cleared generation counter so clear never waits
+ * on <uid>.lock yet always wins a race with an in-flight record.
+ */
+static int read_clear_gen(int run_dirfd, uid_t uid, uint64_t *gen_out) {
+    *gen_out = 0;
+    char name[64];
+    snprintf(name, sizeof(name), "%u.cleared", (unsigned)uid);
+    int fd = openat(run_dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != expected_file_owner() || (st.st_mode & 0077) != 0 ||
+        st.st_size <= 0 || st.st_size > 64) {
+        close(fd);
+        return -1;
+    }
+    char buf[66];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        buf[--n] = '\0';
+    }
+    char *end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (!end || *end != '\0') return -1;
+    *gen_out = (uint64_t)v;
+    return 0;
+}
+
+static int bump_clear_gen(int run_dirfd, uid_t uid) {
+    uint64_t cur = 0;
+    (void)read_clear_gen(run_dirfd, uid, &cur);
+    uint64_t next = (cur == UINT64_MAX) ? 1ULL : (cur + 1ULL);
+    char name[64], buf[64];
+    snprintf(name, sizeof(name), "%u.cleared", (unsigned)uid);
+    int n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)next);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return -1;
+    return atomic_write_at(run_dirfd, name, buf, (size_t)n, 0600);
+}
+
 static int read_pin_stdin(char *pin_out, size_t cap) {
     if (cap < PIN_MAX_BYTES + 1) return -1;
     size_t total = 0;
@@ -353,9 +471,6 @@ static int read_pin_stdin(char *pin_out, size_t cap) {
         total += (size_t)n;
     }
     pin_out[total] = '\0';
-    /* pam_exec expose_authtok terminates the token with NUL; interactive/pipe
-     * callers may append \r or \n. Strip trailing NUL/CR/LF.
-     */
     while (total > 0 &&
            (pin_out[total - 1] == '\0' || pin_out[total - 1] == '\n' ||
             pin_out[total - 1] == '\r')) {
@@ -412,8 +527,12 @@ static int pam_pin_conv(int num_msg, const struct pam_message **msg,
     return PAM_SUCCESS;
 }
 
-static int verify_pin_pam(const char *username, const char *pin) {
+static int verify_pin_pam(int run_dirfd, uid_t uid, const char *username, const char *pin) {
 #ifdef TAOS_PIN_GRACE_TEST_HOOKS
+    if (g_test_clear_during_pam) {
+        /* Simulate a concurrent `clear` arriving while PAM is checking. */
+        (void)bump_clear_gen(run_dirfd, uid);
+    }
     if (g_test_has_expect_pin) {
         size_t a = strlen(pin);
         size_t b = strlen(g_test_expect_pin);
@@ -424,6 +543,9 @@ static int verify_pin_pam(const char *username, const char *pin) {
         }
         return diff == 0U ? 0 : -1;
     }
+#else
+    (void)run_dirfd;
+    (void)uid;
 #endif
     struct pam_conv conv = { pam_pin_conv, (void *)pin };
     pam_handle_t *pamh = NULL;
@@ -470,10 +592,7 @@ static int write_rate_file(int run_dirfd, const char *rate_name,
     return atomic_write_at(run_dirfd, rate_name, buf, (size_t)n, 0600);
 }
 
-/* Shared non-blocking lock + count-up-before-check + PAM verification.
- * Returns 0 on verified PIN (with rate state reset), -1 otherwise.
- * Never sleeps; on lock contention or active backoff returns -1 immediately.
- */
+/* Shared non-blocking lock + count-up-before-check + PAM verification. */
 static int check_pin_rate_limited(int run_dirfd, uid_t uid,
                                   const char *username, const char *pin,
                                   uint64_t *now_ns_out) {
@@ -491,7 +610,6 @@ static int check_pin_rate_limited(int run_dirfd, uid_t uid,
         return -1;
     }
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        /* Another helper is already running for this UID: refuse at once. */
         close(lock_fd);
         return -1;
     }
@@ -505,12 +623,10 @@ static int check_pin_rate_limited(int run_dirfd, uid_t uid,
 
     struct pin_grace_rate cur_rate, bumped_rate;
     if (read_rate_file(run_dirfd, rate_name, &cur_rate) != 0) {
-        /* Corrupted rate file: fail closed without resetting. */
         close(lock_fd);
         return -1;
     }
     if (!pin_grace_rate_check_and_bump(now_ns, &cur_rate, &bumped_rate)) {
-        /* Still inside backoff window: return immediately without checking PAM. */
         close(lock_fd);
         return -1;
     }
@@ -520,7 +636,7 @@ static int check_pin_rate_limited(int run_dirfd, uid_t uid,
         return -1;
     }
 
-    int ok = (verify_pin_pam(username, pin) == 0);
+    int ok = (verify_pin_pam(run_dirfd, uid, username, pin) == 0);
     if (ok) {
         struct pin_grace_rate zero_rate = {0, 0};
         (void)write_rate_file(run_dirfd, rate_name, &zero_rate);
@@ -547,6 +663,10 @@ static int cmd_clear(int argc, char **argv) {
     }
     int run_dirfd = open_safe_dir(path_run_dir());
     if (run_dirfd < 0) return 1;
+    /* Bump cleared generation BEFORE unlinking so any in-flight record sees it
+     * and aborts without clear ever blocking on <uid>.lock.
+     */
+    (void)bump_clear_gen(run_dirfd, target_uid);
     char rec_name[64];
     snprintf(rec_name, sizeof(rec_name), "%u", (unsigned)target_uid);
     int rc = unlinkat(run_dirfd, rec_name, 0);
@@ -571,6 +691,12 @@ static int cmd_record(void) {
     char rec_name[64];
     snprintf(rec_name, sizeof(rec_name), "%u", (unsigned)caller);
 
+    uint64_t clear_gen_before = 0;
+    if (read_clear_gen(run_dirfd, caller, &clear_gen_before) != 0) {
+        close(run_dirfd);
+        return 1;
+    }
+
     char pin[PIN_MAX_BYTES + 1];
     memset(pin, 0, sizeof(pin));
     if (read_pin_stdin(pin, sizeof(pin)) != 0) {
@@ -588,13 +714,24 @@ static int cmd_record(void) {
         return 1;
     }
 
+    /* Check clear generation right before writing: if clear ran concurrently
+     * while PAM was checking, clear wins and we do NOT write a stale record.
+     */
+    uint64_t clear_gen_after = 0;
+    if (read_clear_gen(run_dirfd, caller, &clear_gen_after) != 0 ||
+        clear_gen_after != clear_gen_before) {
+        (void)unlinkat(run_dirfd, rec_name, 0);
+        close(run_dirfd);
+        return 1;
+    }
+
     struct pin_grace_record rec;
     memset(&rec, 0, sizeof(rec));
     rec.version = 1U;
     rec.uid = (uint32_t)caller;
     rec.boottime_ns = now_ns;
     if (read_boot_id(rec.boot_id, sizeof(rec.boot_id)) != 0 ||
-        read_seat0_active_session(rec.session_id, sizeof(rec.session_id)) != 0) {
+        read_seat0_active_session(caller, rec.session_id, sizeof(rec.session_id)) != 0) {
         (void)unlinkat(run_dirfd, rec_name, 0);
         close(run_dirfd);
         return 1;
@@ -667,10 +804,10 @@ static int cmd_set(int argc, char **argv) {
     }
     close(var_dirfd);
 
-    /* Setting Always (0) also clears any active grace record immediately. */
     if (new_sec == 0U) {
         int run_dirfd = open_safe_dir(path_run_dir());
         if (run_dirfd >= 0) {
+            (void)bump_clear_gen(run_dirfd, caller);
             char rec_name[64];
             snprintf(rec_name, sizeof(rec_name), "%u", (unsigned)caller);
             (void)unlinkat(run_dirfd, rec_name, 0);
@@ -699,7 +836,7 @@ static int cmd_status(void) {
     int run_dirfd = open_safe_dir(path_run_dir());
     if (run_dirfd >= 0 &&
         read_boot_id(cur_boot, sizeof(cur_boot)) == 0 &&
-        read_seat0_active_session(cur_session, sizeof(cur_session)) == 0 &&
+        read_seat0_active_session(caller, cur_session, sizeof(cur_session)) == 0 &&
         get_boottime_ns(&now_ns) == 0) {
         char rec_name[64];
         snprintf(rec_name, sizeof(rec_name), "%u", (unsigned)caller);
@@ -723,7 +860,6 @@ int main(int argc, char **argv) {
 
 #ifdef TAOS_PIN_GRACE_TEST_HOOKS
     if (g_test_hang_s > 0) {
-        /* Test helper to prove alarm(1) terminates a hung run. */
         pause();
         return 0;
     }
@@ -739,7 +875,7 @@ int main(int argc, char **argv) {
         mode_t prev_mask = umask(0077);
         (void)umask(prev_mask);
         int open_foreign = 0;
-        for (int fd = 3; fd < 64; fd++) {
+        for (int fd = 3; fd < 128; fd++) {
             if (fcntl(fd, F_GETFD) != -1) open_foreign++;
         }
         printf("env=%d core=%llu dumpable=%d umask=%04o foreign_fds=%d\n",

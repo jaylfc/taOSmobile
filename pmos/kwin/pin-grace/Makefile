@@ -1,9 +1,14 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fPIE
-LDFLAGS ?= -pie
+CFLAGS ?= -O2
+LDFLAGS ?=
+
+# Mandatory hardening flags stay enforced even when CFLAGS/LDFLAGS are passed
+# from outside (point 10 of 18311).
+override CFLAGS += -std=c11 -Wall -Wextra -Werror -Wpedantic -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2
+override LDFLAGS += -pie -Wl,-z,relro,-z,now
 
 # Link against -lpam if available in the standard linker search path, else
-# directly against libpam.so.0 (e.g., Debian minimal container without libpam0g-dev).
+# directly against libpam.so.0 (e.g., minimal container without libpam0g-dev).
 PAM_LIB := $(shell $(CC) -x c - -lpam -o /dev/null </dev/null 2>/dev/null && echo -lpam || echo /lib/$(shell uname -m)-linux-gnu/libpam.so.0)
 
 .PHONY: all test clean

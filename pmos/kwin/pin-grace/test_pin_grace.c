@@ -7,10 +7,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -229,9 +231,10 @@ static void test_rate_limit_math(void) {
     CHECK(next.next_try_allowed_at_ns == t0 + 60ULL * 1000000000ULL);
 }
 
-static int run_helper(const char *bin, char *const argv[], char *const envp[],
-                      const char *stdin_data, char *stdout_buf, size_t stdout_cap,
-                      int extra_open_fd) {
+static int run_helper_opts(const char *bin, char *const argv[], char *const envp[],
+                           const char *stdin_data, char *stdout_buf, size_t stdout_cap,
+                           int extra_open_fd, int extra_target_fd,
+                           int lower_nofile, int block_sigalrm, int close_stdio) {
     int in_pipe[2], out_pipe[2];
     CHECK(pipe(in_pipe) == 0);
     CHECK(pipe(out_pipe) == 0);
@@ -243,9 +246,24 @@ static int run_helper(const char *bin, char *const argv[], char *const envp[],
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         if (extra_open_fd >= 0) {
-            /* Ensure extra_open_fd is open at fd 7 with FD_CLOEXEC cleared. */
-            dup2(extra_open_fd, 7);
-            fcntl(7, F_SETFD, 0);
+            dup2(extra_open_fd, extra_target_fd);
+            fcntl(extra_target_fd, F_SETFD, 0);
+        }
+        if (lower_nofile > 0) {
+            struct rlimit rl;
+            if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+                rl.rlim_cur = (rlim_t)lower_nofile;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
+        if (block_sigalrm) {
+            sigset_t mask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGALRM);
+            (void)sigprocmask(SIG_BLOCK, &mask, NULL);
+        }
+        if (close_stdio) {
+            close(0); close(1); close(2);
         }
         execve(bin, argv, envp);
         _exit(127);
@@ -272,6 +290,13 @@ static int run_helper(const char *bin, char *const argv[], char *const envp[],
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+static int run_helper(const char *bin, char *const argv[], char *const envp[],
+                      const char *stdin_data, char *stdout_buf, size_t stdout_cap,
+                      int extra_open_fd) {
+    return run_helper_opts(bin, argv, envp, stdin_data, stdout_buf, stdout_cap,
+                           extra_open_fd, 7, 0, 0, 0);
+}
+
 static void test_hygiene_and_helper_e2e(const char *bin) {
     char tmp[] = "/tmp/taos-pg-e2e-XXXXXX";
     CHECK(mkdtemp(tmp) != NULL);
@@ -290,7 +315,9 @@ static void test_hygiene_and_helper_e2e(const char *bin) {
     CHECK(pw != NULL);
     write_file_mode(user_f, pw->pw_name, strlen(pw->pw_name), 0644);
     write_file_mode(boot_f, "11111111-2222-3333-4444-555555555555\n", 37, 0644);
-    write_file_mode(seat_f, "IS_SEAT0=1\nACTIVE=c42\n", 22, 0644);
+    char seat_good[128];
+    snprintf(seat_good, sizeof(seat_good), "IS_SEAT0=1\nACTIVE=c42\nACTIVE_UID=%u\n", (unsigned)getuid());
+    write_file_mode(seat_f, seat_good, strlen(seat_good), 0644);
 
     char e_run[300], e_var[300], e_usr[300], e_boot[300], e_seat[300];
     snprintf(e_run, sizeof(e_run), "TAOS_TEST_RUN_DIR=%s", run_dir);
@@ -299,7 +326,7 @@ static void test_hygiene_and_helper_e2e(const char *bin) {
     snprintf(e_boot, sizeof(e_boot), "TAOS_TEST_BOOT_ID=%s", boot_f);
     snprintf(e_seat, sizeof(e_seat), "TAOS_TEST_SEAT0=%s", seat_f);
 
-    /* 1. Setuid hygiene: dirty env, open foreign FD 7, check clearenv/core/dumpable/umask/fds */
+    /* 1. Setuid hygiene: dirty env, open foreign FD 63 WITH soft RLIMIT_NOFILE lowered to 20 */
     int devnull = open("/dev/null", O_RDONLY);
     CHECK(devnull >= 0);
     char out[256];
@@ -311,16 +338,17 @@ static void test_hygiene_and_helper_e2e(const char *bin) {
         "PATH=/tmp/evil",
         NULL
     };
-    int rc = run_helper(bin, hyg_argv, hyg_env, NULL, out, sizeof(out), devnull);
+    int rc = run_helper_opts(bin, hyg_argv, hyg_env, NULL, out, sizeof(out),
+                             devnull, 63, 20, 0, 0);
     close(devnull);
     CHECK(rc == 0);
     CHECK(strcmp(out, "env=0 core=0 dumpable=0 umask=0077 foreign_fds=0\n") == 0);
 
-    /* 2. Hard 1-second alarm bound on hang */
+    /* 2. Hard 1-second alarm bound EVEN when caller blocks SIGALRM before exec */
     char *hang_env[] = {"TAOS_TEST_HANG_S=5", NULL};
     struct timespec t_start, t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
-    rc = run_helper(bin, hyg_argv, hang_env, NULL, NULL, 0, -1);
+    rc = run_helper_opts(bin, hyg_argv, hang_env, NULL, NULL, 0, -1, 7, 0, 1, 0);
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     double elapsed = (t_end.tv_sec - t_start.tv_sec) + (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
     CHECK(rc == 124);
@@ -416,6 +444,30 @@ static void test_hygiene_and_helper_e2e(const char *bin) {
     CHECK(run_helper(bin, set0, env_t1010, NULL, NULL, 0, -1) == 0);
     CHECK(run_helper(bin, st_argv, env_t1010, NULL, out, sizeof(out), -1) == 1);
     CHECK(strstr(out, "active=0\ngrace_seconds=0\n") != NULL);
+
+    /* 11. Closed stdio FDs (0, 1, 2) do not break clear */
+    CHECK(run_helper_opts(bin, clr_argv, env_t1010, NULL, NULL, 0, -1, 7, 0, 0, 1) == 0);
+
+    /* 12. seat0 ACTIVE_UID mismatch or missing ACTIVE_UID -> refused in record & status */
+    char *set1800[] = {(char *)bin, "set", "1800", NULL};
+    CHECK(run_helper(bin, set1800, env_t1010, "123456", NULL, 0, -1) == 0);
+    write_file_mode(seat_f, "IS_SEAT0=1\nACTIVE=c42\nACTIVE_UID=99999\n", 39, 0644);
+    CHECK(run_helper(bin, rec_argv, env_t1010, "123456", NULL, 0, -1) == 1);
+    CHECK(run_helper(bin, st_argv, env_t1010, NULL, out, sizeof(out), -1) == 1);
+    write_file_mode(seat_f, "IS_SEAT0=1\nACTIVE=c42\n", 22, 0644);
+    CHECK(run_helper(bin, rec_argv, env_t1010, "123456", NULL, 0, -1) == 1);
+    write_file_mode(seat_f, seat_good, strlen(seat_good), 0644);
+
+    /* 13. Concurrent clear during PAM check wins race (no stale record written) */
+    char *env_race[] = {
+        e_run, e_var, e_usr, e_boot, e_seat,
+        "TAOS_TEST_EXPECT_PIN=123456",
+        "TAOS_TEST_NOW_NS=1020000000000",
+        "TAOS_TEST_CLEAR_DURING_PAM=1",
+        NULL
+    };
+    CHECK(run_helper(bin, rec_argv, env_race, "123456", NULL, 0, -1) == 1);
+    CHECK(run_helper(bin, st_argv, env_t1010, NULL, out, sizeof(out), -1) == 1);
 }
 
 int main(int argc, char **argv) {
