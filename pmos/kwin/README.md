@@ -95,8 +95,14 @@ when the person's user manager (`user@<uid>.service`) is up: `inactive` or `fail
 guard runs and a stop could start one, so the guard stop is skipped with no log line; every other
 answer, and no answer, stops the guard. A `--no-block` stop or start only queues a job, so it is
 limited to 10 s. If everything hangs up to its limit, the log lines too, a run takes about 111 s;
-the unit ends it at 120 s (`TimeoutStartSec=120`). It never starts `taos-mobile.service` (no loop) and never writes the
-setting. When the chosen start fails: log it, exit 1, start nothing else. Both session units may
+the unit ends it at 930 s (`TimeoutStartSec=930`, `TimeoutStopSec=300` so an install can finish its undo). It never starts `taos-mobile.service` in a loop and never writes the
+setting, with one exception (card tsk-gzy3xj): with the setting `native` AND `trial` = `tried`
+with the ID in `installed.id`, before the rows above, the native block stops `taos-mobile.service`
+and `taos-mobile-ready.service` and the guard, waits until both are settled, runs
+`taos-native-apply --back` (which removes the `trial` first, so this happens once) and, when the
+old version is there, starts it ONCE and stays until the ready check says it came up. That start
+is not a loop: the trial is removed first, so a second fallback run does the rows above.
+When the chosen start fails: log it, exit 1, start nothing else. Both session units may
 fail for the same reason, so the fallback may run twice; that does no harm (`StartLimitIntervalSec=0`,
 no `RemainAfterExit`).
 
@@ -470,4 +476,22 @@ caller can tell "busy" from "bad".
 
 Until a signature check exists, only root puts a version aside, by hand: there is no trust check on what is staged,
 so anyone who can write `$STATE` could stage anything. `--uninstall` removes all these folders, `trial` and
-`installed.id`. Installing a version at the start, automatically, is the second half of this work and is not here.
+`installed.id`.
+
+## What happens at the start (card tsk-gzy3xj)
+
+`taos-screen.service` runs `taos-screen-start`, which runs `taos-native-apply` at the start, after the
+kiosk-enabled question and only when the answer is no; a version put aside with `--stage` is installed
+there, without the session down. `taos-screen-start` holds the installer's lock and writes the trial
+`tried <ID>` before the session starts (apply itself never starts or stops a unit). When the run ends
+with the journal `txn/undo` there, native is not
+started: the fallback unit is started instead (or the kiosk for `native-once`). A hanging or crashing
+apply is logged in one line and a screen starts anyway.
+
+A person who switches the phone off in the first half minute after an update gets the old version back at
+the next start: the new version never came up, so `taos-native-apply` refuses `current` into `refused` and
+installs `previous` again. It cannot be told from a freeze, and the same happens to a phone that was
+switched off or ran empty DURING the install: `--recover` finishes or undoes the unfinished run first.
+`--stage` puts a version aside again, while the session runs. Files that only the newer version brought
+stay after going back (they are in `installed.list`; `--uninstall` removes them). A changed logind
+setting counts one start later, because the session that reads it is the one that was just replaced.

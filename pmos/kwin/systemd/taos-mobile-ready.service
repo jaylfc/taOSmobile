@@ -23,6 +23,11 @@ Type=oneshot
 User=10000
 Group=10000
 ExecStart=/usr/local/bin/taos-mobile-ready
+# The check that ends the trial (card tsk-gzy3xj): the session came up, so the
+# `trial` file goes. `-` so a failure here does not end a good session; `+` so it
+# runs as root (the unit runs as 10000 and the folder is root's). The program
+# ends itself after 5 s, so it cannot hang the ready unit to its own limit.
+ExecStartPost=-+/usr/local/bin/taos-native-trial-ok
 # Longer than the check's own 30 s, which has the better message.
 TimeoutStartSec=60
 # Stopped while it waits: not a failure.

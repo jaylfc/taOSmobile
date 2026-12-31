@@ -32,10 +32,12 @@ not run as root (euid not 0). As root the path is always /var/lib/taos/screen.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 
 FIXED = "/var/lib/taos/screen"
+STATE = "/var/lib/taos-native-session"
 UNITS = {"kiosk": "taos-kiosk.service", "native": "taos-mobile.service",
          "status": "taos-status.service"}
 KIOSK_UNIT = "taos-kiosk.service"
@@ -46,6 +48,42 @@ ENABLED = ("enabled", "enabled-runtime", "alias")
 SET_TIMEOUT = 30
 START_TIMEOUT = 30
 LOG_TIMEOUT = 5
+# The install at the start (card tsk-gzy3xj): apply gets 1200 s (its own 1050
+# plus the panel text and the checks). Missing, hanging or crashing apply logs
+# one line and a screen still starts.
+APPLY_TIMEOUT = 1200
+APPLY = "taos-native-apply"
+
+
+def _apply_timeout():
+    """The apply limit. The override counts ONLY when the program is not root
+    (the product rule, as TAOS_ROOT does); as root the 1200 s of the card."""
+    if os.geteuid() == 0:
+        return APPLY_TIMEOUT
+    raw = os.environ.get("TAOS_SCREEN_START_APPLY_TIMEOUT")
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return APPLY_TIMEOUT
+        if value > 0:
+            return value
+    return APPLY_TIMEOUT
+
+
+# The two session units the trial is about, and the units a half-done install is
+# checked against (txn/undo means the files are half old, half new).
+MOBILE_UNIT = "taos-mobile.service"
+SETTLED = ("inactive", "failed")
+
+# Set by the SIGTERM handler (card tsk-gzy3xj): the phone is switched off while
+# the install runs. The program then waits for apply's undo and starts no screen.
+_TERM = False
+
+
+def _on_term(signum, frame):
+    global _TERM
+    _TERM = True
 
 
 def screen_file(euid):
@@ -104,6 +142,102 @@ def _kiosk_enabled():
     return word in ENABLED
 
 
+def _state_path():
+    """The state folder. TAOS_ROOT counts ONLY when the program is not root
+    (as in taos-screen-boot); as root the path is fixed."""
+    if os.geteuid() == 0:
+        return STATE
+    return os.environ.get("TAOS_ROOT", "") + STATE
+
+
+def _apply():
+    """Run taos-native-apply at the start, limited to APPLY_TIMEOUT (card
+    tsk-gzy3xj). Missing, hanging or crashing: one log line; a screen still
+    starts. Returns (ran_to_end, term): ran_to_end is True when apply ended 0;
+    term is True when the phone's SIGTERM reached this program while apply ran,
+    and then NO screen is started (the caller ends with 1). Apply is run in its
+    own session so a hanging child is reached; on the limit it gets one SIGTERM
+    to its group, and the undo is waited for (no SIGKILL)."""
+    try:
+        proc = subprocess.Popen([APPLY], start_new_session=True)
+    except FileNotFoundError:
+        _log("taos-native-apply is not installed; going on with the setting as it is")
+        return False, False
+    except OSError as exc:
+        _log("taos-native-apply could not run: %s; going on with the setting as it is" % exc)
+        return False, False
+    try:
+        rc = proc.wait(timeout=_apply_timeout())
+        if rc != 0:
+            _log("taos-native-apply ended with %d; going on with the setting as it is" % rc)
+        return rc == 0, _TERM
+    except subprocess.TimeoutExpired:
+        pass
+    # the limit ran out: one SIGTERM to apply's group, then wait for its undo
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=_apply_timeout())
+    except subprocess.TimeoutExpired:
+        _log("taos-native-apply did not end after the limit; going on with the setting as it is")
+        return False, _TERM
+    if _TERM:
+        return False, True
+    return False, False
+
+
+def _undo_there():
+    """True when the install left a txn/undo: the files are half old, half new."""
+    return os.path.exists(os.path.join(_state_path(), "txn", "undo"))
+
+
+def _installed_id():
+    """The id in installed.id, or \"\" when it is missing."""
+    try:
+        with open(os.path.join(_state_path(), "installed.id"), "r", encoding="utf-8") as h:
+            return h.read().strip()
+    except OSError:
+        return ""
+
+
+def _mark_tried():
+    """Before starting taos-mobile.service: a `new <ID>` trial with the ID in
+    installed.id becomes `tried <ID>`, written first, then the start. When it
+    cannot be written: log it, start anyway. Returns True when written."""
+    state = _state_path()
+    trial = os.path.join(state, "trial")
+    ident = _installed_id()
+    try:
+        with open(trial, "r", encoding="utf-8") as h:
+            word, _, cur = h.read().strip().partition(" ")
+    except OSError:
+        word, cur = "", ""
+    if word != "new" or cur != ident or not ident:
+        return False  # nothing to mark: the trial is not about this version
+    try:
+        tmp = trial + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as h:
+            h.write("tried %s\n" % ident)
+            h.flush()
+            # Item 10: fsync the file and the folder, so `tried` is on the disk
+            # BEFORE the start goes out. Without it a power cut in a hanging
+            # start leaves `new`, and the version that never came up is tried
+            # again next boot.
+            os.fsync(h.fileno())
+        os.replace(tmp, trial)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except OSError as exc:
+        _log("the trial file could not be written: %s; starting anyway" % exc)
+        return False
+
+
 def _start(unit):
     """Start one unit, without blocking the boot. True when it went out."""
     code = _run(["systemctl", "--no-block", "start", unit], START_TIMEOUT)
@@ -114,6 +248,10 @@ def _start(unit):
 
 
 def main():
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except (OSError, ValueError):
+        pass
     path = screen_file(os.geteuid())
     status, word = _read(path)
     if status == "missing":
@@ -140,6 +278,32 @@ def main():
              "(graphical.target starts the kiosk already)")
         return 1
 
+    # Card tsk-gzy3xj: the install that was put aside runs at the start, before
+    # a screen starts, and only when the kiosk is NOT enabled (the question
+    # above). Missing, hanging or crashing apply logs one line and a screen
+    # still starts, so this never holds the boot. The phone's SIGTERM while apply
+    # runs (switched off): the undo was waited for, and NO screen is started; the
+    # next start finishes it.
+    ran, term = _apply()
+    if term:
+        _log("the phone was switched off during the install; no screen is started")
+        return 1
+    # After apply: a txn/undo means the files are half old, half new, so native
+    # must never start. Setting native goes to the fallback; native-once to the
+    # kiosk. The setting is read again, because apply may have changed it.
+    if _undo_there():
+        status, word = _read(path)
+        if word not in UNITS and word != "native-once":
+            word = "kiosk"
+        if word == "native":
+            _log("the install left a journal; the files are half old, half new; "
+                 "starting the screen fallback instead of the session")
+            _start(FALLBACK_UNIT)
+            return 1
+        if word == "native-once":
+            word = "kiosk"
+            _log("the install left a journal; starting the kiosk")
+
     trial = word == "native-once"
     if trial:
         # The set runs first, and the file is read back before anything starts.
@@ -151,6 +315,12 @@ def main():
         elif _read(path)[1] != "kiosk":
             _log("the screen still does not say kiosk; starting the kiosk")
             word = "kiosk"
+
+    if word == "native":
+        # Before the start goes out: a `new <ID>` trial with the ID in
+        # installed.id becomes `tried <ID>`, written first (card tsk-gzy3xj).
+        # When it cannot be written: logged, and the start goes out anyway.
+        _mark_tried()
 
     if _start(UNITS[word]):
         return 0

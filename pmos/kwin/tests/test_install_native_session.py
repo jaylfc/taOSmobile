@@ -2441,3 +2441,57 @@ def test_the_script_no_longer_sets_the_unread_changed_variable():
     gone; the behaviour is unchanged.)"""
     script = Path(SCRIPT).read_text()
     assert "CHANGED" not in script, "the unread CHANGED variable must be removed"
+
+
+# ---- 17916 (found by taOS-dev in #116, wording only): --recover must tell the truth in two more cases --------
+
+def test_recover_says_both_when_a_stale_incoming_was_removed_and_applying_promoted(rig):
+    """17916 a. A stale incoming of another version removed AND applying promoted (its id is installed.id):
+    --recover must say BOTH. At c88aeedc it said only "removed a leftover incoming; nothing else was changed",
+    which is not true: the committed version was promoted into place."""
+    _install_a(rig)
+    _stage_b(rig)
+    # a matching applying of B, and installed.id = B: the state after a commit whose rotate did not finish
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    write(state(rig) / "installed.id", copy_id(rig, "applying") + "\n")
+    id_b = copy_id(rig, "applying")
+    # a stale incoming of ANOTHER version beside it
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"other", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "incoming")
+    r = rig.run("--recover")
+    assert r.returncode == 0, r.stderr
+    out = r.stdout + r.stderr
+    assert "removed a leftover incoming" in out, out
+    assert "nothing else was changed" not in out, ("the applying was promoted; the line must not say "
+                                                   "nothing else was changed")
+    assert "rotated the committed version into place" in out, out
+    assert not (state(rig) / "incoming").exists()
+    assert copy_id(rig, "current") == id_b, "B was promoted into place"
+
+
+def test_recover_says_a_leftover_was_removed_when_the_rotation_is_not_finished(rig):
+    """17916 b. A leftover incoming removed, then the promotion fails: --recover must say that the leftover was
+    removed and the rotation is not finished. At c88aeedc the warning was followed by "nothing to do; nothing
+    was changed", which is not true: a leftover WAS removed."""
+    _install_a(rig)
+    _stage_b(rig)
+    shutil.copytree(state(rig) / "next", state(rig) / "applying")
+    write(state(rig) / "installed.id", copy_id(rig, "applying") + "\n")
+    write(rig.bundle / "bin/taos-bar", AARCH64 + b"other", 0o755)
+    manifest(rig.bundle)
+    ok(rig, stage(rig))
+    shutil.copytree(state(rig) / "next", state(rig) / "incoming")
+    # the promotion rename (applying -> current) fails
+    rig.stub("mv", 'for last; do :; done\ncase "$last" in */taos-native-session/current) exit 1 ;; esac\n'
+                   '/bin/mv "$@"')
+    r = rig.run("--recover")
+    assert r.returncode == 0, "a failed rotation is a warning; the install stands"
+    out = r.stdout + r.stderr
+    assert "removed a leftover incoming" in out, ("the leftover was removed; the line must say so, "
+                                                  "got: " + out)
+    assert "nothing to do" not in out and "nothing was changed" not in out, (
+        "a leftover WAS removed; the line must not say nothing was changed")
+    assert "not finished" in out, "the rotation is not finished; the line must say so"
+    assert not (state(rig) / "incoming").exists()
