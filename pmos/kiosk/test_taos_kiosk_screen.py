@@ -351,7 +351,8 @@ def test_with_the_frame_logger_black_is_seen_on_the_frame_it_happens(tmp_path):
     assert len(black) == 1, lines            # then exactly one black frame
     assert black[0] > bright[0], lines       # the black came after a bright look
     assert not any(l.startswith("grim") for l in lines), lines
-    assert took < 1.0, took
+    # Only says that the look ended at black and not at its full 2 s; room for a slow runner.
+    assert took < 1.8, took
     assert err == ""
     flags = next(l for l in lines if l.startswith("framelog --"))
     assert "--until-black" in flags and "--region 268,0,4x1200" in flags and "--duration 2.000" in flags
