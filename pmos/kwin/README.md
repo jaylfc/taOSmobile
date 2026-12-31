@@ -376,6 +376,7 @@ bin/                taos-shell-session (script), taos-bar, taos-launcher, taos-p
 bin/qt.conf         optional, not linked
 lib/                the bundle's own Qt and LayerShellQt libraries
 plugins/            platforms/libqwayland.so and wayland-shell-integration/liblayer-shell.so (required), others
+wallpapers/         the wallpapers in the phone's size and their list, optional
 qml/                optional
 kwin/               the taOS native/kwin source tree, with its install.sh
 ```

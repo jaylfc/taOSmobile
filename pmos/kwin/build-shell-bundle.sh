@@ -63,6 +63,23 @@ elves | while read -r e; do
 done
 for a in $programs taos-session; do patchelf --set-interpreter "$P/lib/$LD" "$out/bin/$a"; done
 
+# The home page lies over the wallpaper. Only the phone's size: taos-wallpaper takes the nearest size its list has, so the
+# list holds nothing else. The phone has no /usr/share/taos, so the program looks in the shell's own folder.
+wp=$src/distro/packages/taos-wallpapers/usr
+mkdir -p "$out/wallpapers"
+sed 's/"\(dark\|light\)": {[^}]*"1080x2400": "\([^"]*\)"[^}]*}/"\1": {"1080x2400": "\2"}/g' "$wp/share/taos/wallpapers/index.json" >"$out/wallpapers/index.json"
+(cd "$wp/share/taos/wallpapers" && find . -type f -name '*-1080x2400.jpg') | while read -r f; do
+    mkdir -p "$out/wallpapers/$(dirname "$f")"
+    cp "$wp/share/taos/wallpapers/$f" "$out/wallpapers/$f"
+done
+! grep -qE '"(3840|3440|5120)x' "$out/wallpapers/index.json" || { echo "wallpapers: the list names a size the bundle does not have" >&2; exit 1; }
+sed "s|^dir=.*|dir=\${TAOS_WALLPAPER_DIR:-$P/wallpapers}|" "$wp/bin/taos-wallpaper" >"$out/bin/taos-wallpaper"
+chmod 755 "$out/bin/taos-wallpaper"
+for v in dark light; do
+    f=$(TAOS_WALLPAPER_DIR="$out/wallpapers" sh "$out/bin/taos-wallpaper" path --variant $v --size 3840x2160)
+    [ -s "$f" ] || { echo "wallpapers: no $v picture" >&2; exit 1; }
+done
+
 cp -rL "$src/native/kwin" "$out/kwin"
 git -C "$src" -c safe.directory='*' rev-parse HEAD >"$out/VERSION"
 chmod -R u+w,go-w "$out"

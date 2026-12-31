@@ -31,7 +31,7 @@ find $R | sort >/tmp/before
 PATH=$S:$PATH sh "$here/install-native-session.sh" --bundle "$bundle" --root $R
 [ -x $R/opt/taos/kwin/bin/taos-kwin-session ]
 # What is installed is what was built, file by file.
-grep -E '^[0-9a-f]{64} [ *](\./)?(bin|lib|plugins|qml)/' "$bundle/MANIFEST" >/tmp/shell.sums
+grep -E '^[0-9a-f]{64} [ *](\./)?(bin|lib|plugins|qml|wallpapers)/' "$bundle/MANIFEST" >/tmp/shell.sums
 (cd $R/opt/taos/shell && sha256sum -c /tmp/shell.sums >/tmp/shell.check 2>&1) || { grep -v ': OK$' /tmp/shell.check >&2; exit 1; }
 [ "$(find $R/opt/taos/shell -type f ! -name MANIFEST | wc -l)" = "$(wc -l </tmp/shell.sums)" ] || { echo "files installed that the MANIFEST does not list" >&2; exit 1; }
 mkdir -p /opt/taos
@@ -97,4 +97,35 @@ for gl in software egl; do
     unset QT_QUICK_BACKEND
     echo "== $gl"; tail -n 20 /tmp/launcher-$gl.log /tmp/bar-$gl.log
 done
+
+# The look, for the person who decides: the phone's own profile, its bar over its home page over the wallpaper, at the
+# size it has now (scale 2) and the larger one. Made-up entries for apps that are on the phone.
+apps=$here/../../taos/native/shell/launcher/tests/fixtures/phone-apps
+[ -d "$apps" ] || { echo "no $apps" >&2; exit 1; }
+mkdir -p /usr/local/share/applications /usr/local/share/icons
+for f in "$apps"/*.desktop; do
+    case ${f##*/} in
+        my.taos.agents.*|my.taos.dashboard.*|my.taos.decisions.*|my.taos.messages.*|my.taos.notifications.*) ;;
+        my.taos.projects.*|my.taos.settings.*|my.taos.store.*|my.taos.taostask.*|my.taos.task.*) ;;
+        my.taos.*) continue ;;
+    esac
+    cp "$f" /usr/local/share/applications/
+done
+cp -r "$here/../../taos/native/apps/icons/hicolor" /usr/local/share/icons/
+sock=$(find $XDG_RUNTIME_DIR -name 'sway-ipc*' | head -1)
+set -a; . "$bundle/kwin/profiles/mobile/shell.env"; set +a
+export QT_QUICK_BACKEND=software
+for sc in 2 2.75; do for v in dark light; do
+    swaymsg -s "$sock" output HEADLESS-1 scale $sc >/dev/null; sleep 1
+    export TAOS_THEME_VARIANT=$v
+    python3 "$bundle/kwin/wallpaper/taos-kwin-wallpaper" >/tmp/w.log 2>&1 & w=$!
+    sleep 3; grim "$shots/wallpaper-$sc-$v.png"
+    cmp -s "$shots/empty.png" "$shots/wallpaper-$sc-$v.png" && { echo "scale $sc $v: no wallpaper" >&2; cat /tmp/w.log >&2; rc=1; }
+    taos-launcher daemon $TAOS_SHELL_ARGS_TAOS_LAUNCHER >/tmp/l.log 2>&1 & l=$!
+    taos-bar $TAOS_SHELL_ARGS_TAOS_BAR >/tmp/b.log 2>&1 & b=$!
+    sleep 8
+    for p in $w $l $b; do kill -0 $p 2>/dev/null || { echo "scale $sc $v: a program ended by itself" >&2; tail -5 /tmp/w.log /tmp/l.log /tmp/b.log >&2; rc=1; }; done
+    grim "$shots/look-$sc-$v.png"
+    kill $w $l $b 2>/dev/null || true; wait $w $l $b 2>/dev/null || true
+done; done
 exit $rc

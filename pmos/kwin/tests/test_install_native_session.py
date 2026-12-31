@@ -340,6 +340,19 @@ def test_a_file_at_usr_local_bin_taos_session_is_never_touched(rig):
     assert not os.path.islink(rig.root / "usr/local/bin/taos-session")
 
 
+def test_the_wallpapers_come_and_go_with_the_shell(rig):
+    """The home page lies over the wallpaper; the phone has no other place that holds one."""
+    used_phone(rig)
+    write(rig.bundle / "wallpapers/index.json", "{}\n")
+    write(rig.bundle / "wallpapers/neural/dark-1080x2400.jpg", "picture")
+    manifest(rig.bundle)
+    ok(rig, rig.install())
+    assert rig.read("opt/taos/shell/wallpapers/neural/dark-1080x2400.jpg") == "picture"
+    assert "F\t/opt/taos/shell/wallpapers/index.json" in rig.read("var/lib/taos-native-session/installed.list").splitlines()
+    ok(rig, rig.run("--uninstall"))
+    assert not os.path.lexists(rig.root / "opt/taos/shell/wallpapers")
+
+
 def test_another_account_than_the_units_is_refused(rig):
     refused(rig, "runs as uid 10000", "--user", "bob")
     assert rig.install("--user", "jay").returncode == 0
