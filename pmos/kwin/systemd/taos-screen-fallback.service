@@ -19,6 +19,10 @@ ExecStart=/usr/local/bin/taos-screen-fallback
 # the start limit is longer than the session's own stop limit. Every systemctl
 # question is limited to 5 s. The native block of tsk-gzy3xj adds: 30 s to wait
 # for the two session units to settle, 660 s for taos-native-apply --back, and
-# 70 s for the one start of the old version: 120 + 30 + 660 + 70 = 880, set 900,
+# 30 s after its SIGTERM, 70 s for the one start of the old version:
+# 120 + 30 + 660 + 30 + 70 = 910, set 930,
 # so a question can never end it without a log line.
-TimeoutStartSec=900
+TimeoutStartSec=930
+# --back can install: at a stop (the phone is switched off, or the limit above) the
+# installer gets the time to finish its undo, as in taos-screen.service.
+TimeoutStopSec=300

@@ -95,7 +95,7 @@ when the person's user manager (`user@<uid>.service`) is up: `inactive` or `fail
 guard runs and a stop could start one, so the guard stop is skipped with no log line; every other
 answer, and no answer, stops the guard. A `--no-block` stop or start only queues a job, so it is
 limited to 10 s. If everything hangs up to its limit, the log lines too, a run takes about 111 s;
-the unit ends it at 900 s (`TimeoutStartSec=900`). It never starts `taos-mobile.service` in a loop and never writes the
+the unit ends it at 930 s (`TimeoutStartSec=930`, `TimeoutStopSec=300` so an install can finish its undo). It never starts `taos-mobile.service` in a loop and never writes the
 setting, with one exception (card tsk-gzy3xj): with the setting `native` AND `trial` = `tried`
 with the ID in `installed.id`, before the rows above, the native block stops `taos-mobile.service`
 and `taos-mobile-ready.service` and the guard, waits until both are settled, runs

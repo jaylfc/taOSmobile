@@ -1035,3 +1035,22 @@ def test_a_trial_that_cannot_be_written_is_not_called_a_busy_lock(rig):
     assert "lock is busy" not in said and "trial file could not be written" in said, said
     assert copy_id(rig, "next") == b
     assert installed_id(rig) == a and copy_id(rig, "current") == a
+
+
+@needs_no_root
+def test_a_failed_rename_puts_the_old_trial_back(rig):
+    """next cannot become applying: the installed version was never tried, and that
+    stays written down, so it can never pass for the way back."""
+    install_a(rig)
+    make_previous(rig)
+    b = ver(rig, b"vB")
+    shutil.rmtree(state(rig) / "current")
+    (state(rig) / "next").rename(state(rig) / "current")
+    write(state(rig) / "installed.id", b + "\n")
+    write(state(rig) / "trial", "new " + b + "\n")
+    c = ver(rig, b"vC")
+    write(state(rig) / "applying", "a file in the way\n")  # the rename fails
+    r = run_apply(rig)
+    assert r.returncode == 75
+    assert copy_id(rig, "next") == c
+    assert trial_of(rig) == "new " + b

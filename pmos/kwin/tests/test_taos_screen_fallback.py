@@ -787,10 +787,14 @@ class TestLnHst2:
     def test_stop_timeout_is_ten_seconds(self):
         src = SCRIPT.read_text()
         assert "STOP_TIMEOUT = 10" in src
-        # Card tsk-gzy3xj: the native block adds 30 (settle) + 600 (--back) + 70
-        # (the one start) to the 120 the dark row needs: 820, set 900, and the
-        # sum is written in the unit.
-        assert int(unit()["Service"]["TimeoutStartSec"]) == 900
+        # Card tsk-gzy3xj: the native block adds 30 (settle) + 660 (--back) + 70
+        # (the one start) to the 120 the dark row needs, and --back gets 30 s more after
+        # its SIGTERM: 120 + 30 + 660 + 30 + 70 = 910, set 930.
+        assert int(unit()["Service"]["TimeoutStartSec"]) == 930
+        # The unit can run an install: switched off in it, the installer needs the
+        # time for its undo, as in taos-screen.service, not systemd's default.
+        assert int(unit()["Service"]["TimeoutStopSec"]) == 300
+        assert int(unit("taos-screen")["Service"]["TimeoutStopSec"]) == 300
 
     def test_worst_case_stays_under_the_unit_limit(self):
         # The dark row, the longest way, with every command hanging up to its limit.

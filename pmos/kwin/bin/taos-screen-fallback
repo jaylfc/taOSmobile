@@ -38,7 +38,7 @@ no guard runs and a stop could start one, so the guard stop is skipped with no
 log line; every other answer, and no answer, stops the guard as now. A --no-block
 stop or start only queues a job, so it is limited to 10 s. If everything
 hangs up to its limit, the log lines too, a run takes about 111 s; the unit ends
-it at 900 s (TimeoutStartSec=900), which the native block's limits fit inside.
+it at 930 s (TimeoutStartSec=930), which the native block's limits fit inside.
 
 It never starts taos-mobile.service in a loop and never writes the setting, with
 one exception (card tsk-gzy3xj): with the setting native AND trial `tried` with
@@ -132,8 +132,9 @@ SETTLED_STATES = ("inactive", "failed")
 # trial first, so this happens once), and when the old version is there the run
 # starts it ONCE and STAYS until the ready check says it came up. Limits: 30 s
 # to settle the two units, 660 s for --back, 70 s for the one start (the ready
-# unit's own 60 s and a margin). Sum 120 + 30 + 660 + 70 = 880; the unit ends
-# the run at 900 s (taos-screen-fallback.service TimeoutStartSec=900).
+# unit's own 60 s and a margin). Sum 120 + 30 + 660 + 30 (after
+# its SIGTERM) + 70 = 910; the unit ends
+# the run at 930 s (taos-screen-fallback.service TimeoutStartSec=930).
 STATE = "/var/lib/taos-native-session"
 READY_UNIT = "taos-mobile-ready.service"
 NATIVE_SETTLE_TIMEOUT = 30

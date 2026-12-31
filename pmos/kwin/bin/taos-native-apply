@@ -90,9 +90,6 @@ PANEL_CLEAR = "\x1b[2J\x1b[H"
 
 # Set by the SIGTERM handler; checked before every rename, recover and install.
 _TERM = False
-# Set when step c ran the installer (the way back that was cut): that install is
-# the one try of e, so step e does not run another install this run.
-_C_RAN_INSTALL = False
 # Set once the shared way-back install ran this run: at most one per run (the
 # card's "at most once per run", items 1 and 2).
 _WAY_BACK_RAN = False
@@ -604,7 +601,6 @@ def install_way_back():
     if _TERM or _WAY_BACK_RAN or not exists("applying"):
         return None, False
     _WAY_BACK_RAN = True
-    _C_RAN_INSTALL = True  # the card's "one try of e": no second install this run
     way_back_id = copy_id("applying")
     log("installing the version that was cut on its way back; this is its one try")
     show_panel()
@@ -717,7 +713,12 @@ def step_d():
             sync()
             if not rename(folder("next"), folder("applying")):
                 log("next could not be renamed to applying; the update is tried at the next start")
-                remove_trial()
+                # The trial that was there comes back: a version that was never
+                # tried must not pass for the way back.
+                if old_trial is not None:
+                    write_trial(old_trial[0], old_trial[1])
+                else:
+                    remove_trial()
                 return 75
     except BlockingIOError:
         # Raised by the lock itself, before anything was changed: next and the
@@ -777,7 +778,7 @@ def step_e():
     """current is missing and previous is there: what is installed is not good.
     Rename previous to applying and install it, no trial. At most once per run,
     through the same shared way-back install as step c (items 1 and 2)."""
-    if _TERM or _C_RAN_INSTALL or exists("current") or not exists("previous"):
+    if _TERM or _WAY_BACK_RAN or exists("current") or not exists("previous"):
         return
     if not exists("applying"):
         if not rename(folder("previous"), folder("applying")):
