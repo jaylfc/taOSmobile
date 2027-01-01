@@ -15,7 +15,7 @@ P=/opt/taos/phone
 if [ "${1:-}" = "--uninstall" ]; then
     [ -r "$P/MANIFEST" ] || { echo "nothing installed ($P/MANIFEST missing)"; exit 0; }
     # every entry outside $P: wrappers, desktop files, icons
-    grep -v "^\./opt/taos/phone/" "$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
+    grep -v "^#" | grep -v "^\./opt/taos/phone/" "$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
         case $f in /usr/local/*) rm -f "$f" ;; esac
     done
     rm -rf "$P"
@@ -24,8 +24,29 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-stage=${1:?usage: install-bundle.sh <staging root> [--controller-url URL] | --uninstall}
+stage=${1:?usage: install-bundle.sh <staging root | bundle.tar.gz> [--controller-url URL] | --uninstall}
 shift
+cleanup_stage=
+case $stage in
+    *.tar.gz|*.tgz)
+        tarball=$stage
+        checksum="${tarball}.sha256"
+        [ -r "$tarball" ] || { echo "install-bundle.sh: tarball not readable: $tarball" >&2; exit 1; }
+        [ -r "$checksum" ] || { echo "install-bundle.sh: checksum file missing: $checksum" >&2; exit 1; }
+        ( cd "$(dirname "$tarball")" && sha256sum -c "$(basename "$checksum")" ) || {
+            echo "install-bundle.sh: checksum verification failed for $tarball" >&2
+            exit 1
+        }
+        cleanup_stage=$(mktemp -d)
+        trap 'rm -rf "$cleanup_stage"' EXIT
+        tar -xzf "$tarball" -C "$cleanup_stage"
+        if [ -d "$cleanup_stage/stage/opt/taos/phone" ]; then
+            stage="$cleanup_stage/stage"
+        else
+            stage="$cleanup_stage"
+        fi
+        ;;
+esac
 controller_url=
 controller_url_given=0
 while [ $# -gt 0 ]; do
@@ -57,7 +78,7 @@ fi
 [ -r "$stage$P/MANIFEST" ] || { echo "no bundle at $stage$P" >&2; exit 1; }
 # refuse to overwrite anything under /usr/local that this bundle does not own (collected first:
 # an exit inside the while-pipeline would only leave its subshell)
-conflicts=$(grep -v "^\./opt/taos/phone/" "$stage$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
+conflicts=$(grep -v "^#" | grep -v "^\./opt/taos/phone/" "$stage$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
     if [ -e "$f" ] && ! { [ -r "$P/MANIFEST" ] && grep -qFx ".$f" "$P/MANIFEST"; }; then echo "$f"; fi
 done)
 if [ -n "$conflicts" ]; then
@@ -75,7 +96,7 @@ cp -a "$stage$P" "$P.new"
 chown -R root:root "$P.new"
 rm -rf "$P"
 mv "$P.new" "$P"
-grep -v "^\./opt/taos/phone/" "$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
+grep -v "^#" | grep -v "^\./opt/taos/phone/" "$P/MANIFEST" | sed 's|^\.||' | while read -r f; do
     install -D -m "$(stat -c %a "$stage$f")" "$stage$f" "$f"
 done
 echo "installed $P ($(du -sh "$P" | cut -f1)); rollback: $0 --uninstall"

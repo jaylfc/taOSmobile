@@ -115,4 +115,16 @@ fi
 # 7. manifest
 sh "$here/write-version.sh" "$src" "$T/VERSION"
 ( cd "$stage" && find . -type f | sort ) > "$T/MANIFEST"
-echo "bundle: $(du -sh "$T" | cut -f1) in $T, $(wc -l < "$T/MANIFEST") files"
+if command -v apk >/dev/null 2>&1; then
+    pkg_versions=$(apk info -v 'qt6-*' 'mesa*' 2>/dev/null | sort || true)
+    if [ -n "$pkg_versions" ]; then
+        echo "=== Qt and Mesa apk versions ==="
+        printf '%s\n' "$pkg_versions"
+        {
+            printf '# apk_versions_begin\n'
+            printf '%s\n' "$pkg_versions" | sed 's/^/# apk /'
+            printf '# apk_versions_end\n'
+        } >> "$T/MANIFEST"
+    fi
+fi
+echo "bundle: $(du -sh "$T" | cut -f1) in $T, $(grep -cv '^#' "$T/MANIFEST") files"
