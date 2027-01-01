@@ -1,11 +1,14 @@
 #!/bin/sh
 # run-apps-headless.sh <bundle.tar.gz> <shots dir>: CI only, in an aarch64 Alpine container WITHOUT Qt.
-# Verifies the .sha256 checksum, unpacks the bundle into its real path, starts all nine native apps
-# headlessly for 10s each through their wrappers, checks for missing library / QML errors, and
-# captures 393x873 phone-size screenshots of Messages, Agents, and Decisions.
+# Exercises install-bundle.sh (bad sha256, first install, upgrade, --rollback, halfway-broken install,
+# clean install), starts all nine native apps headlessly for 10s each through their wrappers, checks
+# for missing library / QML runtime errors, and captures 393x873 phone-size screenshots of Messages,
+# Agents, and Decisions.
 set -eu
 tarball=${1:?usage: run-apps-headless.sh <bundle.tar.gz> <shots dir>}
 shots=${2:?usage: run-apps-headless.sh <bundle.tar.gz> <shots dir>}
+here=$(cd "$(dirname "$0")/.." && pwd)
+installer="$here/install-bundle.sh"
 mkdir -p "$shots"
 
 [ -z "$(find /usr/lib -maxdepth 1 \( -name 'libQt6*' -o -name qt6 \))" ] || {
@@ -13,37 +16,58 @@ mkdir -p "$shots"
     exit 1
 }
 
-checksum="${tarball}.sha256"
-[ -r "$checksum" ] || { echo "missing checksum file: $checksum" >&2; exit 1; }
-( cd "$(dirname "$tarball")" && sha256sum -c "$(basename "$checksum")" )
+echo "=== Exercising install-bundle.sh (bad sha256, install, upgrade, rollback, halfway failure) ==="
+tdir=/tmp/install-check
+rm -rf "$tdir"
+mkdir -p "$tdir/bad" "$tdir/broken"
 
-stage=/tmp/stage
-rm -rf "$stage"
-mkdir -p "$stage"
-tar -xzf "$tarball" -C "$stage"
-if [ -d "$stage/stage/opt/taos/phone" ]; then
-    root="$stage/stage"
-else
-    root="$stage"
+cp "$tarball" "$tdir/bad/bundle.tar.gz"
+printf '%064d  bundle.tar.gz\n' 0 > "$tdir/bad/bundle.tar.gz.sha256"
+if timeout 60 sh "$installer" "$tdir/bad/bundle.tar.gz" </dev/null >/tmp/inst-bad.log 2>&1; then
+    echo "FAIL: install-bundle.sh accepted a wrong sha256" >&2
+    exit 1
 fi
+[ ! -e /opt/taos/phone ] || { echo "FAIL: wrong sha256 changed /opt/taos/phone" >&2; exit 1; }
+echo "OK: wrong sha256 refused without changes"
 
-[ -r "$root/opt/taos/phone/VERSION" ] || { echo "missing VERSION in bundle" >&2; exit 1; }
+timeout 60 sh "$installer" "$tarball" </dev/null
+[ -r /opt/taos/phone/VERSION ] || { echo "missing VERSION after first install" >&2; exit 1; }
 echo "=== Bundle VERSION ==="
-cat "$root/opt/taos/phone/VERSION"
+cat /opt/taos/phone/VERSION
 
-mkdir -p /opt/taos /usr/local/bin
-rm -rf /opt/taos/phone
-cp -a "$root/opt/taos/phone" /opt/taos/phone
-for w in "$root"/usr/local/bin/taos-*; do
-    install -m755 "$w" "/usr/local/bin/$(basename "$w")"
-done
+# Second install over it keeps /opt/taos/phone.prev.
+timeout 60 sh "$installer" "$tarball" </dev/null
+[ -r /opt/taos/phone.prev/MANIFEST ] || { echo "FAIL: missing /opt/taos/phone.prev after upgrade" >&2; exit 1; }
+echo "OK: upgrade kept /opt/taos/phone.prev"
+
+# Rollback restores previous version cleanly.
+timeout 60 sh "$installer" --rollback </dev/null
+[ -r /opt/taos/phone/MANIFEST ] || { echo "FAIL: rollback lost /opt/taos/phone" >&2; exit 1; }
+echo "OK: --rollback succeeded"
+
+# Halfway-broken install (MANIFEST lists a file missing from the stage) must fail and leave previous version intact.
+tar -xzf "$tarball" -C "$tdir/broken"
+echo "./usr/local/bin/taos-missing-file" >> "$tdir/broken/opt/taos/phone/MANIFEST"
+if timeout 60 sh "$installer" "$tdir/broken" </dev/null >/tmp/inst-broken.log 2>&1; then
+    echo "FAIL: halfway-broken install succeeded" >&2
+    exit 1
+fi
+cmp -s /opt/taos/phone/MANIFEST "$tdir/broken/opt/taos/phone/MANIFEST" && {
+    echo "FAIL: halfway-broken install replaced /opt/taos/phone/MANIFEST" >&2
+    exit 1
+}
+echo "OK: halfway-broken install failed and left previous version intact"
+
+# Final clean install before launching apps.
+timeout 60 sh "$installer" "$tarball" </dev/null
+rm -rf "$tdir"
 
 export XDG_RUNTIME_DIR=/tmp/rt HOME=/tmp/home TAOS_SHELL_ENV_FILE=/dev/null
 mkdir -p "$XDG_RUNTIME_DIR" "$HOME"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 apps="taos-messages taos-decisions taos-projects taos-agents taos-notifications taos-dashboard taos-settings taos-store taos-task"
-bad_pat='not found|Error loading|QQmlApplicationEngine failed|module .* is not installed|Cannot mix incompatible Qt|symbol not found'
+bad_pat='not found|Error loading|QQmlApplicationEngine failed|module .* is not installed|Cannot mix incompatible Qt|symbol not found|\.qml:[0-9]+|ReferenceError|TypeError|Binding loop'
 
 echo "=== Smoke-testing all 9 apps (QT_QPA_PLATFORM=offscreen, 10s each) ==="
 rc=0
@@ -60,7 +84,7 @@ for a in $apps; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         if grep -E "$bad_pat" "$log" >/dev/null 2>&1; then
-            echo "FAIL: $a logged fatal Qt/library error:" >&2
+            echo "FAIL: $a logged fatal Qt/QML/library error:" >&2
             grep -E "$bad_pat" "$log" >&2
             rc=1
         else
