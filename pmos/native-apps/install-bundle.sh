@@ -67,19 +67,34 @@ fi
 stage=${1:?usage: install-bundle.sh <staging root | bundle.tar.gz> [--controller-url URL] | --rollback | --uninstall}
 shift
 cleanup_stage=
+new_manifest_path=
 live_touched=0
 had_prev=0
 cleanup() {
     rc=$?
-    if [ "$rc" -ne 0 ] && [ "$live_touched" -eq 1 ] && [ "$had_prev" -eq 1 ]; then
-        echo "install-bundle.sh: install failed, rolling back to previous version" >&2
-        restore_from_prev || true
+    trap '' HUP INT TERM
+    if [ "$rc" -ne 0 ] && [ "$live_touched" -eq 1 ]; then
+        if [ "$had_prev" -eq 1 ]; then
+            echo "install-bundle.sh: install failed, rolling back to previous version" >&2
+            restore_from_prev || true
+        else
+            echo "install-bundle.sh: first install failed, removing partial install" >&2
+            if [ -n "$new_manifest_path" ] && [ -r "$new_manifest_path" ]; then
+                list_outside "$new_manifest_path" | while read -r f; do
+                    case $f in /usr/local/*) rm -f "$R$f" ;; esac
+                done
+            fi
+            rm -rf "$P"
+        fi
     fi
     rm -rf "$NEW"
     [ -n "$cleanup_stage" ] && rm -rf "$cleanup_stage" || true
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 case $stage in
     *.tar.gz|*.tgz)
@@ -132,6 +147,7 @@ fi
 
 S=$stage/opt/taos/phone
 [ -r "$S/MANIFEST" ] || { echo "no bundle at $S" >&2; exit 1; }
+new_manifest_path=$S/MANIFEST
 
 # Validate that every file named in the new MANIFEST exists and is readable BEFORE touching live files.
 missing=$(while read -r rel; do
@@ -142,6 +158,18 @@ done < "$S/MANIFEST")
 if [ -n "$missing" ]; then
     echo "install-bundle.sh: incomplete bundle, missing files:" >&2
     echo "$missing" >&2
+    exit 1
+fi
+
+# Check free space on the nearest existing parent of $P: need unpacked new bundle + 200 MB headroom.
+space_dir="$R/opt/taos"
+while [ ! -d "$space_dir" ] && [ "$space_dir" != "/" ] && [ "$space_dir" != "." ]; do
+    space_dir=$(dirname "$space_dir")
+done
+need_kb=$(( $(du -sk "$S" | awk '{print $1}') + 204800 ))
+avail_kb=$(df -Pk "$space_dir" | awk 'NR==2 {print $4}')
+if [ -n "$avail_kb" ] && [ "$avail_kb" -lt "$need_kb" ]; then
+    echo "install-bundle.sh: not enough free space on $space_dir (need ${need_kb} KB, have ${avail_kb} KB)" >&2
     exit 1
 fi
 
@@ -172,6 +200,7 @@ if [ -r "$P/MANIFEST" ]; then
     had_prev=1
     old_manifest=$(cat "$P/MANIFEST")
     rm -rf "$PREV"
+    live_touched=1
     mv "$P" "$PREV"
     # Snapshot outside files belonging to the previous version.
     mkdir -p "$PREV/$SAVED_USR"
@@ -180,9 +209,10 @@ if [ -r "$P/MANIFEST" ]; then
             install -D -m "$(stat -c %a "$R$f")" "$R$f" "$PREV/$SAVED_USR$f"
         fi
     done
+else
+    live_touched=1
 fi
 
-live_touched=1
 mv "$P.new" "$P"
 list_outside "$P/MANIFEST" | while read -r f; do
     install -D -m "$(stat -c %a "$stage$f")" "$stage$f" "$R$f"

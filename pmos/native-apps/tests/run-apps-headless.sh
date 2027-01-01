@@ -58,6 +58,38 @@ cmp -s /opt/taos/phone/MANIFEST "$tdir/broken/opt/taos/phone/MANIFEST" && {
 }
 echo "OK: halfway-broken install failed and left previous version intact"
 
+# Real install-shim failure under busybox sh: fail on the 2nd outside file during upgrade.
+mkdir -p "$tdir/shim" "$tdir/v1check"
+cp /opt/taos/phone/VERSION "$tdir/v1check/VERSION"
+cp /usr/local/bin/taos-messages "$tdir/v1check/taos-messages"
+cp /usr/local/bin/taos-agents "$tdir/v1check/taos-agents"
+real_install=$(command -v install)
+cat >"$tdir/shim/install" <<EOF
+#!/bin/sh
+state="$tdir/shim/count"
+dst=""
+for arg in "\$@"; do dst="\$arg"; done
+count=0
+[ -f "\$state" ] && count=\$(cat "\$state")
+case "\$dst" in
+    /usr/local/*)
+        count=\$((count + 1)); echo "\$count" >"\$state"
+        if [ "\$count" -eq 2 ]; then echo "shim: fail on 2nd outside file" >&2; exit 1; fi
+        ;;
+esac
+exec "$real_install" "\$@"
+EOF
+chmod 755 "$tdir/shim/install"
+if PATH="$tdir/shim:$PATH" timeout 60 sh "$installer" "$tarball" </dev/null >/tmp/inst-shim.log 2>&1; then
+    echo "FAIL: install-shim failure succeeded" >&2
+    exit 1
+fi
+cmp -s "$tdir/v1check/VERSION" /opt/taos/phone/VERSION || { echo "FAIL: shim failure corrupted VERSION" >&2; exit 1; }
+cmp -s "$tdir/v1check/taos-messages" /usr/local/bin/taos-messages || { echo "FAIL: shim failure corrupted taos-messages wrapper" >&2; exit 1; }
+cmp -s "$tdir/v1check/taos-agents" /usr/local/bin/taos-agents || { echo "FAIL: shim failure corrupted taos-agents wrapper" >&2; exit 1; }
+[ ! -e /opt/taos/phone.new ] || { echo "FAIL: shim failure left /opt/taos/phone.new" >&2; exit 1; }
+echo "OK: install-shim failure rolled back cleanly under busybox sh"
+
 # Final clean install before launching apps.
 timeout 60 sh "$installer" "$tarball" </dev/null
 rm -rf "$tdir"

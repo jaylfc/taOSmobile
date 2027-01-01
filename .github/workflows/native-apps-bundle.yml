@@ -34,12 +34,13 @@ jobs:
       - name: Build 9 native apps and pack bundle in alpine:edge
         run: |
           mkdir -p out
+          printf '%s\n' "${{ steps.ref.outputs.sha }}" > taos/NATIVE_REV
           docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
             apk add --no-cache build-base cmake samurai pkgconf rust cargo patchelf linux-headers git coreutils \
               qt6-qtbase-dev qt6-qtdeclarative-dev qt6-qtshadertools-dev qt6-qtpositioning-dev qt6-qtsvg-dev \
               qt6-qtwayland-dev pulseaudio-dev zlib-dev yaml-dev mesa-egl mesa-gles mesa-dri-gallium
             echo "=== Qt and Mesa apk versions ==="
-            apk info -v "qt6-*" "mesa*" | sort
+            apk list -I "qt6-*" "mesa*" | sort
             mkdir -p /tmp/locked-bin
             real_cargo=$(command -v cargo)
             printf "#!/bin/sh\ncase \"\${1:-}\" in build|check|fetch) sub=\$1; shift; exec %s \"\$sub\" --locked \"\$@\" ;; esac\nexec %s \"\$@\"\n" "$real_cargo" "$real_cargo" >/tmp/locked-bin/cargo
