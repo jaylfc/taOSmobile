@@ -1,0 +1,83 @@
+name: Phone native apps bundle
+
+# Builds all nine native taOS apps for the phone (aarch64, musl) from the taOS commit in
+# pmos/kwin/shell-bundle.ref, packs the self-contained /opt/taos/phone bundle with build-bundle.sh,
+# and smoke-tests all nine apps in a clean alpine:edge container that has no Qt installed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pmos/kwin/shell-bundle.ref"
+      - "pmos/native-apps/**"
+      - ".github/workflows/native-apps-bundle.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - id: ref
+        run: |
+          ref=$(cat pmos/kwin/shell-bundle.ref)
+          [[ $ref =~ ^[0-9a-f]{40}$ ]] || { echo "shell-bundle.ref is not a full commit"; exit 1; }
+          echo "sha=$ref" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          repository: jaylfc/taOS
+          ref: ${{ steps.ref.outputs.sha }}
+          path: taos
+      # docker run, not `container:`: JavaScript actions cannot run inside an Alpine container on arm64.
+      - name: Build 9 native apps and pack bundle in alpine:edge
+        run: |
+          mkdir -p out
+          printf '%s\n' "${{ steps.ref.outputs.sha }}" > taos/NATIVE_REV
+          docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
+            apk add --no-cache build-base cmake samurai pkgconf rust cargo patchelf linux-headers git coreutils \
+              qt6-qtbase-dev qt6-qtdeclarative-dev qt6-qtshadertools-dev qt6-qtpositioning-dev qt6-qtsvg-dev \
+              qt6-qtwayland-dev pulseaudio-dev zlib-dev yaml-dev mesa-egl mesa-gles mesa-dri-gallium
+            echo "=== Qt and Mesa apk versions ==="
+            apk list -I "qt6-*" "mesa*" | sort
+            mkdir -p /tmp/locked-bin
+            real_cargo=$(command -v cargo)
+            printf "#!/bin/sh\ncase \"\${1:-}\" in build|check|fetch) sub=\$1; shift; exec %s \"\$sub\" --locked \"\$@\" ;; esac\nexec %s \"\$@\"\n" "$real_cargo" "$real_cargo" >/tmp/locked-bin/cargo
+            chmod 755 /tmp/locked-bin/cargo
+            export PATH="/tmp/locked-bin:$PATH"
+            common="-G Ninja -DCMAKE_BUILD_TYPE=Release -DTAOS_CARGO_TARGET_DIR=/tmp/cargo-target -DCMAKE_C_FLAGS=-O2 -DCMAKE_CXX_FLAGS=-O2"
+            for p in qt apps apps/activity apps/settings; do
+              b="/w/taos/build-$(echo "$p" | tr / -)"
+              cmake -S "/w/taos/native/$p" -B "$b" $common
+              cmake --build "$b" --parallel "$(nproc)"
+            done
+            sh /w/pmos/native-apps/build-bundle.sh /w/taos /w/out/stage
+            for p in qt apps apps/activity apps/settings; do
+              rm -rf "/w/taos/build-$(echo "$p" | tr / -)"
+            done'
+      - name: Pack tarball and checksum
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" out
+          tar -C out/stage -czf out/taos-native-apps-bundle-aarch64.tar.gz opt usr
+          ( cd out && sha256sum taos-native-apps-bundle-aarch64.tar.gz > taos-native-apps-bundle-aarch64.tar.gz.sha256 )
+          cat out/taos-native-apps-bundle-aarch64.tar.gz.sha256
+      - name: Smoke-test all 9 apps and capture phone-size shots without Qt
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:edge sh -euc '
+            apk add --no-cache sway swaybg grim dbus font-dejavu font-noto
+            sh /w/pmos/native-apps/tests/run-apps-headless.sh /w/out/taos-native-apps-bundle-aarch64.tar.gz /w/out/shots'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        if: always()
+        with:
+          name: taos-native-apps-bundle-aarch64
+          path: |
+            out/taos-native-apps-bundle-aarch64.tar.gz
+            out/taos-native-apps-bundle-aarch64.tar.gz.sha256
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        if: always()
+        with:
+          name: native-apps-bundle-shots
+          path: out/shots
+          if-no-files-found: warn

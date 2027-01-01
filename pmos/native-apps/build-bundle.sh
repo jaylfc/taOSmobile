@@ -112,7 +112,15 @@ if [ -d "$src/native/apps/icons" ]; then
     find "$src/native/apps/icons" -name 'my.taos.*.svg' -exec install -m644 {} "$stage/usr/local/share/icons/hicolor/scalable/apps/" \;
 fi
 
-# 7. manifest
+# 7. manifest (pure file list; Qt/Mesa package versions live in PACKAGES)
 sh "$here/write-version.sh" "$src" "$T/VERSION"
+if command -v apk >/dev/null 2>&1; then
+    pkg_versions=$(apk list -I 'qt6-*' 'mesa*' 2>/dev/null | sort || true)
+    if [ -n "$pkg_versions" ]; then
+        echo "=== Qt and Mesa apk versions ==="
+        printf '%s\n' "$pkg_versions"
+        printf '%s\n' "$pkg_versions" > "$T/PACKAGES"
+    fi
+fi
 ( cd "$stage" && find . -type f | sort ) > "$T/MANIFEST"
 echo "bundle: $(du -sh "$T" | cut -f1) in $T, $(wc -l < "$T/MANIFEST") files"
